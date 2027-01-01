@@ -54,7 +54,7 @@ on conflict (profile_id) do nothing;
 
 create function pg_temp.same(p_got text, p_want text, p_what text) returns void language plpgsql as $$
 begin
-	if p_got is distinct from p_want then raise exception '%: got %, want %', p_what, p_got, p_want; end if;
+	if p_got is distinct from p_want then raise exception '%: got %, want %; %', p_what, p_got, p_want, pg_temp.told(); end if;
 end $$;
 -- A short name for a fixture user or company.
 create function pg_temp.who(p_id uuid) returns text language sql immutable as $$
@@ -71,11 +71,28 @@ create function pg_temp.hints() returns text language sql as $$
 	from (select distinct pg_temp.who(substring(topic from 14 for 36)::uuid) || '/' || pg_temp.who(substring(topic from 51)::uuid)
 		|| ':' || event as label from realtime.messages where topic like 'qorpera-live-%') as hint
 $$;
-create function pg_temp.clear() returns void language sql as $$
+create function pg_temp.forget() returns void language sql as $$
 	delete from realtime.messages where topic like 'qorpera-live-%';
 	select set_config('qorpera.live_hints_sent', '', true)::void;
 	select set_config('qorpera.live_hints_failed', '', true)::void;
 $$;
+create function pg_temp.told() returns text language plpgsql as $$
+declare v_messages text := 'no table';
+begin
+	if to_regclass('realtime.messages') is not null then
+		select string_agg(format('%s %s %s xmin %s', topic, event, inserted_at, xmin), '; ' order by inserted_at, topic, event) into v_messages
+		from realtime.messages where topic like 'qorpera-live-%';
+	end if;
+	return format('own xid %s, sent %s, failed %s, messages %s', pg_current_xact_id_if_assigned(),
+		current_setting('qorpera.live_hints_sent', true), current_setting('qorpera.live_hints_failed', true), coalesce(v_messages, 'none'));
+end $$;
+create function pg_temp.clear() returns void language plpgsql as $$
+begin
+	set constraints all immediate;
+	set constraints all deferred;
+	perform pg_temp.forget();
+	perform pg_temp.same((select count(*)::text from realtime.messages where topic like 'qorpera-live-%'), '0', 'no hint is left after the clearing');
+end $$;
 -- What a commit would send now: the deferred hints fire.
 create function pg_temp.flush() returns void language plpgsql as $$
 begin
@@ -232,7 +249,7 @@ end $$;
 -- Deferred: the fixture's writes sent nothing yet. At commit each row's readers get one hint per resource. (Live hints
 -- of earlier tests' committed rows are cleared first.)
 do $$ begin
-	perform pg_temp.clear();
+	perform pg_temp.forget();
 	perform pg_temp.same(pg_temp.hints(), '', 'nothing before the commit');
 	perform pg_temp.flush();
 	perform pg_temp.same(pg_temp.hints(), 'A/A1:access A/A1:company-file A/A1:sessions A/A1:sidebar A/A1:staff '
@@ -255,6 +272,7 @@ declare
 	v_row record;
 	v_want text;
 	v_got text;
+	v_changed text;
 begin
 	for v_row in
 		select 'qorpera_shared_sessions' as tbl, 'sessions' as event, profile_id, format('id = %L', id) as key from public.qorpera_shared_sessions
@@ -267,6 +285,7 @@ begin
 		from public.qorpera_company_files where profile_id in ('11530000-0000-4000-8000-000000000010', '11530000-0000-4000-8000-000000000011')
 		union all select 'qorpera_company_sidebar_revisions', 'sidebar', profile_id, format('profile_id = %L', profile_id)
 		from public.qorpera_company_sidebar_revisions where profile_id in ('11530000-0000-4000-8000-000000000010', '11530000-0000-4000-8000-000000000011')
+		order by 1, 4
 	loop
 		perform pg_temp.clear();
 		execute format('update public.%I set updated_at = updated_at where %s', v_row.tbl, v_row.key);
@@ -276,7 +295,8 @@ begin
 		select coalesce(string_agg(pg_temp.who(member), ' ' order by pg_temp.who(member)), '') into v_got
 		from pg_temp.users() as member where exists (select 1 from realtime.messages as message
 			where message.topic = public.qorpera_live_hint_topic(v_row.profile_id, member) and message.event = v_row.event);
-		perform pg_temp.same(v_got, v_want, format('who hears of %s %s', v_row.tbl, v_row.key));
+		execute format('select to_jsonb(changed)::text from public.%I as changed where %s', v_row.tbl, v_row.key) into v_changed;
+		perform pg_temp.same(v_got, v_want, format('who hears of %s %s, %s', v_row.tbl, v_row.key, v_changed));
 		perform pg_temp.same((select count(*)::text from realtime.messages where topic like 'qorpera-live-%'
 			and (substring(topic from 14 for 36)::uuid <> v_row.profile_id or event <> v_row.event)), '0',
 			format('%s %s hints nothing else', v_row.tbl, v_row.key));

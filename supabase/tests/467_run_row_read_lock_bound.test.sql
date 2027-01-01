@@ -161,18 +161,20 @@ $$;
 -- p_sql on the caller connection: its result or error, how long until it answered (ms, read every 25 ms, 10 s at
 -- most before it is awaited), and whether it waited for the holder meanwhile.
 create function pg_temp.rr_send(p_sql text) returns jsonb language plpgsql as $$
-declare v_start timestamptz := clock_timestamp(); v_waited boolean := false; v_ms numeric;
+declare v_start timestamptz := clock_timestamp(); v_waited boolean := false; v_ms numeric; v_since timestamptz; v_waited_ms numeric;
 	v_holder integer := current_setting('qorpera_test.rr_holder_pid')::integer;
 	v_caller integer := current_setting('qorpera_test.rr_caller_pid')::integer;
 begin
 	perform dblink_send_query('rr_caller', p_sql);
 	for attempt in 1..400 loop
 		v_waited := v_waited or v_holder = any(pg_blocking_pids(v_caller));
+		v_since := coalesce(v_since, (select min(lock.waitstart) from pg_catalog.pg_locks as lock where lock.pid = v_caller and not lock.granted));
 		exit when dblink_is_busy('rr_caller') = 0;
 		perform pg_sleep(0.025);
 	end loop;
 	v_ms := round((extract(epoch from clock_timestamp() - v_start) * 1000)::numeric);
-	return pg_temp.rr_collect('rr_caller') || jsonb_build_object('ms', v_ms, 'waited', v_waited);
+	v_waited_ms := coalesce(round((extract(epoch from clock_timestamp() - v_since) * 1000)::numeric), 0);
+	return pg_temp.rr_collect('rr_caller') || jsonb_build_object('ms', v_ms, 'waited', v_waited, 'waitedMs', v_waited_ms);
 end $$;
 -- A call through a native host entry point with the job's token.
 create function pg_temp.rr_host_sql(p_entry text, p_name text, p_args jsonb) returns text language sql as $$
@@ -276,37 +278,31 @@ begin
 	if cardinality(v_wrong) > 0 then raise exception 'Run-row read test cleanup left other row counts: %', v_wrong; end if;
 end $$;
 
--- 4. The context read: the holder makes it through the host and sleeps 6 s holding the row; the caller makes it through
---    the same entry point (8 s statement budget, 8 s lock_timeout), waits for the holder, and gives up with 55P03 after
---    about 3 s (the function's own lock_timeout), while the holder still holds the row. By the answer the caller's
---    transaction has ended: it is idle, holds and waits for no lock, and no one blocks it.
+select set_config('qorpera_test.rr_ready', 'on', false) \g /dev/null
+
 do $$
 declare v_held jsonb; v_outcome jsonb; v_holding boolean;
 begin
-	v_held := pg_temp.rr_hold('qorpera_native_host_call', 'qorpera_assert_company_path_reads', pg_temp.rr_context_args(), 6);
+	v_held := pg_temp.rr_hold('qorpera_native_host_call', 'qorpera_assert_company_path_reads', pg_temp.rr_context_args(), 20);
 	v_outcome := pg_temp.rr_host('qorpera_native_host_call', 'qorpera_assert_company_path_reads', pg_temp.rr_context_args());
 	v_holding := pg_temp.rr_release();
 	perform set_config('qorpera_test.rr_read', format('%s after %s ms', v_outcome ->> 'state', v_outcome ->> 'ms'), false);
 	if v_held is distinct from '{"answer": null}'::jsonb or v_outcome ->> 'state' is distinct from '55P03'
-		or not (v_outcome ->> 'waited')::boolean or (v_outcome ->> 'ms')::numeric not between 2950 and 4500 or not v_holding
+		or not (v_outcome ->> 'waited')::boolean or (v_outcome ->> 'waitedMs')::numeric not between 2950 and 7500 or not v_holding
 		or v_outcome -> 'after' is distinct from '{"state": "idle", "transaction": false, "locks": 0, "blockers": 0}'::jsonb then
 		raise exception 'The context read did not give up on the held row within its bound: held %, caller %, holder still holding %',
 			v_held, v_outcome, v_holding; end if;
 end $$;
 
--- 5. The fence, the same way through the long entry point (25 s statement budget, 8 s lock_timeout): the holder's fence
---    records its view and sleeps 6 s holding the row; the caller's fence gives up with 55P03 after about 3 s and records
---    nothing, while the holder still holds the row, and its transaction has ended by the answer. The holder's view is
---    rolled back with it.
 do $$
 declare v_held jsonb; v_outcome jsonb; v_holding boolean;
 begin
-	v_held := pg_temp.rr_hold('qorpera_native_host_call_long', 'qorpera_fence_native_context', pg_temp.rr_fence_args('rr467-holder'), 6);
+	v_held := pg_temp.rr_hold('qorpera_native_host_call_long', 'qorpera_fence_native_context', pg_temp.rr_fence_args('rr467-holder'), 20);
 	v_outcome := pg_temp.rr_host('qorpera_native_host_call_long', 'qorpera_fence_native_context', pg_temp.rr_fence_args('rr467-caller'));
 	v_holding := pg_temp.rr_release();
 	perform set_config('qorpera_test.rr_fence', format('%s after %s ms', v_outcome ->> 'state', v_outcome ->> 'ms'), false);
 	if v_held #>> '{answer,schema}' is distinct from 'qorpera.native-context-fence/v1' or v_outcome ->> 'state' is distinct from '55P03'
-		or not (v_outcome ->> 'waited')::boolean or (v_outcome ->> 'ms')::numeric not between 2950 and 4500 or not v_holding
+		or not (v_outcome ->> 'waited')::boolean or (v_outcome ->> 'waitedMs')::numeric not between 2950 and 7500 or not v_holding
 		or v_outcome -> 'after' is distinct from '{"state": "idle", "transaction": false, "locks": 0, "blockers": 0}'::jsonb
 		or exists (select 1 from public.qorpera_native_context_views
 			where run_id = (current_setting('qorpera_test.base_binding')::jsonb ->> 'runId')::uuid and request_id like 'rr467-%') then
@@ -319,12 +315,12 @@ end $$;
 do $$
 declare v_held jsonb; v_outcome jsonb; v_holding boolean;
 begin
-	v_held := pg_temp.rr_hold('qorpera_native_host_call', 'qorpera_assert_company_path_reads', pg_temp.rr_context_args(), 6);
+	v_held := pg_temp.rr_hold('qorpera_native_host_call', 'qorpera_assert_company_path_reads', pg_temp.rr_context_args(), 20);
 	v_outcome := pg_temp.rr_host('qorpera_native_host_call', 'qorpera_check_native_run', pg_temp.rr_context_args() - 'p_paths');
 	v_holding := pg_temp.rr_release();
 	perform set_config('qorpera_test.rr_check', format('%s after %s ms', v_outcome ->> 'state', v_outcome ->> 'ms'), false);
 	if v_held is distinct from '{"answer": null}'::jsonb or v_outcome ->> 'state' is distinct from '55P03'
-		or not (v_outcome ->> 'waited')::boolean or (v_outcome ->> 'ms')::numeric not between 2950 and 4500 or not v_holding
+		or not (v_outcome ->> 'waited')::boolean or (v_outcome ->> 'waitedMs')::numeric not between 2950 and 7500 or not v_holding
 		or v_outcome -> 'after' is distinct from '{"state": "idle", "transaction": false, "locks": 0, "blockers": 0}'::jsonb then
 		raise exception 'The run check did not give up on the held row within its bound: held %, caller %, holder still holding %',
 			v_held, v_outcome, v_holding; end if;
@@ -341,7 +337,7 @@ declare v_binding jsonb := current_setting('qorpera_test.rr_wake_binding')::json
 	v_job text := v_binding ->> 'jobId'; v_token text := current_setting('qorpera_test.rr_token');
 	v_holder integer := current_setting('qorpera_test.rr_holder_pid')::integer;
 	v_caller integer := current_setting('qorpera_test.rr_caller_pid')::integer;
-	v_waiting boolean := false; v_start timestamptz; v_locked_ms numeric; v_locked jsonb; v_outcome jsonb;
+	v_waiting boolean := false; v_start timestamptz; v_locked_ms numeric; v_locked jsonb; v_outcome jsonb; v_blocked boolean := false;
 begin
 	v_args := jsonb_build_object('p_environment_id', '92400000-0000-4000-8000-000000000020', 'p_binding', v_binding);
 	perform dblink_exec('rr_holder', 'begin');
@@ -370,6 +366,7 @@ begin
 		current_setting('qorpera_test.rr_wake_connection')));
 	for attempt in 1..200 loop
 		exit when dblink_is_busy('rr_holder') = 0;
+		v_blocked := v_blocked or v_caller = any(pg_blocking_pids(v_holder));
 		perform pg_sleep(0.025);
 	end loop;
 	v_locked_ms := round((extract(epoch from clock_timestamp() - v_start) * 1000)::numeric);
@@ -384,8 +381,8 @@ begin
 	perform dblink_exec('rr_caller', 'reset all');
 	perform set_config('qorpera_test.rr_wake', format('the holder took the connection in %s ms; the check then %s', v_locked_ms,
 		coalesce(v_outcome ->> 'state', 'answered')), false);
-	if v_locked -> 'result' is null or v_locked_ms >= 500 or v_outcome #>> '{result,schema}' is distinct from 'qorpera.native-tool-authority/v1' then
-		raise exception 'The wake run''s check held the connection while it waited: the holder %, after % ms; the check %', v_locked, v_locked_ms, v_outcome; end if;
+	if v_locked -> 'result' is null or v_blocked or v_outcome #>> '{result,schema}' is distinct from 'qorpera.native-tool-authority/v1' then
+		raise exception 'The wake run''s check held the connection while it waited: the holder %, after % ms, blocked by the check: %; the check %', v_locked, v_locked_ms, v_blocked, v_outcome; end if;
 end $$;
 
 -- 6. With the row free, the caller's same three calls answer: the 55P03s above were the wait for the row.

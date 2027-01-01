@@ -1,8 +1,8 @@
 # Hosted database: migrations and SQL tests
 
 - `migrations/` — the schema, applied in name order. A migration runs once; later changes are new files.
-- `tests/*.test.sql` — SQL regression tests, run in name order on one database (`tests/bootstrap.sql` stands in
-  for the Supabase roles and schemas first). `tests/fixtures/` holds setup shared by tests and scripts.
+- `tests/*.test.sql` — SQL regression tests (`tests/bootstrap.sql` stands in for the Supabase roles and schemas
+  first). `tests/fixtures/` holds setup shared by tests and scripts.
 
 ## Running the tests
 
@@ -17,8 +17,17 @@ node scripts/run-on-node.mjs hosted-db -- --only 810,811       # every migration
 
 `--only` is for trying your own tests while you work. It still replays every migration, but skips the other
 SQL tests (with `--scripts`, the scripts still run in full), and a narrowed run never posts the suite's status
-on the commit. The tests share one database in order, so a narrowed run can miss what earlier tests leave
-behind: a hand-off still needs `changed`.
+on the commit: a hand-off still needs `changed`.
+
+The tests run on several databases of one server, as many as the free memory and the cores carry, and each database
+takes the slowest test that is left. Only the tests up to 200 read what an earlier one keeps, so they stay together in
+their order. From 201 on a test stands by itself: one that ends with a rollback may follow any other, and after one that
+keeps rows or opens connections of its own (`dblink`) the database is made afresh. Never rely on a row, a statistic or a
+sequence of an earlier test.
+
+`scripts/test-hosted-db-times.json` holds the seconds each test took, only to start the slow ones first; a test that is
+not in it counts as slow. Refresh it on a quiet machine with `node scripts/test-hosted-db.mjs --keep-times`, which writes
+it when every test passed.
 Never run PostgreSQL, Docker or the tests on a Mac.
 
 One run starts one PostgreSQL and replays the migrations once, in one `psql` process that opens a fresh

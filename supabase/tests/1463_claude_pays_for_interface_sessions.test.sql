@@ -1228,18 +1228,19 @@ rollback to savepoint cis_people;
 
 do $$
 declare v_dana constant uuid := pg_temp.cis_dana(); v_session uuid; v_turn jsonb; v_round integer; v_row public.qorpera_surface_sessions;
-	v jsonb; v_wait interval;
+	v jsonb; v_before timestamptz; v_wait interval;
 begin
 	v_session := pg_temp.cis_start(v_dana, 'Refused');
 	for v_round in 1..7 loop
 		v_turn := pg_temp.cis_turn(v_session);
 		perform public.qorpera_record_provider_usage_signal(v_turn - array['worker', 'surfaceLease'], 'sign_in_refused');
+		v_before := clock_timestamp();
 		perform pg_temp.cis_fail(v_turn, 'CODING_CLAUDE_SIGNED_OUT');
 		v_row := pg_temp.cis_session(v_session);
-		v_wait := v_row.lease_expires_at - clock_timestamp();
 		if v_round <= 5 then
+			v_wait := (array[1, 2, 4, 8, 15])[v_round] * interval '1 minute';
 			perform pg_temp.base_assert(v_row.state = 'queued' and v_row.retry_count = 0
-				and v_wait between (array[1, 2, 4, 8, 15])[v_round] * interval '45 seconds' and (array[1, 2, 4, 8, 15])[v_round] * interval '75 seconds'
+				and v_row.lease_expires_at between v_before + 0.8 * v_wait and clock_timestamp() + 1.2 * v_wait
 				and pg_temp.cis_line(v_session) like '%tries again by itself in a few minutes.' and pg_temp.cis_read(v_dana, v_session) ->> 'state' = 'ok',
 				'30: a refused sign-in waits a while and spends nothing, round ' || v_round || ': ' || to_jsonb(v_row)::text);
 			v := pg_temp.cis_claim('sessions');

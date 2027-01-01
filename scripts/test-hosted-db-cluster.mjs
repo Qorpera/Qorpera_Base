@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { buildContainerName, checkLocale, LOCALE_QUERY, POSTGRES_IMAGE, POSTGRES_LOCALE, sortMigrationNames } from "./test-hosted-db.mjs";
 
@@ -45,6 +46,9 @@ export const FAST_POSTGRES_ARGS = [
 	"max_wal_size=512MB",
 	"-c",
 	"max_locks_per_transaction=640",
+	// WHY: an autovacuum between two tests can leave the statistics of an empty table, which the next test then plans on.
+	"-c",
+	"autovacuum=off",
 ];
 
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
@@ -233,6 +237,9 @@ export function sessionOutput(child, sql) {
 		});
 	});
 }
+
+const QUEUE_MARK = "== hosted-db queue:";
+export const queueMark = (name) => `\\warn '${QUEUE_MARK}${name}'\n`;
 
 export class HostedDbCluster {
 	container;
@@ -442,6 +449,34 @@ export class HostedDbCluster {
 			child.on("close", (code, signal) => {
 				if (code === 0) resolveScript();
 				else rejectScript(new Error(`psql on ${database} failed (exit ${code ?? signal}):\n${stderr}`));
+			});
+		});
+	}
+
+	queueInBackground(database, next, onTest) {
+		const child = spawn("docker", this.psqlArgs(database, ["-q"]), { cwd: repositoryRoot, stdio: ["pipe", "inherit", "pipe"] });
+		let stderr = "";
+		const feed = () => {
+			const text = next();
+			if (text === null) child.stdin.end();
+			else child.stdin.write(`${text}${queueMark("")}`);
+		};
+		child.stdin.on("error", () => {});
+		createInterface({ input: child.stderr }).on("line", (line) => {
+			if (!line.startsWith(QUEUE_MARK)) {
+				stderr = `${stderr}${line}\n`.slice(-8000);
+				return;
+			}
+			onTest(line.slice(QUEUE_MARK.length) || null);
+			if (line === QUEUE_MARK) feed();
+		});
+		child.stdin.write("\\o /dev/null\n");
+		feed();
+		return new Promise((resolveQueue, rejectQueue) => {
+			child.on("error", rejectQueue);
+			child.on("close", (code, signal) => {
+				if (code === 0) resolveQueue();
+				else rejectQueue(new Error(`psql on ${database} failed (exit ${code ?? signal}):\n${stderr}`));
 			});
 		});
 	}

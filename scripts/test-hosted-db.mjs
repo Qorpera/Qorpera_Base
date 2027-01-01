@@ -1,10 +1,10 @@
 import { spawn } from "node:child_process";
-import { closeSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { closeSync, existsSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { availableParallelism, freemem, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { HostedDbCluster, migrationNames, sessionPerFile } from "./test-hosted-db-cluster.mjs";
+import { HostedDbCluster, migrationNames, queueMark, sessionPerFile } from "./test-hosted-db-cluster.mjs";
 
 // WHY: Bookworm glibc image avoids musl allocator/page-fault overhead (~2x CPU) and matches production's glibc PostgreSQL.
 export const POSTGRES_IMAGE =
@@ -20,21 +20,7 @@ export function checkLocale(line) {
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-export const SQL_TEST_DATABASES = [
-	["qorpera_test", ""],
-	["qorpera_test_2", "508"],
-	["qorpera_test_3", "510"],
-	["qorpera_test_4", "676"],
-	["qorpera_test_5", "840"],
-	["qorpera_test_6", "965"],
-	["qorpera_test_7", "1211"],
-	["qorpera_test_8", "1251"],
-	["qorpera_test_9", "1524"],
-	["qorpera_test_10", "1525"],
-	["qorpera_test_11", "1526"],
-	["qorpera_test_12", "1528"],
-	["qorpera_test_13", "1529"],
-];
+const TIMES_FILE = join(repositoryRoot, "scripts", "test-hosted-db-times.json");
 
 export function compareTestNames(a, b) {
 	const numA = /^(\d+)/.exec(a);
@@ -64,6 +50,8 @@ export function sortMigrationNames(names) {
 const FIXTURE_DIRECTIVE = /^-- @fixture ([0-9a-z_.-]+\.test\.sql) until "([^"\n]+)"\n/;
 const BATCH_SAVEPOINT = "qorpera_batch_fixture";
 const BATCH_LIMIT = 16;
+const BATCH_SECONDS = 10;
+const FIRST_FREE_TEST = "201";
 const DISALLOWED_BATCH_META = /^\s*\\(?!g\s+\/dev\/null\b|echo\b)/m;
 const DISALLOWED_BATCH_SQL =
 	/\b(?:listen|unlisten|notify|pg_advisory|pg_locks|pg_stat_activity|pg_backend_pid|dblink|discard|prepare\s+transaction|vacuum|reindex|cluster|alter\s+system|set\s+transaction|qorpera_batch_fixture)\b/i;
@@ -219,7 +207,7 @@ function inspectFixturePrefix(fixtureName, marker, read, expandedCache, prefixCa
 }
 
 function inspectBatchableFixtureTest(name, read, expandedCache, prefixCache) {
-	if (compareTestNames(name, "201") < 0) return { batchable: null, rolledBack: false };
+	if (compareTestNames(name, FIRST_FREE_TEST) < 0) return { batchable: null, rolledBack: false };
 	const source = read(name);
 	const directive = FIXTURE_DIRECTIVE.exec(source);
 	if (!directive) return { batchable: null, rolledBack: null };
@@ -275,7 +263,7 @@ function expandTestFixtureCached(name, read, chain, cache) {
 	return expanded;
 }
 
-export function planSqlTestBatches(tests, read, limit = BATCH_LIMIT) {
+export function planSqlTestBatches(tests, read, { limit = BATCH_LIMIT, secondsOf = () => 0 } = {}) {
 	const readCache = new Map();
 	const cachedRead = (name) => {
 		if (!readCache.has(name)) readCache.set(name, read(name));
@@ -283,39 +271,80 @@ export function planSqlTestBatches(tests, read, limit = BATCH_LIMIT) {
 	};
 	const expandedCache = new Map();
 	const prefixCache = new Map();
+	const single = (name, keeps) => ({ type: "single", name, sql: expandTestFixtureCached(name, cachedRead, [], expandedCache), keeps });
 	const plan = [];
 	const open = new Map();
-	const flush = () => {
-		open.clear();
-	};
 	for (const name of tests) {
 		const { batchable, rolledBack } = inspectBatchableFixtureTest(name, cachedRead, expandedCache, prefixCache);
-		if (batchable) {
+		const seconds = secondsOf(name);
+		if (batchable && seconds < BATCH_SECONDS) {
 			let batch = open.get(batchable.key);
-			if (!batch || batch.items.length >= limit) {
-				batch = { type: "batch", prefix: batchable.prefix, items: [] };
+			if (!batch || batch.items.length >= limit || batch.seconds + seconds > BATCH_SECONDS) {
+				batch = { type: "batch", prefix: batchable.prefix, items: [], seconds: 0, keeps: false };
 				plan.push(batch);
 				open.set(batchable.key, batch);
 			}
 			batch.items.push({ name, body: batchable.body });
+			batch.seconds += seconds;
+		} else if (batchable) {
+			plan.push(single(name, false));
 		} else {
-			const expanded = expandTestFixtureCached(name, cachedRead, [], expandedCache);
-			if (open.size > 0) {
-				const safe =
-					compareTestNames(name, "201") >= 0 &&
-					(rolledBack !== null ? rolledBack : isSingleRolledBackTransaction(expanded));
-				if (!safe) flush();
-			}
-			plan.push({ type: "single", name, sql: expanded });
+			const entry = single(name, true);
+			entry.keeps = !(rolledBack ?? isSingleRolledBackTransaction(entry.sql)) || /\bdblink/i.test(entry.sql);
+			plan.push(entry);
 		}
 	}
 	return plan.map((entry) => {
-		if (entry.type === "batch" && entry.items.length === 1) {
-			const [{ name }] = entry.items;
-			return { type: "single", name, sql: expandTestFixtureCached(name, cachedRead, [], expandedCache) };
-		}
-		return entry;
+		if (entry.type === "single") return entry;
+		const { seconds, ...batch } = entry;
+		return batch.items.length === 1 ? single(batch.items[0].name, false) : batch;
 	});
+}
+
+const namesOf = (entry) => (entry.type === "single" ? [entry.name] : entry.items.map(({ name }) => name));
+
+export function planSqlTestUnits(tests, read, secondsOf) {
+	const plan = planSqlTestBatches(tests, read, { secondsOf });
+	const isEarly = (entry) => entry.type === "single" && compareTestNames(entry.name, FIRST_FREE_TEST) < 0;
+	const early = plan.filter(isEarly);
+	return [...(early.length ? [early] : []), ...plan.filter((entry) => !isEarly(entry)).map((entry) => [entry])]
+		.map((entries) => {
+			const names = entries.flatMap(namesOf);
+			return {
+				entries,
+				names,
+				keeps: entries.some((entry) => entry.keeps),
+				seconds: names.reduce((sum, name) => sum + secondsOf(name), 0),
+			};
+		})
+		.sort((a, b) => b.seconds - a.seconds);
+}
+
+export function expectedSeconds(times) {
+	const known = Object.values(times).sort((a, b) => a - b);
+	const guess = known[Math.floor(known.length * 0.9)] ?? 1;
+	return (name) => times[name] ?? guess;
+}
+
+export function keptTimes(times, measured, all) {
+	const merged = { ...times, ...Object.fromEntries(measured) };
+	return Object.fromEntries(all.filter((name) => merged[name] !== undefined).map((name) => [name, Math.max(0.1, Math.round(merged[name] * 10) / 10)]));
+}
+
+const SERVER_MB = 1024;
+const DATABASE_MB = 512;
+const SCRIPTS_MB = 1536;
+const LEFT_FREE_MB = 5120;
+export const MOST_DATABASES = 16;
+
+export function databaseCount(units, { cores, availableMb, withScripts = false }) {
+	const fit = Math.floor((availableMb - LEFT_FREE_MB - SERVER_MB - (withScripts ? SCRIPTS_MB : 0)) / DATABASE_MB);
+	return Math.max(1, Math.min(units.length, cores, fit, MOST_DATABASES));
+}
+
+function availableMegabytes() {
+	const line = existsSync("/proc/meminfo") ? /^MemAvailable:\s+(\d+) kB$/m.exec(readFileSync("/proc/meminfo", "utf8")) : null;
+	return line ? Number(line[1]) / 1024 : freemem() / 1024 / 1024;
 }
 
 export function expandTestFixture(name, read, chain = []) {
@@ -421,43 +450,66 @@ async function reportEach(failed, started) {
 	}
 }
 
-async function runSqlTests(cluster, database, tests) {
-	const testsRoot = join(repositoryRoot, "supabase", "tests");
-	const read = (name) => readFileSync(join(testsRoot, name), "utf-8");
-	const plan = planSqlTestBatches(tests, read);
-	const copyMap = {};
-	let fixtureIndex = 0;
-	for (const entry of plan) {
-		if (entry.type === "single") {
-			copyMap[entry.name] = entry.sql;
-		} else {
-			entry.fixtureFile = `__fixture_${fixtureIndex++}.sql`;
-			copyMap[entry.fixtureFile] = `${entry.prefix}\nSAVEPOINT ${BATCH_SAVEPOINT};\n`;
-			for (const item of entry.items) copyMap[item.name] = item.body;
+function copyUnits(cluster, units) {
+	const copies = {};
+	for (const [index, entry] of units.flatMap(({ entries }) => entries).entries()) {
+		if (entry.type === "single") copies[entry.name] = entry.sql;
+		else {
+			entry.fixtureFile = `__fixture_${index}.sql`;
+			copies[entry.fixtureFile] = `${entry.prefix}\nSAVEPOINT ${BATCH_SAVEPOINT};\n`;
+			for (const item of entry.items) copies[item.name] = item.body;
 		}
 	}
-	const files = cluster.copyIn(copyMap);
-	const script = plan
-		.map((entry) => {
-			if (entry.type === "single") return `\\echo Running ${entry.name}\n${sessionPerFile(database, [files[entry.name]])}`;
-			const head = sessionPerFile(database, [files[entry.fixtureFile]]);
-			const body = entry.items
-				.map((item) => `\\echo Running ${item.name}\n\\i ${files[item.name]}\nROLLBACK TO SAVEPOINT ${BATCH_SAVEPOINT};\n`)
-				.join("");
-			return `${head}${body}ROLLBACK;\n`;
-		})
-		.join("");
-	await cluster.scriptInBackground(database, script, { progress: true });
+	return cluster.copyIn(copies);
 }
 
-const USAGE = "Usage: node scripts/test-hosted-db.mjs [--scripts] [--only <test>[,<test>...]]";
+function unitScript(database, unit, files) {
+	return unit.entries
+		.map((entry) => {
+			if (entry.type === "single") return `${queueMark(entry.name)}${sessionPerFile(database, [files[entry.name]])}`;
+			const [first] = entry.items;
+			const body = entry.items
+				.map((item) => `${item === first ? "" : queueMark(item.name)}\\i ${files[item.name]}\nROLLBACK TO SAVEPOINT ${BATCH_SAVEPOINT};\n`)
+				.join("");
+			return `${queueMark(first.name)}${sessionPerFile(database, [files[entry.fixtureFile]])}${body}ROLLBACK;\n`;
+		})
+		.join("");
+}
+
+async function runQueue(cluster, database, queue, files, measured) {
+	while (queue.length) {
+		await cluster.createManyAsync([database]);
+		let used = false;
+		let running = null;
+		const ended = (name) => {
+			if (running) measured.set(running.name, (performance.now() - running.since) / 1000);
+			running = name === null ? null : { name, since: performance.now() };
+			if (running) process.stdout.write(`Running ${name} on ${database}\n`);
+		};
+		const next = () => {
+			const unit = used ? undefined : queue.shift();
+			if (!unit) return null;
+			used = unit.keeps;
+			return unitScript(database, unit, files);
+		};
+		try {
+			await cluster.queueInBackground(database, next, ended);
+		} finally {
+			await cluster.dropAsync(database);
+		}
+	}
+}
+
+const USAGE = "Usage: node scripts/test-hosted-db.mjs [--scripts] [--keep-times] [--only <test>[,<test>...]]";
 
 export function parseArguments(args) {
 	let withScripts = false;
+	let keepTimes = false;
 	let only = null;
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i];
 		if (arg === "--scripts") withScripts = true;
+		else if (arg === "--keep-times") keepTimes = true;
 		else if (arg === "--only" || arg.startsWith("--only=")) {
 			const value = arg === "--only" ? args[++i] : arg.slice("--only=".length);
 			if (only !== null || !value) throw new Error(USAGE);
@@ -465,7 +517,7 @@ export function parseArguments(args) {
 			if (only.some((part) => !/^[0-9a-z_][0-9a-z_.-]*$/.test(part))) throw new Error(USAGE);
 		} else throw new Error(USAGE);
 	}
-	return { withScripts, only };
+	return { withScripts, keepTimes, only };
 }
 
 export function selectTests(tests, only) {
@@ -475,25 +527,8 @@ export function selectTests(tests, only) {
 	return tests.filter((test) => only.some((prefix) => test.startsWith(prefix)));
 }
 
-export function splitTests(tests, only, databases = SQL_TEST_DATABASES) {
-	if (only !== null) return [[databases[0][0], tests]];
-	return databases
-		.map(([database, first], index) => {
-			const next = databases[index + 1]?.[1];
-			return [
-				database,
-				tests.filter(
-					(test) =>
-						(first === "" || compareTestNames(test, first) >= 0) &&
-						(next === undefined || compareTestNames(test, next) < 0),
-				),
-			];
-		})
-		.filter(([, part]) => part.length > 0);
-}
-
 async function main() {
-	const { withScripts, only } = parseArguments(process.argv.slice(2));
+	const { withScripts, keepTimes, only } = parseArguments(process.argv.slice(2));
 	const testsRoot = join(repositoryRoot, "supabase", "tests");
 	const all = readdirSync(testsRoot)
 		.filter((name) => name.endsWith(".test.sql"))
@@ -503,6 +538,7 @@ async function main() {
 	}
 	const tests = selectTests(all, only);
 	const started = performance.now();
+	const availableMb = availableMegabytes();
 	const background = withScripts
 		? HOSTED_DB_SCRIPTS.filter((script) => OWN_SERVER_SCRIPTS.has(script)).map((script) => [script, startInBackground(script)])
 		: [];
@@ -521,32 +557,33 @@ async function main() {
 		process.stdout.write(`Started ${cluster.container} with ${how} in ${seconds(started)}\n`);
 
 		const testing = performance.now();
-		const databases = splitTests(tests, only);
-		await cluster.createManyAsync(databases.map(([database]) => database));
+		const times = JSON.parse(readFileSync(TIMES_FILE, "utf8"));
+		const queue = planSqlTestUnits(tests, (name) => readFileSync(join(testsRoot, name), "utf-8"), expectedSeconds(times));
+		const files = copyUnits(cluster, queue);
+		const count = databaseCount(queue, { cores: availableParallelism(), availableMb, withScripts });
+		const databases = Array.from({ length: count }, (_, index) => `qorpera_test_${index + 1}`);
 		if (withScripts)
 			shared = startInTurn(
 				HOSTED_DB_SCRIPTS.filter((name) => !OWN_SERVER_SCRIPTS.has(name)),
 				cluster.environment(),
 				(name) => (SECOND_LANE.has(name) ? 1 : THIRD_LANE.has(name) ? 2 : 0),
 			);
-		const results = await Promise.allSettled(
-			databases.map(async ([database, part]) => {
-				const since = performance.now();
-				try {
-					await runSqlTests(cluster, database, part);
-					if (databases.length > 1) process.stdout.write(`${part.length} tests passed on ${database} in ${seconds(since)}\n`);
-				} finally {
-					await cluster.dropAsync(database);
-				}
-			}),
-		);
+		const measured = new Map();
+		const results = await Promise.allSettled(databases.map((database) => runQueue(cluster, database, queue, files, measured)));
 		const errors = results.filter(({ status }) => status === "rejected");
 		for (const { reason } of errors) process.stdout.write(`${reason.message}\n`);
-		if (errors.length) failed.push("SQL tests");
-		else
+		const slowest = [...measured].sort(([, a], [, b]) => b - a).slice(0, 10);
+		process.stdout.write(`The slowest: ${slowest.map(([name, time]) => `${name} ${time.toFixed(1)} s`).join(", ")}\n`);
+		const unfinished = tests.filter((name) => !measured.has(name));
+		if (errors.length || unfinished.length) {
+			failed.push("SQL tests");
+			process.stdout.write(`${unfinished.length} of ${tests.length} tests did not pass or did not run: ${unfinished.join(", ")}\n`);
+		} else {
+			if (keepTimes) writeFileSync(TIMES_FILE, `${JSON.stringify(keptTimes(times, measured, all), null, "\t")}\n`);
 			process.stdout.write(
-				`Hosted database checks passed (${migrations} migrations, ${tests.length}${only ? ` of ${all.length}` : ""} tests) in ${seconds(testing)}\n`,
+				`Hosted database checks passed (${migrations} migrations, ${tests.length}${only ? ` of ${all.length}` : ""} tests) on ${databases.length} database${databases.length === 1 ? "" : "s"} in ${seconds(testing)}\n`,
 			);
+		}
 	} finally {
 		await reportEach(failed, shared);
 		cluster?.stop();

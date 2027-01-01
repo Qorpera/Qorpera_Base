@@ -293,7 +293,7 @@ $$;
 -- 4. The link program's connection ---------------------------------------------------------------------------------------
 do $$
 declare v_claim text := current_setting('qorpera_test.ca_claim_2'); v_answer jsonb; v_key text; v_again text; v_key2 text;
-	v_share jsonb; v_site text := pg_temp.ca_site('shop-app');
+	v_share jsonb; v_site text := pg_temp.ca_site('shop-app'); v_before timestamptz;
 begin
 	-- An ended claim, an unknown slug, a wrong or malformed secret, a malformed program id: all refused alike, and none
 	-- uses the claim.
@@ -308,13 +308,14 @@ begin
 	perform pg_temp.base_assert((select used_at is null and program_sha256 is null from public.qorpera_company_site_app_claims
 		where claim_sha256 = pg_temp.ca_sha(v_claim)), 'No refused attempt used the claim');
 	-- The claim: a new key, of which only the digest is kept, and the site's id.
+	v_before := clock_timestamp();
 	v_answer := pg_temp.ca_connect('shop-app', v_claim);
 	v_key := v_answer ->> 'key';
 	perform pg_temp.base_assert(pg_temp.ca_keys(v_answer) = array['key', 'port', 'siteId', 'state'] and v_answer ->> 'state' = 'ok'
 		and v_key ~ '^[A-Za-z0-9_-]{43}$' and v_key <> v_claim and v_answer -> 'port' = '3000'::jsonb and v_answer ->> 'siteId' = v_site,
 		'The claim is traded for a key: ' || v_answer::text);
 	perform pg_temp.base_assert((select app_key_sha256 = pg_temp.ca_sha(v_key) from public.qorpera_company_sites where slug = 'shop-app')
-		and (select used_at is not null and expires_at between clock_timestamp() + interval '1 minute' and clock_timestamp() + interval '2 minutes'
+		and (select used_at is not null and expires_at between v_before + interval '2 minutes' and clock_timestamp() + interval '2 minutes'
 				and program_sha256 = pg_temp.ca_sha(repeat('P', 43))
 			from public.qorpera_company_site_app_claims where claim_sha256 = pg_temp.ca_sha(v_claim)),
 		'The key''s digest is kept, the claim is the program''s and has 2 minutes more');

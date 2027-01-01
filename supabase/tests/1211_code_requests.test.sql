@@ -320,7 +320,7 @@ do $$
 declare v jsonb; v_item jsonb; v_bad jsonb; v_id uuid := current_setting('qorpera_test.req_first')::uuid; v_token uuid;
 	q public.qorpera_code_requests%rowtype; r public.qorpera_code_changes%rowtype; s public.qorpera_code_repositories%rowtype;
 	v_lost jsonb := '{"schema":"qorpera.code-request-finish/v1","state":"lost"}';
-	v_step_lost jsonb := '{"schema":"qorpera.code-request-step/v1","state":"lost"}';
+	v_step_lost jsonb := '{"schema":"qorpera.code-request-step/v1","state":"lost"}'; v_before timestamptz;
 	v_conflict jsonb := pg_temp.req_outcome('{"state":"refused","code":"CODE_HOST_UNDO_CONFLICT","paths":["src/a.ts","src/b.ts"]}');
 	i integer;
 begin
@@ -338,6 +338,7 @@ begin
 	perform pg_temp.base_assert(pg_temp.req_claim() = '[]'::jsonb, 'the company is being deleted');
 	delete from public.qorpera_company_deletions where profile_id = '92400000-0000-4000-8000-000000000010';
 	-- The claim: the request with its lease of five minutes, the target's two ends of main and the commit's message.
+	v_before := clock_timestamp();
 	v := pg_temp.req_claim();
 	v_item := v -> 0;
 	q := pg_temp.req_row(v_id);
@@ -348,7 +349,7 @@ begin
 				'mainBefore', pg_temp.rec_sha('c4'), 'mainAfter', pg_temp.rec_sha('c5')), 'andLater', false,
 			'message', 'Undo change 6: Session 6')
 		and v_token is not null and q.state = 'running' and q.lease_owner = 'exec-1170' and q.attempts = 1
-		and q.lease_until between clock_timestamp() + interval '299 seconds' and clock_timestamp() + interval '5 minutes',
+		and q.lease_until between v_before + interval '5 minutes' and clock_timestamp() + interval '5 minutes',
 		'the claim: ' || v::text);
 	-- While its lease lives nobody claims it again; the agent reads that it is being made.
 	perform pg_temp.base_assert(pg_temp.req_claim() = '[]'::jsonb and pg_temp.req_read(v_id) ->> 'state' = 'running', 'leased');
@@ -513,13 +514,14 @@ begin
 	-- Put off: back in the queue for two minutes. Then main no longer holds what the change did: nothing is undone.
 	v_id := (pg_temp.req_undo('undo-12', 1) ->> 'requestId')::uuid;
 	v_item := pg_temp.req_claim() -> 0;
+	v_before := clock_timestamp();
 	perform pg_temp.base_assert(pg_temp.req_finish(v_id, (v_item ->> 'token')::uuid, pg_temp.req_outcome('{"state":"busy"}'))
 		= pg_temp.req_recorded(null), 'put off');
 	q := pg_temp.req_row(v_id);
 	-- (What its job was given stays with the request: the next claim hands out the same.)
 	perform pg_temp.base_assert(q.state = 'queued' and q.lease_token is null and q.attempts = 1
 		and q.progress ? 'begun' and q.progress - 'begun' = '{}'
-		and q.not_before between clock_timestamp() + interval '119 seconds' and clock_timestamp() + interval '2 minutes'
+		and q.not_before between v_before + interval '2 minutes' and clock_timestamp() + interval '2 minutes'
 		and q.finished_at is null and pg_temp.req_claim() = '[]'::jsonb and pg_temp.req_read(v_id) ->> 'state' = 'queued',
 		'back in the queue: ' || to_jsonb(q)::text);
 	perform pg_temp.req_now(v_id);

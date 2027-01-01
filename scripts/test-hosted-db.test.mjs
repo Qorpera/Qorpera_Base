@@ -9,16 +9,19 @@ import {
 	buildContainerName,
 	checkLocale,
 	compareTestNames,
+	databaseCount,
+	expectedSeconds,
 	expandTestFixture,
+	keptTimes,
 	LOCALE_QUERY,
+	MOST_DATABASES,
 	POSTGRES_IMAGE,
 	POSTGRES_LOCALE,
 	parseArguments,
 	planSqlTestBatches,
-	SQL_TEST_DATABASES,
+	planSqlTestUnits,
 	selectTests,
 	sortMigrationNames,
-	splitTests,
 	startInTurn,
 } from "./test-hosted-db.mjs";
 import {
@@ -100,7 +103,7 @@ test("a test can run after another test's fixture section", () => {
 	assert.throws(() => expandTestFixture("396_cycle_a.test.sql", read), /fixture is unavailable/);
 });
 
-test("rolled-back @fixture tests sharing a prefix batch with SAVEPOINT and respect barriers", () => {
+test("rolled-back @fixture tests sharing a prefix batch with SAVEPOINT; a test that keeps anything, and a slow one, stands alone", () => {
 	const files = {
 		"150_early.test.sql": '-- @fixture 300_base.test.sql until "-- END FIXTURE"\nselect 10;\nrollback;\n',
 		"300_base.test.sql": "begin;\nselect 'commit';\n-- END FIXTURE\nselect 2;\nrollback;\n",
@@ -117,19 +120,18 @@ test("rolled-back @fixture tests sharing a prefix batch with SAVEPOINT and respe
 		readCounts.set(name, (readCounts.get(name) ?? 0) + 1);
 		return files[name];
 	};
-	const plan = planSqlTestBatches(Object.keys(files), read, 2);
-	assert.deepEqual(
-		plan.map((entry) => (entry.type === "single" ? ["single", entry.name] : ["batch", entry.items.map((item) => item.name)])),
-		[
-			["single", "150_early.test.sql"],
-			["single", "300_base.test.sql"],
-			["batch", ["310_a.test.sql", "320_b.test.sql"]],
-			["single", "330_locks.test.sql"],
-			["single", "340_c.test.sql"],
-			["single", "350_commits.test.sql"],
-			["batch", ["360_d.test.sql", "370_e.test.sql"]],
-		],
-	);
+	const plan = planSqlTestBatches(Object.keys(files), read, { limit: 2 });
+	const shown = (entries) =>
+		entries.map((entry) => [entry.type === "single" ? entry.name : entry.items.map((item) => item.name), entry.keeps]);
+	assert.deepEqual(shown(plan), [
+		["150_early.test.sql", true],
+		["300_base.test.sql", false],
+		[["310_a.test.sql", "320_b.test.sql"], false],
+		["330_locks.test.sql", false],
+		[["340_c.test.sql", "360_d.test.sql"], false],
+		["350_commits.test.sql", true],
+		["370_e.test.sql", false],
+	]);
 	for (const [name, count] of readCounts) {
 		assert.equal(count, 1, `expected single read for ${name}, got ${count}`);
 	}
@@ -137,6 +139,15 @@ test("rolled-back @fixture tests sharing a prefix batch with SAVEPOINT and respe
 	assert.equal(firstBatch.prefix, "begin;\nselect 'commit';\n");
 	assert.equal(firstBatch.items[0].body, "--\nselect 11;\n");
 	assert.equal(firstBatch.items[1].body, "--\nsavepoint inner_sp;\nselect 12;\nrollback to savepoint inner_sp;\n");
+	const seconds = { "320_b.test.sql": 30, "340_c.test.sql": 6, "360_d.test.sql": 6 };
+	const timed = planSqlTestBatches(Object.keys(files), (name) => files[name], { secondsOf: (name) => seconds[name] ?? 1 });
+	assert.deepEqual(shown(timed.filter((entry) => !entry.keeps)), [
+		["300_base.test.sql", false],
+		[["310_a.test.sql", "340_c.test.sql"], false],
+		["320_b.test.sql", false],
+		["330_locks.test.sql", false],
+		[["360_d.test.sql", "370_e.test.sql"], false],
+	]);
 });
 
 test("one psql process opens a fresh session for every file", () => {
@@ -424,10 +435,11 @@ process.exitCode = ${code};
 });
 
 test("--only keeps the named tests in order and refuses a value that matches none", () => {
-	assert.deepEqual(parseArguments([]), { withScripts: false, only: null });
-	assert.deepEqual(parseArguments(["--scripts", "--only", "811,818"]), { withScripts: true, only: ["811", "818"] });
-	assert.deepEqual(parseArguments(["--only=811_folder_company_search"]), {
+	assert.deepEqual(parseArguments([]), { withScripts: false, keepTimes: false, only: null });
+	assert.deepEqual(parseArguments(["--scripts", "--only", "811,818"]), { withScripts: true, keepTimes: false, only: ["811", "818"] });
+	assert.deepEqual(parseArguments(["--keep-times", "--only=811_folder_company_search"]), {
 		withScripts: false,
+		keepTimes: true,
 		only: ["811_folder_company_search"],
 	});
 	for (const bad of [
@@ -446,78 +458,72 @@ test("--only keeps the named tests in order and refuses a value that matches non
 	assert.throws(() => selectTests(tests, ["811", "999"]), /No hosted database test starts with: 999/);
 });
 
-test("the SQL tests split into contiguous runs, and --only keeps one run on qorpera_test", () => {
-	const tests = [
-		"000_schema_smoke.test.sql",
-		"040_account_separation.test.sql",
-		"200_deleted_profile_object_gc.test.sql",
-		"506_last.test.sql",
-		"508_first.test.sql",
-		"509_last.test.sql",
-		"510_first.test.sql",
-		"675_last.test.sql",
-		"676_first.test.sql",
-		"839_last.test.sql",
-		"840_first.test.sql",
-		"964_last.test.sql",
-		"965_first.test.sql",
-		"1100_four_digit.test.sql",
-		"1210_last.test.sql",
-		"1211_first.test.sql",
-		"1250_last.test.sql",
-		"1251_first.test.sql",
-		"1523_last.test.sql",
-		"1524_first.test.sql",
-		"1525_first.test.sql",
-		"1526_first.test.sql",
-		"1527_last.test.sql",
-		"1528_first.test.sql",
-		"1529_first.test.sql",
-		"company_end.test.sql",
-	];
-	const split = splitTests(tests, null);
-	assert.deepEqual(split, [
-		["qorpera_test", tests.slice(0, 4)],
-		["qorpera_test_2", tests.slice(4, 6)],
-		["qorpera_test_3", tests.slice(6, 8)],
-		["qorpera_test_4", tests.slice(8, 10)],
-		["qorpera_test_5", tests.slice(10, 12)],
-		["qorpera_test_6", tests.slice(12, 15)],
-		["qorpera_test_7", tests.slice(15, 17)],
-		["qorpera_test_8", tests.slice(17, 19)],
-		["qorpera_test_9", tests.slice(19, 20)],
-		["qorpera_test_10", tests.slice(20, 21)],
-		["qorpera_test_11", tests.slice(21, 23)],
-		["qorpera_test_12", tests.slice(23, 24)],
-		["qorpera_test_13", tests.slice(24)],
-	]);
-	// Every test runs once, in its usual order.
-	assert.deepEqual(split.flatMap(([, part]) => part), tests);
-	assert.deepEqual(splitTests(tests, ["8"]), [["qorpera_test", tests]]);
-	assert.deepEqual(splitTests(tests.slice(0, 3), null), [["qorpera_test", tests.slice(0, 3)]]);
+test("the slowest tests start first, each in a unit of its own, and the early ones stay together in order", () => {
+	const files = {
+		"000_first.test.sql": "begin;\nselect 0;\nrollback;\n",
+		"040_keeps.test.sql": "select 1;\n",
+		"200_reads_040.test.sql": "begin;\nselect 2;\nrollback;\n",
+		"300_base.test.sql": "begin;\nselect 3;\n-- END FIXTURE\nrollback;\n",
+		"310_a.test.sql": '-- @fixture 300_base.test.sql until "-- END FIXTURE"\nselect 4;\nrollback;\n',
+		"320_slow.test.sql": '-- @fixture 300_base.test.sql until "-- END FIXTURE"\nselect 5;\nrollback;\n',
+		"330_slower.test.sql": '-- @fixture 300_base.test.sql until "-- END FIXTURE"\nselect 6;\nrollback;\n',
+		"340_b.test.sql": '-- @fixture 300_base.test.sql until "-- END FIXTURE"\nselect 7;\nrollback;\n',
+		"350_commits.test.sql": "begin;\nselect 8;\ncommit;\n",
+	};
+	const secondsOf = expectedSeconds({ "320_slow.test.sql": 40, "330_slower.test.sql": 50, "310_a.test.sql": 2, "340_b.test.sql": 2 });
+	const tests = Object.keys(files);
+	const units = planSqlTestUnits(tests, (name) => files[name], (name) => (Number(name.slice(0, 3)) < 300 ? 1 : name.startsWith("35") ? 3.5 : secondsOf(name)));
 	assert.deepEqual(
-		splitTests(tests, null, [
-			["a", ""],
-			["b", "100"],
-			["c", "900"],
-		]),
+		units.map(({ names, keeps }) => [names, keeps]),
 		[
-			["a", tests.slice(0, 2)],
-			["b", tests.slice(2, 11)],
-			["c", tests.slice(11)],
+			[["300_base.test.sql"], false],
+			[["330_slower.test.sql"], false],
+			[["320_slow.test.sql"], false],
+			[["310_a.test.sql", "340_b.test.sql"], false],
+			[["350_commits.test.sql"], true],
+			[["000_first.test.sql", "040_keeps.test.sql", "200_reads_040.test.sql"], true],
 		],
 	);
-	assert.equal(SQL_TEST_DATABASES[0][0], "qorpera_test");
-	assert.equal(SQL_TEST_DATABASES[0][1], "");
-	for (let i = 2; i < SQL_TEST_DATABASES.length; i++)
-		assert.ok(compareTestNames(SQL_TEST_DATABASES[i - 1][1], SQL_TEST_DATABASES[i][1]) < 0);
+	assert.deepEqual(units.flatMap(({ names }) => names).sort(compareTestNames), tests);
+});
+
+test("a test without a time counts as slow, and a run that keeps its times replaces only what it measured", () => {
+	const times = Object.fromEntries(Array.from({ length: 10 }, (_, index) => [`30${index}_a.test.sql`, index + 1]));
+	assert.equal(expectedSeconds(times)("304_a.test.sql"), 5);
+	assert.equal(expectedSeconds(times)("999_new.test.sql"), 10);
+	assert.equal(expectedSeconds({})("999_new.test.sql"), 1);
+	assert.deepEqual(
+		Object.entries(
+			keptTimes({ "1_gone.test.sql": 9, "2_kept.test.sql": 8, "3_again.test.sql": 7 }, new Map([["3_again.test.sql", 1.2345], ["4_new.test.sql", 0.01]]), [
+				"2_kept.test.sql",
+				"3_again.test.sql",
+				"4_new.test.sql",
+				"5_not_run.test.sql",
+			]),
+		),
+		[
+			["2_kept.test.sql", 8],
+			["3_again.test.sql", 1.2],
+			["4_new.test.sql", 0.1],
+		],
+	);
+});
+
+test("as many databases as the free memory carries, never more than cores or units", () => {
+	const units = Array.from({ length: 40 }, () => ({ seconds: 1 }));
+	assert.equal(databaseCount(units, { cores: 10, availableMb: 20_000 }), 10);
+	assert.equal(databaseCount(units, { cores: 10, availableMb: 5120 + 1024 + 3 * 512 }), 3);
+	assert.equal(databaseCount(units, { cores: 10, availableMb: 5120 + 1024 + 6 * 512, withScripts: true }), 3);
+	assert.equal(databaseCount(units, { cores: 10, availableMb: 2000 }), 1);
+	assert.equal(databaseCount(units.slice(0, 2), { cores: 10, availableMb: 20_000 }), 2);
+	assert.equal(databaseCount(units, { cores: 64, availableMb: 200_000 }), MOST_DATABASES);
 });
 
 test("the lock table of the test server holds a played week in every database at once", () => {
 	const locksOfOnePlay = 3000;
 	const setting = FAST_POSTGRES_ARGS.find((arg) => arg.startsWith("max_locks_per_transaction="));
 	const defaultConnections = 100;
-	assert.ok(Number(setting.split("=")[1]) * defaultConnections >= 1.5 * SQL_TEST_DATABASES.length * locksOfOnePlay);
+	assert.ok(Number(setting.split("=")[1]) * defaultConnections >= 1.25 * MOST_DATABASES * locksOfOnePlay);
 });
 
 test("FAST_POSTGRES_ARGS keeps wal_level compatible with pg_basebackup", () => {
@@ -529,14 +535,14 @@ test("FAST_POSTGRES_ARGS keeps wal_level compatible with pg_basebackup", () => {
 	);
 });
 
-test("the tests that keep rows for later tests stay in the first database", () => {
-	const tests = readdirSync(join(dirname(fileURLToPath(import.meta.url)), "..", "supabase", "tests"))
+test("every SQL test of the repository is in one unit, and the tests that keep rows for a later one (200 and below) share one", () => {
+	const root = join(dirname(fileURLToPath(import.meta.url)), "..", "supabase", "tests");
+	const tests = readdirSync(root)
 		.filter((name) => name.endsWith(".test.sql"))
 		.sort(compareTestNames);
-	const [[first, kept], ...rest] = splitTests(tests, null);
-	assert.equal(first, "qorpera_test");
-	assert.ok(rest.length >= 1);
-	assert.deepEqual([kept, ...rest.map(([, part]) => part)].flat(), tests);
-	// The tests that keep rows for a later one (000 first, 040 and its readers up to 200) are all 200 or below.
-	for (const test of tests.filter((name) => compareTestNames(name, "201") < 0)) assert.ok(kept.includes(test), test);
+	const units = planSqlTestUnits(tests, (name) => readFileSync(join(root, name), "utf8"), () => 1);
+	assert.deepEqual(units.flatMap(({ names }) => names).sort(compareTestNames), tests);
+	const early = tests.filter((name) => compareTestNames(name, "201") < 0);
+	assert.ok(early.length > 1);
+	assert.deepEqual(units.find(({ names }) => names.includes(early[0])).names, early);
 });
