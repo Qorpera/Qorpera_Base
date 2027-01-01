@@ -49,7 +49,7 @@ import { fakeClient, previewFrame, storeWith, summary as surface } from "./surfa
 const LIST = threadExample.qorpera_read_threads.answer as ThreadList;
 const PAGE = threadExample.qorpera_read_thread.answer as unknown as Page;
 const THREAD = PAGE.thread.threadId;
-const SITE = PAGE.handIns[0]!;
+const SITE: ThreadHandIn = { ...PAGE.handIns[0]!, wishes: [] };
 const APP: ThreadHandIn = {
 	...SITE,
 	handInId: id(520),
