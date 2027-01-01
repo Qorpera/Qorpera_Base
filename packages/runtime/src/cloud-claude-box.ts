@@ -64,7 +64,7 @@ import {
 	withoutClaudeKeys,
 } from "./cloud-claude-key-use.ts";
 import type { CloudClaudePictures } from "./cloud-claude-picture-command.ts";
-import { ClaudeThreadMemory } from "./cloud-claude-thread-memory.ts";
+import { ClaudeThreadMemory, claudeRound } from "./cloud-claude-thread-memory.ts";
 import { ClaudeThreadTalk, claudeLinesAtOnce, claudeTakesWords } from "./cloud-claude-thread-talk.ts";
 import type { CloudCodexHomeMachine, CloudCodexHomeReview } from "./cloud-codex-home.ts";
 import { cloudHomeSftpBytes } from "./cloud-home-channel.ts";
@@ -1906,7 +1906,11 @@ export async function startClaudeCodeBox(
 		} catch (error) {
 			if (!(error instanceof ClaudeMemoryRefused) || !options.thread) throw error;
 			return await startBox(
-				{ ...options, prompt: options.thread.whenForgotten, thread: { ...options.thread, resumes: null } },
+				{
+					...options,
+					prompt: options.thread.whenForgotten,
+					thread: { ...options.thread, resumes: null, resumesFrom: null },
+				},
 				spawnBox,
 				progress,
 			);
@@ -1985,6 +1989,7 @@ async function startBox(
 		throw new Error("Invalid thread prompt");
 	if (options.thread && !THREAD_MEMORY_KEY.test(options.thread.memoryKey))
 		throw new Error("Invalid thread memory key");
+	if (options.thread && !claudeRound(options.thread.round)) throw new Error("Invalid thread round");
 	if (options.review && options.attachReviewer) throw new Error("One reviewer judges a run");
 	const { folders, cwd } = resolveBoxFoldersAndCwd(options.homeFolders, options.cwd);
 	const guardTools = normalizeSubagentGuardTools(options.subagentGuardTools);
@@ -2034,6 +2039,7 @@ async function startBox(
 	let refused = false;
 	let talk: ClaudeThreadTalk | undefined;
 	let heard: Promise<void> | undefined;
+	let saved = false;
 	const configFolder = "folder" in login && login.folder !== undefined ? login.folder : s.config;
 	const memory = options.thread
 		? new ClaudeThreadMemory({
@@ -2051,7 +2057,7 @@ async function startBox(
 			if (memory) {
 				await Promise.race([heard, delay(CLAUDE_BOX_CLOSE_MS, undefined, { ref: false })]);
 				await talk?.end();
-				if (!refused) await memory.end(talk?.conversationId, talk?.lastRow);
+				if (!refused) saved = await memory.end(talk?.conversationId, talk?.lastRow);
 				await memory.forget();
 			}
 			if (!refused && options.endSession && (filesOpened || (shellOf?.counts.channels ?? 0) > 0)) {
@@ -2412,6 +2418,9 @@ async function startBox(
 			memory.keepSaving(() => ({ id: talking.conversationId, row: talking.lastRow }));
 			spoken = {
 				resumed: resumed !== undefined,
+				get saved() {
+					return saved;
+				},
 				say: (words) => talking.say(words),
 				interrupt: async () => {
 					await talking.interrupt();

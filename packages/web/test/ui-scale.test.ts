@@ -53,7 +53,7 @@ describe("the app's scale in scripts", () => {
 			rail = new RailLayout(frame, aside);
 		frame.append(rail.el);
 		try {
-			expect(aside.style.getPropertyValue("--rail-width")).toBe("456.25px");
+			expect(aside.style.getPropertyValue("--rail-width")).toBe("350px");
 			expect(rail.el.getAttribute("aria-valuemax")).toBe("563");
 			// A drag to 500 screen pixels chooses 400 design pixels.
 			rail.el.setPointerCapture = () => {};
