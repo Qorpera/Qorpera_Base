@@ -47,8 +47,14 @@ plan, or the plan has no share for it. `payer` is the only member who can start 
 
 A thread writes to people outside with `send_mail` alone: every letter is reviewed first, and what it may promise is held to the agreements. But
 it also runs its own commands on its machine, and a mail provider's key that the company saved for its website is set in its shell. A letter
-sent with that key would go past all of it. So look first. This lists the names of the secrets the
-company's threads can see, never a value, and its mailboxes:
+sent with that key would go past all of it. So a thread gets only secrets that somebody has read and released for agents, and switching threads
+on is that look. These are the names to read, never a value. `{}` is a good answer:
+
+```sql
+select public.qorpera_threads_secret_names('<company id>');
+```
+
+This says where each one is seen, and lists the company's mailboxes:
 
 ```sql
 with company as (select profile_id, environment_id from public.qorpera_company_cofounders where profile_id = '<company id>'),
@@ -65,31 +71,35 @@ select 'mailbox', coalesce(public.qorpera_threads_mailbox(mailbox), mailbox.loca
 order by what desc, name, seen_in;
 ```
 
-Go through every `secret`. Can one write to people outside with it, such as a key for mail, text messages, chat, calls or a newsletter? Then do
+Go through every name. Can one write to people outside with it, such as a key for mail, text messages, chat, calls or a newsletter? Then do
 one of two things:
 
-- take the secret's grant away from every repository in `seen_in`, and run the query again. `everywhere, for threads that ... pays` is a
+- take the secret's grant away from every repository in `seen_in`, and ask for the names again. `everywhere, for threads that ... pays` is a
   member's own secret and has no grant: that member removes it;
 - or do not switch the company on.
 
-This holds with agreements as without them.
-
-With each repository's own secrets (#2713) the shell gets those of every thing, so the list is wide on purpose. A thread keeps the payer it was
-started with, so their own secrets are in it too. If a name does not tell what it is for, ask the company. A `mailbox` does not stand in the way: its letters go out with `send_mail` alone.
-It says whose letters the threads will see listed.
-
-No row at all is a good answer. A secret that is saved or granted later is in the shell from the next round on, so this is done again with
-every new secret, and it is part of watching (section 4).
+This holds with agreements as without them. One name can be two secrets, the company's and a member's own, and then it has two rows: read what
+each is for. If a name does not tell, ask the company. A thread keeps the payer it was started with, so their own secrets are in the list too. A
+`mailbox` does not stand in the way: its letters go out with `send_mail` alone. It says whose letters the threads will see listed.
 
 ### Then
 
+Hand in exactly the names you have read, and who read them. Without any secret the list is `array[]::text[]`.
+
 ```sql
-update public.qorpera_fill_places_companies set threads_from = now()
-where profile_id = '<company id>' and sentences_by = 'session' and threads_from is null returning profile_id, threads_from;
+select public.qorpera_switch_threads_on('<company id>', array['FIRST_NAME', 'SECOND_NAME'], '<who read them>');
 ```
 
-Worked: one row comes back. No row: nothing was changed; do step 2 again. Sessions that run already end as before, and the check-in
-starts no new ones.
+Worked: it answers with the time from which threads are on. Anything else is an error, and nothing was changed:
+
+| The error says | What to do |
+| --- | --- |
+| `Threads stay off. You have not read: ...` | look at those as well, and hand in all the names |
+| `Not there, or not any more: ...` | ask for the names again |
+| `This company is not prepared for threads` | step 2 |
+| `Threads are on in this company already, since ...` | nothing; a secret that came later is released by itself (section 4) |
+
+A plain update of `threads_from` is refused. Sessions that run already end as before, and the check-in starts no new ones.
 
 The payer starts a thread in the app. Within a minute or two it has a round:
 
@@ -124,9 +134,32 @@ all the same, it ends at once. The names, in the run's error and in `journalctl 
 
 ## 4. Watching
 
-Run the query of section 3 again whenever the company has saved or granted a secret.
+### A secret that came later
 
-The query above, whenever one likes. `thread_id` goes into these:
+A secret that is saved or granted after the switch is in no thread's shell and in no check of its work until somebody releases it, also when one
+of the same name was released before. The threads are told its name and that this is no fault. A new value of a released secret stays released. These wait, `{}` when there are none:
+
+```sql
+select public.qorpera_threads_secrets_not_released('<company id>');
+```
+
+The database log says each once, as a warning with the line that releases it. Look where it is seen with the longer query of section 3, and ask
+the same question: can one write to people outside with it? If so, leave it as it is, and no thread gets it. If not:
+
+```sql
+select public.qorpera_release_thread_secret('<company id>', 'ONE_NAME', '<who read it>');
+```
+
+Worked: it answers with the names that still wait. It releases every secret of that name that the company's threads see now. Their next round
+has it. Who read what, and when:
+
+```sql
+select name, released_by, released_at from public.qorpera_thread_secrets where profile_id = '<company id>' order by name;
+```
+
+### The threads
+
+The query of section 3 that shows `now`, whenever one likes. `thread_id` goes into these:
 
 ```sql
 select round.number, round.reason, round.started_at, round.ended_at, round.ended_as, round.moved, round.counted, round.left_off
@@ -183,4 +216,5 @@ where thread.profile_id = '<company id>' and round.ended_at is null;
 ```
 
 Threads, words and hand-ins stay. They can still be read, paused and ended. What waits for a yes can still get it, and a no still counts. Switched on
-again, the threads go on where they were.
+again, the threads go on where they were. That is section 3 from its beginning: all names are read again, and the record of who read them
+begins anew.
