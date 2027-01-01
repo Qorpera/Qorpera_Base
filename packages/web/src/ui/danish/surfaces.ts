@@ -439,6 +439,8 @@ export const SURFACES: Record<string, string> = {
 	"{names} and {count} more": "{names} og {count} mere",
 	"Stopped: {names}.": "Står stille: {names}.",
 	"Next to stop: {names}.": "Næste: {names}.",
+	"Goes on with fewer agents: {names}.": "Fortsætter med færre agenter: {names}.",
+	"Goes on with fewer agents": "Fortsætter med færre agenter",
 	Stopped: "Står stille",
 	"Next to stop": "Næste",
 	"Show each": "Vis hver",

@@ -27,6 +27,7 @@ export interface LoginMailJob extends LoginMailLease {
 	readonly until: string | null;
 	readonly stopped: readonly string[];
 	readonly next: readonly string[];
+	readonly fewer: readonly string[];
 }
 export interface LoginMail {
 	readonly to: string;
@@ -72,6 +73,7 @@ const WORDS = {
 		signIn: "Sign in again in Settings.",
 		stopped: (names: string) => `Stopped: ${names}.`,
 		next: (names: string) => `Next to stop: ${names}.`,
+		fewer: (names: string) => `Goes on with fewer agents: ${names}.`,
 		more: (names: string, count: number) => `${names} and ${count} more`,
 		choose: "At the top of the app you can move the check-ins to another login, or leave them off.",
 		open: "Open Qorpera",
@@ -103,6 +105,7 @@ const WORDS = {
 		signIn: "Log ind igen i Indstillinger.",
 		stopped: (names: string) => `Står stille: ${names}.`,
 		next: (names: string) => `Næste: ${names}.`,
+		fewer: (names: string) => `Fortsætter med færre agenter: ${names}.`,
 		more: (names: string, count: number) => `${names} og ${count} mere`,
 		choose: "Øverst i appen kan du flytte dem til et andet login eller lade dem være slået fra.",
 		open: "Åbn Qorpera",
@@ -154,13 +157,14 @@ function loginMailJob(value: unknown): LoginMailJob {
 	const until = raw.until ?? null;
 	const stopped = names(raw.stopped);
 	const next = names(raw.next);
+	const fewer = raw.fewer === undefined ? [] : names(raw.fewer);
 	if (
 		!trouble ||
 		recipientEmail.length > 320 ||
 		!EMAIL_PATTERN.test(recipientEmail) ||
 		(raw.provider !== "chatgpt" && raw.provider !== "claude") ||
 		(until !== null && (typeof until !== "string" || !Number.isFinite(Date.parse(until)))) ||
-		stopped.length + next.length === 0
+		stopped.length + next.length + fewer.length === 0
 	)
 		throw new Error("Invalid login mail");
 	return {
@@ -179,6 +183,7 @@ function loginMailJob(value: unknown): LoginMailJob {
 		until,
 		stopped,
 		next,
+		fewer,
 	};
 }
 
@@ -253,6 +258,7 @@ function sentences(job: LoginMailJob): { readonly first: string; readonly rest: 
 		advice(),
 		listed(job.stopped, say.stopped),
 		listed(job.next, say.next),
+		listed(job.fewer, say.fewer),
 	]
 		.filter(Boolean)
 		.join(" ");
@@ -265,13 +271,14 @@ export function buildLoginMail(job: LoginMailJob, appUrl: string): LoginMail {
 	const link = `${url.origin}/`;
 	const say = WORDS[job.language];
 	const { first, rest } = sentences(job);
+	const choose = job.stopped.length + job.next.length > 0 ? say.choose : undefined;
 	const line = (size: number, color: string, margin: string) =>
 		`margin:${margin};font-family:${FONT};font-size:${size}px;line-height:1.55;color:${color}`;
-	const html = `<!doctype html><html lang="${job.language}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"></head><body style="margin:0;padding:0;background:#f5f3ee"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f5f3ee"><tr><td align="center" style="padding:40px 16px 48px"><table role="presentation" width="520" cellspacing="0" cellpadding="0" style="max-width:520px;width:100%"><tr><td style="padding:0 6px 22px"><img src="${BRAND_ASSETS}/qorpera-lockup-light-800.png" alt="Qorpera" width="128" height="32" style="display:block;border:0"></td></tr><tr><td style="background:#ffffff;border-radius:18px;padding:30px 40px 36px;border:1px solid rgba(11,11,11,0.06)"><h1 style="margin:0 0 12px;font-family:${FONT};font-size:22px;line-height:1.3;font-weight:700;color:#161615">${escapeHtml(first)}</h1><p style="${line(15, "#5f6168", "0 0 14px")}">${escapeHtml(rest)}</p><p style="${line(15, "#5f6168", "0 0 22px")}">${escapeHtml(say.choose)}</p><table role="presentation" cellspacing="0" cellpadding="0"><tr><td style="background:#161615;border-radius:10px"><a href="${escapeHtml(link)}" style="display:inline-block;padding:14px 22px;font-family:${FONT};font-size:16px;font-weight:600;color:#ffffff;text-decoration:none">${escapeHtml(say.open)}</a></td></tr></table></td></tr><tr><td style="padding:22px 6px 0"><p style="${line(13.5, "#8b8b86", "0")}">${escapeHtml(say.why)}</p></td></tr></table></td></tr></table></body></html>`;
+	const html = `<!doctype html><html lang="${job.language}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"></head><body style="margin:0;padding:0;background:#f5f3ee"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f5f3ee"><tr><td align="center" style="padding:40px 16px 48px"><table role="presentation" width="520" cellspacing="0" cellpadding="0" style="max-width:520px;width:100%"><tr><td style="padding:0 6px 22px"><img src="${BRAND_ASSETS}/qorpera-lockup-light-800.png" alt="Qorpera" width="128" height="32" style="display:block;border:0"></td></tr><tr><td style="background:#ffffff;border-radius:18px;padding:30px 40px 36px;border:1px solid rgba(11,11,11,0.06)"><h1 style="margin:0 0 12px;font-family:${FONT};font-size:22px;line-height:1.3;font-weight:700;color:#161615">${escapeHtml(first)}</h1><p style="${line(15, "#5f6168", "0 0 14px")}">${escapeHtml(rest)}</p>${choose ? `<p style="${line(15, "#5f6168", "0 0 22px")}">${escapeHtml(choose)}</p>` : ""}<table role="presentation" cellspacing="0" cellpadding="0"><tr><td style="background:#161615;border-radius:10px"><a href="${escapeHtml(link)}" style="display:inline-block;padding:14px 22px;font-family:${FONT};font-size:16px;font-weight:600;color:#ffffff;text-decoration:none">${escapeHtml(say.open)}</a></td></tr></table></td></tr><tr><td style="padding:22px 6px 0"><p style="${line(13.5, "#8b8b86", "0")}">${escapeHtml(say.why)}</p></td></tr></table></td></tr></table></body></html>`;
 	return {
 		to: job.recipientEmail,
 		subject: shownName(first.replace(/\.$/, ""), SUBJECT_LENGTH),
-		text: [first, rest, say.choose, `${say.open}: ${link}`, say.why].join("\n\n"),
+		text: [first, rest, choose, `${say.open}: ${link}`, say.why].filter(Boolean).join("\n\n"),
 		html,
 	};
 }
