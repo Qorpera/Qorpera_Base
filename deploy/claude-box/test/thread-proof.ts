@@ -193,18 +193,19 @@ interface Started {
 	conversation(): string;
 }
 
+const closings = { saved: 0, unsaved: 0 };
 async function start(
 	port: number,
 	home: string,
 	kind: LoginKind,
-	options: { resumes?: string | null; saveEveryMs?: number; store?: ThreadMemoryStore; prompt?: string } & Partial<Pick<ClaudeCodeBoxOptions, "systemNote" | "attachReviewer" | "tmpDir">> = {},
+	options: { resumes?: string | null; round?: number; resumesFrom?: number; saveEveryMs?: number; store?: ThreadMemoryStore; prompt?: string } & Partial<Pick<ClaudeCodeBoxOptions, "systemNote" | "attachReviewer" | "tmpDir">> = {},
 ): Promise<Started> {
 	const { login, folder } = makeLogin(kind);
 	const channel = homeChannel(home);
 	const sessionId = randomUUID();
 	const machineId = randomUUID();
 	let child: ChildProcess | undefined;
-	const { resumes = null, saveEveryMs = 60_000, store, prompt = "First word", ...more } = options;
+	const { resumes = null, round = resumes === null ? 1 : 2, resumesFrom = 1, saveEveryMs = 60_000, store, prompt = "First word", ...more } = options;
 	const box = await startClaudeCodeBox(
 		{
 			configuration,
@@ -219,7 +220,7 @@ async function start(
 			model: "claude-opus-5-6",
 			effort: "high",
 			signal: AbortSignal.timeout(300_000),
-			thread: { resumes, whenForgotten: "You have forgotten everything. Your goal is OSPREY.", memoryKey: KEY, store: store ?? machineThreadMemoryStore({ channel, sessionId, machineId }), saveEveryMs },
+			thread: { round, resumes, resumesFrom: resumes === null ? null : resumesFrom, whenForgotten: "You have forgotten everything. Your goal is OSPREY.", memoryKey: KEY, store: store ?? machineThreadMemoryStore({ channel, sessionId, machineId }), saveEveryMs },
 			proof: { transport: { resolve: async () => ["93.184.216.34"], connect: () => createConnection({ host: "127.0.0.1", port }) }, extraCa: `${P}/tls/ca.pem` },
 			...more,
 		},
@@ -229,6 +230,15 @@ async function start(
 			return made;
 		}) as typeof spawn,
 	);
+	const closes = box.close;
+	let counted = false;
+	Object.assign(box, {
+		close: async () => {
+			await closes();
+			if (!counted) closings[box.talk?.saved ? "saved" : "unsaved"] += 1;
+			counted = true;
+		},
+	});
 	const events: Fields[] = [];
 	const read = (async () => {
 		for await (const line of box.lines) {
@@ -473,6 +483,40 @@ const cases: Record<string, (kind: LoginKind) => Promise<void>> = {
 		await second.box.close();
 		s.close();
 	},
+	older: async (kind) => {
+		const home = makeHome();
+		const s = await stub(({ n }) => ({ content: [text(`answer ${n}`)] }));
+		const first = await start(s.port, home, kind, { prompt: "The secret word is HERON" });
+		await first.until(result());
+		check("before close the box does not say that the memory is saved", !first.talk.saved);
+		await first.box.close();
+		const id = first.conversation();
+		const saves = [readFileSync(memoryPath(home, id))];
+		const goesOn = async (round: number, resumesFrom: number, prompt: string, store?: ThreadMemoryStore): Promise<{ run: Started; asked: string }> => {
+			const t = await stub(() => ({ content: [text("I go on")] }));
+			const run = await start(t.port, home, kind, { resumes: id, round, resumesFrom, prompt, ...(store ? { store } : {}) });
+			await run.until(result());
+			await run.box.close();
+			t.close();
+			return { run, asked: t.asked.map((request) => request.text).join("\n") };
+		};
+		const second = await goesOn(2, 1, "The member says no to the IBIS");
+		saves.push(readFileSync(memoryPath(home, id)));
+		check("the next round goes on with the last one's memory, and close says that it is saved", second.run.talk.resumed && first.talk.saved && second.run.talk.saved);
+		writeFileSync(memoryPath(home, id), saves[0] as Buffer);
+		const back = await goesOn(3, 2, "Go on");
+		check("the save of an older round, put back, is not gone on with: Claude starts on the whole picture", !back.run.talk.resumed && back.asked.includes("Your goal is OSPREY") && !back.asked.includes("HERON"));
+		writeFileSync(memoryPath(home, id), saves[1] as Buffer);
+		const broken: ThreadMemoryStore = { load: async () => readFileSync(memoryPath(home, id)), save: async () => Promise.reject(new Error("no machine")) };
+		const unsaved = await goesOn(3, 2, "The member says no to the CRANE", broken);
+		check("a round whose memory does not arrive says so at close", unsaved.run.talk.resumed && unsaved.asked.includes("IBIS") && !unsaved.run.talk.saved);
+		const after = await goesOn(4, 3, "Go on");
+		check("and what lies there from the round before is not gone on with", !after.run.talk.resumed && after.asked.includes("Your goal is OSPREY") && !after.asked.includes("IBIS"));
+		writeFileSync(memoryPath(home, id), saves[1] as Buffer);
+		const again = await goesOn(2, 2, "Go on");
+		check("a run that takes over a round goes on with what the first run of that round saved", again.run.talk.resumed && again.asked.includes("IBIS"));
+		s.close();
+	},
 	killed: async (kind) => {
 		const home = makeHome();
 		const s = await stub(({ n }) =>
@@ -572,6 +616,8 @@ const cases: Record<string, (kind: LoginKind) => Promise<void>> = {
 			await run.box.exited;
 			const end = await word;
 			await run.box.close();
+			// WHY: a process killed between saying a row and writing it down leaves a memory that lacks the row, and says so.
+			if (how === 2 && !run.talk.saved) closings.unsaved -= 1;
 			const asked = s.asked.some((request) => request.text.includes(mark));
 			const kept = stored(home, run.conversation()).includes(mark);
 			if (end === "taken in" ? !kept : kept || (asked && how !== 2)) counts.wrong += 1;
@@ -622,7 +668,9 @@ for (const name of wanted.length ? wanted : Object.keys(cases)) {
 	const [what, only] = name.split(":") as [string, LoginKind | undefined];
 	for (const kind of only ? [only] : kinds) {
 		console.log(`== ${what}, ${kind === "files" ? "an ordinary login" : "a year key"}`);
+		Object.assign(closings, { saved: 0, unsaved: 0 });
 		await (cases[what] as (kind: LoginKind) => Promise<void>)(kind).catch((error: unknown) => check("ran to its end", false, String(error).slice(0, 900)));
+		check("every close says whether the memory holds the conversation to its last row", closings.unsaved === (what === "older" ? 1 : 0), closings);
 	}
 }
 console.log(failed === 0 ? "EVERYTHING HOLDS" : `${failed} DO NOT HOLD`);

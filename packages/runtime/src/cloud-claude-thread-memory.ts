@@ -76,6 +76,8 @@ export function openClaudeMemory(key: string, id: string, sealed: Uint8Array): B
 		: undefined;
 }
 
+export const claudeRound = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 1;
+
 function parsed(line: string): Record<string, unknown> | undefined {
 	try {
 		const value: unknown = JSON.parse(line);
@@ -156,17 +158,21 @@ export class ClaudeMemoryRows {
 	}
 }
 
-export async function packClaudeMemory(rows: string, tasks: Readonly<Record<string, string>>): Promise<Buffer> {
-	return await pack(`${JSON.stringify({ type: HEADER, version: 1, tasks })}\n${rows}`);
+export async function packClaudeMemory(
+	rows: string,
+	tasks: Readonly<Record<string, string>>,
+	round: number,
+): Promise<Buffer> {
+	return await pack(`${JSON.stringify({ type: HEADER, version: 1, round, tasks })}\n${rows}`);
 }
 
 export async function unpackClaudeMemory(
 	packed: Uint8Array,
-): Promise<{ readonly rows: string; readonly tasks: Record<string, string> } | undefined> {
+): Promise<{ readonly round: number; readonly rows: string; readonly tasks: Record<string, string> } | undefined> {
 	const text = (await unpack(packed, { maxOutputLength: MAX_BYTES })).toString("utf8");
 	const lines = text.split("\n");
 	const header = parsed(lines[0] ?? "");
-	if (header?.type !== HEADER || header.version !== 1) return undefined;
+	if (header?.type !== HEADER || header.version !== 1 || !claudeRound(header.round)) return undefined;
 	const rows = new ClaudeMemoryRows();
 	rows.take(lines.slice(1));
 	if (!rows.speaks) return undefined;
@@ -179,7 +185,7 @@ export async function unpackClaudeMemory(
 				(entry[0].endsWith(".json") ? parsed(entry[1]) !== undefined : /^\d{1,9}\s*$/.test(entry[1])),
 		)
 		.slice(0, MAX_TASKS);
-	return { rows: rows.text(), tasks: Object.fromEntries(tasks) };
+	return { round: header.round, rows: rows.text(), tasks: Object.fromEntries(tasks) };
 }
 
 const projectName = (cwd: string): string => cwd.replaceAll(/[^A-Za-z0-9]/g, "-");
@@ -212,7 +218,7 @@ export class ClaudeThreadMemory {
 	}
 
 	async put(signal: AbortSignal): Promise<string | undefined> {
-		const id = this.#ask.resumes;
+		const { resumes: id, resumesFrom, round } = this.#ask;
 		const project = projectName(this.#cwd);
 		if (id === null || !CLAUDE_CONVERSATION_ID.test(id) || project.length > 200) return undefined;
 		try {
@@ -225,6 +231,10 @@ export class ClaudeThreadMemory {
 			}
 			const memory = await unpackClaudeMemory(opened);
 			if (!memory) return undefined;
+			if (resumesFrom === null || memory.round < resumesFrom || memory.round > round) {
+				console.error("The memory of a thread is not of its last round, so its Claude starts without it");
+				return undefined;
+			}
 			const folder = join(this.#folder, "projects", project);
 			await mkdir(folder, { recursive: true, mode: 0o700 });
 			await writeFile(join(folder, `${id}.jsonl`), memory.rows, { mode: 0o600 });
@@ -322,7 +332,9 @@ export class ClaudeThreadMemory {
 				signal.throwIfAborted();
 				const settled = performance.now() + SETTLE_MS;
 				if (lastRow === undefined) await this.#read(id);
-				else await this.recorded(id, lastRow, () => signal.aborted || performance.now() >= settled);
+				const whole =
+					lastRow === undefined ||
+					(await this.recorded(id, lastRow, () => signal.aborted || performance.now() >= settled));
 				if (this.#id !== id || !this.#rows.speaks) return false;
 				let text = this.#rows.text();
 				if (Buffer.byteLength(text) > MAX_BYTES) return false;
@@ -332,13 +344,13 @@ export class ClaudeThreadMemory {
 					tasks = tasks.replaceAll(secret, "[removed]");
 				}
 				const print = createHash("sha256").update(id).update(tasks).update(text).digest("hex");
-				if (print === this.#stored) return true;
-				const packed = await packClaudeMemory(text, JSON.parse(tasks) as Record<string, string>);
+				if (print === this.#stored) return whole;
+				const packed = await packClaudeMemory(text, JSON.parse(tasks) as Record<string, string>, this.#ask.round);
 				const sealed = sealClaudeMemory(this.#ask.memoryKey, id, packed);
 				if (sealed.byteLength > CLAUDE_MEMORY_MAX_PACKED_BYTES) return false;
 				await within(signal, SAVE_MS, (deadline) => this.#ask.store.save(id, sealed, deadline));
 				this.#stored = print;
-				return true;
+				return whole;
 			} catch {
 				return false;
 			}
