@@ -85,6 +85,7 @@ import {
 	surfaceWhyPointers,
 	THREAD_LIMITS,
 	THREAD_WISH_ANSWERS,
+	type ThreadPartUntried,
 	type ThreadWishAsked,
 	type ThreadWishSeen,
 	WireValueError,
@@ -102,7 +103,7 @@ import {
 } from "./cloud-native-tool-boundary.ts";
 import { mergeFolderPatchOps, type SurfaceSessionOpenChange } from "./cloud-surface-preview-overlay.ts";
 import { applyStudioJsonMerge } from "./cloud-surface-shared.ts";
-import { type CompanyToProve, parseCompanyToProve, strangerWishes } from "./cloud-to-prove.ts";
+import { type CompanyToProve, parseCompanyToProve, strangerUntried, strangerWishes } from "./cloud-to-prove.ts";
 
 const RESERVED_SURFACE_FOLDER_ROOTS = new Set(["qorperaos", "hooks", "digital-post", "bank", "members", "code"]);
 
@@ -306,7 +307,7 @@ export interface CodingPublishArtifactRequest {
 export interface CodingReportProgressRequest {
 	readonly currentActivity?: string | null;
 	readonly progressSteps?: readonly SurfaceSessionProgressStep[];
-	readonly checksSummary?: SurfaceSessionChecksSummary | null;
+	readonly checksSummary?: (SurfaceSessionChecksSummary & { readonly untried?: readonly ThreadPartUntried[] }) | null;
 }
 
 export interface CodingReportProgressResult {
@@ -3826,6 +3827,7 @@ export function createCodingReportProgressTool(
 	sessionId: string,
 	port: { reportProgress: NonNullable<CloudSurfaceToolsPort["reportProgress"]> },
 	wishes: readonly ThreadWishAsked[] = [],
+	keys: readonly string[] = [],
 ): CloudNativeTool {
 	return {
 		name: "coding_report_progress",
@@ -3898,6 +3900,26 @@ export function createCodingReportProgressTool(
 									},
 								}
 							: {}),
+						...(keys.length > 0
+							? {
+									untried: {
+										type: "array",
+										minItems: 1,
+										maxItems: THREAD_LIMITS.untriedParts,
+										items: {
+											type: "object",
+											additionalProperties: false,
+											required: ["part", "needs"],
+											properties: {
+												part: { type: "string", minLength: 1, maxLength: THREAD_LIMITS.untriedPartChars },
+												needs: { type: "string", enum: [...keys] },
+											},
+										},
+										description:
+											"With the status skipped alone: each part that only a missing key kept from you, when everything else works.",
+									},
+								}
+							: {}),
 					},
 					description: "Latest build, lint, or test verification summary for this track.",
 				},
@@ -3961,7 +3983,12 @@ export function createCodingReportProgressTool(
 					throw new CloudToolArgumentRefusal("progressSteps exceeds 8192 bytes");
 				}
 			}
-			let checksSummary: (SurfaceSessionChecksSummary & { wishes?: readonly ThreadWishSeen[] }) | undefined;
+			let checksSummary:
+				| (SurfaceSessionChecksSummary & {
+						wishes?: readonly ThreadWishSeen[];
+						untried?: readonly ThreadPartUntried[];
+				  })
+				| undefined;
 			if (hasChecks) {
 				if (raw.checksSummary === null) {
 					throw new CloudToolArgumentRefusal("checksSummary must be an object");
@@ -3971,7 +3998,13 @@ export function createCodingReportProgressTool(
 						raw.checksSummary,
 						"checksSummary",
 						["status"],
-						["summary", "commands", "updatedAt", ...(wishes.length > 0 ? ["wishes"] : [])],
+						[
+							"summary",
+							"commands",
+							"updatedAt",
+							...(wishes.length > 0 ? ["wishes"] : []),
+							...(keys.length > 0 ? ["untried"] : []),
+						],
 					);
 					if (closed.commands !== undefined && closed.commands !== null) {
 						if (!Array.isArray(closed.commands) || closed.commands.length > 16) {
@@ -3987,7 +4020,13 @@ export function createCodingReportProgressTool(
 						}
 					}
 					checksSummary = parseSurfaceSessionChecksSummary(closed, "checksSummary");
-					if (wishes.length > 0 && (checksSummary.status === "passed" || checksSummary.status === "failed"))
+					const untried =
+						keys.length > 0 ? strangerUntried(keys, checksSummary.status, closed.untried) : undefined;
+					if (untried) checksSummary = { ...checksSummary, untried };
+					if (
+						wishes.length > 0 &&
+						(untried || checksSummary.status === "passed" || checksSummary.status === "failed")
+					)
 						checksSummary = { ...checksSummary, wishes: strangerWishes(wishes, closed.wishes) };
 				} catch (error) {
 					throw new CloudToolArgumentRefusal(error instanceof Error ? error.message : "checksSummary is invalid");

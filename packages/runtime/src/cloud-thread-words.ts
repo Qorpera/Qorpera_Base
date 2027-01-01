@@ -142,8 +142,12 @@ function handIns(turn: ThreadTurnRead, whole = false): string[] {
 		const said = oneLine(handIn.lastWord ?? "");
 		const last = whole ? said : short(said, LAST_WORD_CHARS, ' (`my_goal` reads it whole: `read: "hand-ins"`)');
 		const named = `"${oneLine(handIn.title)}"`;
-		if (last.startsWith(named)) return [`- ${title} (${thing})${last.slice(named.length)}`];
-		return [`- ${title} (${thing}) ${words}.${last ? ` The last word on it: ${last}` : ""}`];
+		const without = (handIn.previewWithout ?? []).map(oneLine).join(", ");
+		const preview = without
+			? ` Its preview runs without these secrets, which are not released for agents: ${short(without, 300, " (and more)")}. What needs one does not work there, and that is no fault in your work.`
+			: "";
+		if (last.startsWith(named)) return [`- ${title} (${thing})${last.slice(named.length)}${preview}`];
+		return [`- ${title} (${thing}) ${words}.${last ? ` The last word on it: ${last}` : ""}${preview}`];
 	});
 }
 

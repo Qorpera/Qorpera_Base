@@ -195,6 +195,13 @@ export function parseThreadTurn(
 				title: text(handIn.title, `${label}.title`, THREAD_LIMITS.titleChars),
 				says: text(handIn.says, `${label}.says`, THREAD_LIMITS.saysChars),
 				lastWord: maybe(handIn.lastWord, `${label}.lastWord`),
+				...(handIn.previewWithout === undefined
+					? {}
+					: {
+							previewWithout: list(handIn.previewWithout, `${label}.previewWithout`, 256).map((name, nth) =>
+								text(name, `${label}.previewWithout[${nth}]`, 64),
+							),
+						}),
 			};
 		}),
 		heardTo: count(turn.heardTo, "turn.heardTo"),

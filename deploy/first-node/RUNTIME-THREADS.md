@@ -1,12 +1,17 @@
 # Agent threads
 
-Status: source and SQL tests 1516 to 1519 (migrations `20261001524000_agent_threads.sql`, `20261001524100_agent_threads_hold.sql`).
+Status: source and SQL tests 1516 to 1519, 1523, 1542 and 1543. The steps need the migrations `20261001524000_agent_threads.sql`,
+`20261001524100_agent_threads_hold.sql`, `20261001526000_thread_secrets.sql`, `20261001532000_threads_on_after_a_look.sql` and
+`20261001534000_preview_of_a_thread.sql`. Until the last of them is in (#2733), threads are switched on in no company.
 Off for every company. The rules are in `QORPERA-RUNTIME-CONTRACT.md` section 17, 2027-01-01 amendment "agent threads".
 Do not switch it on without the founder's yes.
 
 Every step below says what it answers when it worked. If it answers something else, stop there.
 
 ## 1. Is everything there?
+
+Every migration up to `20261001534000_preview_of_a_thread.sql` has to be in. Without the last one a company could be switched on before anybody
+has looked at its databases. The query here shows the first ones, and step 3 begins with the last.
 
 Run as the database's owner, on the live database.
 
@@ -43,6 +48,15 @@ plan, or the plan has no share for it. `payer` is the only member who can start 
 
 ## 3. On
 
+Is the switch there that also asks for the databases?
+
+```sql
+select to_regprocedure('public.qorpera_switch_threads_on(uuid,text[],text,text[])') is not null as switch;
+```
+
+Worked: `t`. If it is `f`, stop here: `20261001534000_preview_of_a_thread.sql` is missing. There may be an older switch with three arguments. It
+does not ask for the databases, so never use it.
+
 ### First: what can its threads write to people outside with?
 
 A thread writes to people outside with `send_mail` alone: every letter is reviewed first, and what it may promise is held to the agreements. But
@@ -57,24 +71,21 @@ select public.qorpera_threads_secret_names('<company id>');
 This says where each one is seen, and lists the company's mailboxes:
 
 ```sql
-with company as (select profile_id, environment_id from public.qorpera_company_cofounders where profile_id = '<company id>'),
-payers as (select pulse.owner_user_id as user_id from company join public.qorpera_surface_automations as pulse on pulse.profile_id = company.profile_id and pulse.key = 'cofounder-pulse'
-	union select thread.payer_user_id from company join public.qorpera_threads as thread on thread.profile_id = company.profile_id and thread.state <> 'ended')
-select 'secret' as what, upper(secret.secret_name) as name, case secret.owner_kind when 'member' then 'everywhere, for threads that ' || public.qorpera_threads_member_name(company.profile_id, secret.owner_user_id) || ' pays'
-	else (select string_agg(given.repository, ', ' order by given.repository) from public.qorpera_coding_environment_grants as given where given.secret_id = secret.id and given.status = 'active') end as seen_in
-from company join public.qorpera_cloud_secrets as secret on secret.profile_id = company.profile_id and secret.environment_id = company.environment_id
-where secret.connector_id = 'environment' and secret.status = 'active' and (secret.owner_kind = 'member' and secret.owner_user_id in (select user_id from payers)
-	or secret.owner_kind = 'company' and exists (select 1 from public.qorpera_coding_environment_grants as given where given.secret_id = secret.id and given.status = 'active'))
+select 'secret' as what, seen.name, case when seen.owner_user_id is not null then 'everywhere, for threads that ' || public.qorpera_threads_member_name('<company id>', seen.owner_user_id) || ' pays'
+	else concat_ws(', ', (select string_agg(given.repository, ', ' order by given.repository) from public.qorpera_coding_environment_grants as given where given.secret_id = seen.secret_id and given.status = 'active'),
+		(select string_agg('the preview of ' || surface.slug, ', ' order by surface.slug) from public.qorpera_app_secret_grants as given join public.qorpera_surfaces as surface on surface.site_id = given.site_id
+			where given.secret_id = seen.secret_id and given.status = 'active' and given.scope = 'runtime' and given.target_env = 'dev' and surface.status = 'active' and surface.source_kind = 'code_repo')) end as seen_in
+from public.qorpera_threads_secrets_seen('<company id>') as seen
 union all
-select 'mailbox', coalesce(public.qorpera_threads_mailbox(mailbox), mailbox.local_part), null from company
-	join public.qorpera_company_mailboxes as mailbox on mailbox.profile_id = company.profile_id and mailbox.removed_at is null
+select 'mailbox', coalesce(public.qorpera_threads_mailbox(mailbox), mailbox.local_part), null
+from public.qorpera_company_mailboxes as mailbox where mailbox.profile_id = '<company id>' and mailbox.removed_at is null
 order by what desc, name, seen_in;
 ```
 
 Go through every name. Can one write to people outside with it, such as a key for mail, text messages, chat, calls or a newsletter? Then do
 one of two things:
 
-- take the secret's grant away from every repository in `seen_in`, and ask for the names again. `everywhere, for threads that ... pays` is a
+- take the secret's grant away from every repository and every preview in `seen_in`, and ask for the names again. `everywhere, for threads that ... pays` is a
   member's own secret and has no grant: that member removes it;
 - or do not switch the company on.
 
@@ -85,20 +96,38 @@ each is for. If a name does not tell, ask the company. A thread keeps the payer 
 Connections that somebody is signed in to, such as a mailbox or a customer system over MCP, reach people outside just as a key does. Threads get none
 of them, neither the company's nor the payer's, and nothing releases one yet. The threads are told which there are.
 
-### Then
+### Second: which databases do the previews read?
 
-Hand in exactly the names you have read, and who read them. Without any secret the list is `array[]::text[]`.
+The preview of a hand-in runs what the thread has written, and reads the database its app is linked to. That is so before anybody has looked at
+the code:
 
 ```sql
-select public.qorpera_switch_threads_on('<company id>', array['FIRST_NAME', 'SECOND_NAME'], '<who read them>');
+select * from public.qorpera_threads_linked_databases('<company id>');
+```
+
+One row for each app with a database. No row is a good answer. Whose data does each one hold? The preview's login can read all of it and change
+nothing. Its page opens for members of the company alone, but its code can send what it has read anywhere. That threads read the company's own
+databases is meant. If one holds data that no thread may read, do not switch the company on.
+
+Naming a database below says that somebody has looked at it. It is no permission for that one alone: a database that is linked later is read by
+the previews as well, and nobody is asked again. So look again when an app gets one.
+
+### Then
+
+Hand in exactly the names you have read, who read them, and the databases. Always all four: a list without anything in it is
+`array[]::text[]`.
+
+```sql
+select public.qorpera_switch_threads_on('<company id>', array['FIRST_NAME', 'SECOND_NAME'], '<who read them>', array['first_database']);
 ```
 
 Worked: it answers with the time from which threads are on. Anything else is an error, and nothing was changed:
 
 | The error says | What to do |
 | --- | --- |
-| `Threads stay off. You have not read: ...` | look at those as well, and hand in all the names |
+| `Threads stay off. You have not read: ...` | look at those as well, and hand in all the names. `... reads ...` is an app and its database |
 | `Not there, or not any more: ...` | ask for the names again |
+| `Linked to no app, or not any more: ...` | ask for the databases again |
 | `This company is not prepared for threads` | step 2 |
 | `Threads are on in this company already, since ...` | nothing; a secret that came later is released by itself (section 4) |
 
@@ -139,7 +168,7 @@ all the same, it ends at once. The names, in the run's error and in `journalctl 
 
 ### A secret that came later
 
-A secret that is saved or granted after the switch is in no thread's shell and in no check of its work until somebody releases it, also when one
+A secret that is saved or granted after the switch is in no thread's shell and in no check or preview of its work until somebody releases it, also when one
 of the same name was released before. A new value waits again, and so does a new purpose: until somebody has read it anew, the threads go on
 without that secret, also after a routine change of a key. They are told its name and that this is no fault. These wait, `{}` when there are
 none:
