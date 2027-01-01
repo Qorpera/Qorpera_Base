@@ -315,7 +315,7 @@ describe("rail selection and grey appearance styles", () => {
 		).toBe(softDisabled);
 	});
 
-	it("slides RailSelection between surface routes in renderRail", async () => {
+	it("moves the highlight between interfaces at the foot of the rail without a slide", async () => {
 		stubFigureMotion();
 		const f = fixture();
 		const company = new CompanyController(f.api, profileA, userA.id);
@@ -366,9 +366,11 @@ describe("rail selection and grey appearance styles", () => {
 			renderAt("inbox");
 			const nextSurface = container.querySelector<HTMLElement>('.rail-surface[data-surface-slug="inbox"]');
 			expect(nextSurface?.classList.contains("active")).toBe(true);
-			expect(nextSurface?.classList.contains("selection-arriving")).toBe(true);
-			expect(container.querySelector(".rail-selection-ghost")).not.toBeNull();
-			expect(animate).toHaveBeenCalledOnce();
+			expect(
+				container.querySelector('.rail-surface[data-surface-slug="website"]')?.classList.contains("active"),
+			).toBe(false);
+			expect(nextSurface?.closest(".rail-dock")).not.toBeNull();
+			expect(container.querySelector(".rail-selection-ghost")).toBeNull();
 		} finally {
 			HTMLElement.prototype.animate = origAnimate;
 			clearLocalSandboxCache();

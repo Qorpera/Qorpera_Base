@@ -1,4 +1,10 @@
-import type { HeldCheckIn, LoginTrouble, NamedLogin, WebLoginTroubles } from "../../cloud/login-troubles.ts";
+import type {
+	HeldCheckIn,
+	LoginTrouble,
+	LoginTroubleOwn,
+	NamedLogin,
+	WebLoginTroubles,
+} from "../../cloud/login-troubles.ts";
 import type { MemberNotification } from "../../cloud/member-notifications.ts";
 import { modelName } from "../../cloud/session-model.ts";
 import { claudeCosts } from "../../ui/claude-words.ts";
@@ -123,6 +129,13 @@ export function loginTroubleMore(trouble: LoginTrouble): string {
 	]
 		.filter(Boolean)
 		.join(" ");
+}
+
+function signsInAgain(trouble: LoginTroubleOwn): boolean {
+	return (
+		trouble.trouble === "signed_out" ||
+		(trouble.trouble === "refused" && !trouble.model && trouble.refusal !== "organisation_settings")
+	);
 }
 
 interface Choice {
@@ -290,8 +303,11 @@ export class LoginLine {
 		const rivals = choices(trouble).filter(
 			(other) => other.login.kind === "plan" && other.login.provider === login.provider,
 		);
+		const same = trouble.login !== null && trouble.login !== login.login && trouble.provider === login.provider;
 		const name =
-			rivals.length > 1 && login.account ? `${providerName(login)} (${login.account})` : providerName(login);
+			(rivals.length > 1 || same) && login.account
+				? `${providerName(login)} (${login.account})`
+				: providerName(login);
 		const label =
 			login.kind === "api_key"
 				? !several
@@ -315,7 +331,12 @@ export class LoginLine {
 		const plan = offered.find((choice) => choice.login.kind === "plan");
 		const others = offered.filter((choice) => choice !== plan);
 		const stopped = trouble.checkIns.some((item) => item.stopped);
-		const settings = button(t("Settings"), () => this.#openSubscriptions(), { small: true, primary: !plan });
+		const again = trouble.trouble !== "no_login" && trouble.kind === "plan" && signsInAgain(trouble);
+		const settings = button(
+			again ? t("Sign in again") : trouble.trouble === "no_login" ? t("Add a login") : t("Settings"),
+			() => this.#openSubscriptions(),
+			{ small: true, primary: !plan },
+		);
 		settings.dataset.action = `${keyOf(trouble)}/settings`;
 		const plain = (label: string, action: string, onclick: () => void) =>
 			h(
@@ -329,8 +350,10 @@ export class LoginLine {
 			this.#draw();
 		});
 		each.setAttribute("aria-expanded", String(open));
-		const leave = plain(stopped ? t("Leave them off") : t("Hide until one stops"), "leave", () =>
-			this.#leaveOff(trouble),
+		const leave = plain(
+			!stopped ? t("Hide until one stops") : trouble.checkIns.length === 1 ? t("Leave it off") : t("Leave them off"),
+			"leave",
+			() => this.#leaveOff(trouble),
 		);
 		leave.classList.add("login-line-leave");
 		const problem = this.#problem?.login === keyOf(trouble) ? this.#problem.text : undefined;
@@ -342,8 +365,9 @@ export class LoginLine {
 			h(
 				"div",
 				{ class: "login-line-acts" },
-				plan ? this.#choiceButton(trouble, plan, true, true) : settings,
-				each,
+				plan ? this.#choiceButton(trouble, plan, true, true) : null,
+				plan && !again ? null : settings,
+				trouble.checkIns.length > 1 || others.length > 0 ? each : null,
 				leave,
 			),
 			problem ? h("p", { class: "login-line-problem", role: "alert" }, problem) : null,
@@ -377,7 +401,7 @@ export class LoginLine {
 								choice.login.kind === "api_key" ? h("span", null, claudeCosts()) : null,
 							),
 						),
-						plan ? h("div", { class: "login-line-other" }, settings) : null,
+						plan && !again ? h("div", { class: "login-line-other" }, settings) : null,
 					)
 				: null,
 		);

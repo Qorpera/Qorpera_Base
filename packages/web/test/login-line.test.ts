@@ -203,7 +203,7 @@ describe("the line about a login", () => {
 		const { client, view, press, buttons } = setup([refused()]);
 		await vi.advanceTimersByTimeAsync(0);
 		expect(view.el.hidden).toBe(false);
-		expect(buttons()).toEqual(["Continue all on Claude", "Show each", "Leave them off"]);
+		expect(buttons()).toEqual(["Continue all on Claude", "Sign in again", "Show each", "Leave them off"]);
 		expect([...view.el.querySelectorAll(".btn-primary")].map((item) => item.textContent)).toEqual([
 			"Continue all on Claude",
 		]);
@@ -225,7 +225,7 @@ describe("the line about a login", () => {
 		expect(view.el.querySelector(".login-line-other")?.textContent).toBe(
 			"Continue all on your API keyAnthropic bills you for what Claude uses.",
 		);
-		expect(buttons().at(-1)).toBe("Settings");
+		expect(buttons()).not.toContain("Settings");
 		await press("Continue on Claude", 1);
 		expect(client.continueOn).toHaveBeenLastCalledWith([id(12)], claude, expect.anything());
 		const again = setup([refused()]);
@@ -244,11 +244,35 @@ describe("the line about a login", () => {
 		expect(buttons()).toContain("Continue on Claude (bo@claude.test)");
 	});
 
+	it("says first what helps: a login that works by its address, or a new sign-in, or Settings", async () => {
+		const own: NamedLogin = { ...claude, login: id(4), account: "bo@claude.test" };
+		const shown = async (trouble: LoginTrouble) => {
+			const { view, buttons } = setup([trouble]);
+			await vi.advanceTimersByTimeAsync(0);
+			return [view.el.querySelector(".btn-primary")?.textContent, ...buttons()];
+		};
+		const claudeRefused = { ...claude, checkIns: [held(11, "Alfa", true, [own])] };
+		expect(await shown(refused(claudeRefused))).toEqual([
+			"Continue on Claude (bo@claude.test)",
+			"Continue on Claude (bo@claude.test)",
+			"Sign in again",
+			"Leave it off",
+		]);
+		expect(await shown(refused({ ...claude, checkIns: [held(11, "Alfa", true, [])] }))).toEqual([
+			"Sign in again",
+			"Sign in again",
+			"Leave it off",
+		]);
+		expect(
+			await shown(refused({ ...claude, refusal: "organisation_settings", checkIns: [held(11, "Alfa", true, [])] })),
+		).toEqual(["Settings", "Settings", "Leave it off"]);
+	});
+
 	it("never puts a key first, and says when a login fits only some", async () => {
 		const some = refused({ checkIns: [held(11, "Alfa", true, [key]), held(12, "Beta", true, [key])] });
 		const only = setup([some]);
 		await vi.advanceTimersByTimeAsync(0);
-		expect(only.buttons()).toEqual(["Settings", "Show each", "Leave them off"]);
+		expect(only.buttons()).toEqual(["Sign in again", "Show each", "Leave them off"]);
 		const { buttons } = setup([
 			refused({ checkIns: [held(11, "Alfa", true, [claude]), held(12, "Beta", true, [])] }),
 		]);

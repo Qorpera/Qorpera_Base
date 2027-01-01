@@ -20,7 +20,7 @@ import type { AgentThreadHandle } from "../src/cloud/parse.ts";
 import type { HostedProfile, HostedStaffAgent } from "../src/cloud/types.ts";
 import conversationCss from "../src/styles/conversation.css?raw";
 import surfaceRailCss from "../src/styles/surface-rail.css?raw";
-import { h } from "../src/ui/dom.ts";
+import { h, linkHref } from "../src/ui/dom.ts";
 import { appCard, markdown } from "../src/ui/markdown.ts";
 import { PAGE_READY } from "../src/ui/page-frame.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
@@ -360,10 +360,11 @@ describe("account and route ownership", () => {
 		).toBe("true");
 		toggle!.click();
 		await draw();
+		expect(f.root.querySelector("main > .thread-skeleton")).toBe(placeholder);
 		membership.resolve(team);
 		await draw();
-		// Still opening: the redraw keeps the placeholder it already shows.
-		expect(f.root.querySelector("main > .thread-skeleton")).toBe(placeholder);
+		expect(f.root.querySelector("main > .thread-skeleton")).toBeNull();
+		expect(f.root.querySelector("main > .company-home")).not.toBeNull();
 		organization.resolve(undefined);
 		await draw();
 		expect(placeholderLabel(f.root.querySelector("main"))).not.toBe("Opening company");
@@ -422,44 +423,43 @@ describe("account and route ownership", () => {
 		expect(container.querySelector(".notice-danger")?.textContent).toBe("Companies unavailable");
 		hub.dispose();
 	});
-	it.each([true, false])("waits for organization loading before resolving home (seeded: %s)", async (seeded) => {
-		const home = `#/c/${profileA.profileId}`;
-		const f = mounted(home);
-		const loading = deferred<HostedCompanyOrganization | undefined>();
-		vi.mocked(f.api.getOrganization).mockReturnValue(loading.promise);
-		await draw();
-		expect(f.api.listStaff).toHaveBeenCalled();
-		expect(location.hash).toBe(home);
-		expect(placeholderLabel(f.root.querySelector("main"))).toBe("Opening company");
-		expect(visibleText(f.root.querySelector("main"))).not.toContain("Opening");
-		loading.resolve(
-			seeded
-				? {
-						schema: "qorpera.company-organization/v1",
-						profileId: profileA.profileId,
-						cofounder: { staffAgentId: staff.id, formationId: id(30), memberSessionId: session.sessionId },
-						formation: {
-							formationId: id(30),
-							state: "operating",
-							status: "active",
-							revision: 1,
-							projectionStatus: "ready",
-							sourcePath: "company/formation.json",
-						},
-						responsibilities: [],
-						projects: [],
-					}
-				: undefined,
-		);
-		await draw();
-		if (seeded) {
-			expect(location.hash).toBe(`#/c/${profileA.profileId}/chat/${session.sessionId}`);
-			expect(f.root.querySelector("textarea")).not.toBeNull();
-		} else {
+	it.each([true, false])(
+		"shows the company's page without waiting for its organization (seeded: %s)",
+		async (seeded) => {
+			const home = `#/c/${profileA.profileId}`;
+			const f = mounted(home);
+			const loading = deferred<HostedCompanyOrganization | undefined>();
+			vi.mocked(f.api.getOrganization).mockReturnValue(loading.promise);
+			await draw();
+			expect(f.api.listStaff).toHaveBeenCalled();
 			expect(location.hash).toBe(home);
-			expect(f.root.querySelector("main")?.textContent).toContain("This company has no Co-Founder yet");
-		}
-	});
+			expect(f.root.querySelector("main > .company-home")).not.toBeNull();
+			loading.resolve(
+				seeded
+					? {
+							schema: "qorpera.company-organization/v1",
+							profileId: profileA.profileId,
+							cofounder: { staffAgentId: staff.id, formationId: id(30), memberSessionId: session.sessionId },
+							formation: {
+								formationId: id(30),
+								state: "operating",
+								status: "active",
+								revision: 1,
+								projectionStatus: "ready",
+								sourcePath: "company/formation.json",
+							},
+							responsibilities: [],
+							projects: [],
+						}
+					: undefined,
+			);
+			await draw();
+			expect(location.hash).toBe(home);
+			expect(f.root.querySelector("main > .company-home h1")?.textContent).toBe(profileA.profileName);
+			const talk = f.root.querySelector<HTMLAnchorElement>(".company-ask-chips a");
+			expect(talk && linkHref(talk)).toBe(seeded ? `${home}/staff/${staff.id}` : null);
+		},
+	);
 
 	it("opens a folder-v2 company's Co-Founder, which has no organization record, from its template", async () => {
 		const home = `#/c/${profileA.profileId}`;
@@ -480,12 +480,15 @@ describe("account and route ownership", () => {
 			status: "active",
 		});
 		await draw();
+		expect(create).not.toHaveBeenCalled();
+		expect(location.hash).toBe(home);
+		f.root.querySelector<HTMLAnchorElement>(".company-ask-chips a")!.click();
+		await draw();
 		expect(create).toHaveBeenCalledExactlyOnceWith(profileA.environmentId, cofounder.id);
 		expect(location.hash).toBe(`#/c/${profileA.profileId}/chat/${session.sessionId}`);
-		expect(visibleText(f.root.querySelector("main"))).not.toContain("no Co-Founder yet");
 	});
 
-	it("waits for membership before creating the private Co-Founder conversation", async () => {
+	it("waits for membership before the company's page, which opens no conversation by itself", async () => {
 		const home = `#/c/${profileA.profileId}`;
 		const f = mounted(home);
 		const loading = deferred<typeof team>();
@@ -517,8 +520,9 @@ describe("account and route ownership", () => {
 		expect(visibleText(f.root.querySelector("main"))).not.toContain("Opening");
 		loading.resolve(team);
 		await draw();
-		expect(create).toHaveBeenCalledExactlyOnceWith(profileA.environmentId, staff.id);
-		expect(location.hash).toBe(`#/c/${profileA.profileId}/chat/${session.sessionId}`);
+		expect(create).not.toHaveBeenCalled();
+		expect(location.hash).toBe(home);
+		expect(f.root.querySelector("main > .company-home")).not.toBeNull();
 	});
 
 	it("waits for membership before resolving a staff route", async () => {
@@ -2012,11 +2016,11 @@ describe("Continue with ChatGPT: the return from OpenAI", () => {
 		expect(confirm).toHaveBeenCalledOnce();
 	});
 
-	it("from the company list, goes to the company and opens AI subscriptions once home has moved on", async () => {
+	it("from the company list, goes to the company and opens AI subscriptions there", async () => {
 		const { signals } = returned(userA.id, `#/c/${profileA.profileId}`);
 		await draw();
 		await draw();
-		expect(location.hash).toBe(chat);
+		expect(location.hash).toBe(`#/c/${profileA.profileId}`);
 		expect(settingsOpen()).toBe(true);
 		expect(document.querySelector("#settings-tab-ai-subscriptions")?.getAttribute("aria-selected")).toBe("true");
 		await vi.advanceTimersByTimeAsync(3500);
@@ -2534,15 +2538,10 @@ describe("a new website's first publish in the app", () => {
 		expect(rail.style.getPropertyValue("--rail-width")).toBe("80px");
 		expect(getComputedStyle(search).display).toBe("none");
 		expect(rail.querySelector('.rail-missions-link, [data-href$="/missions"], [href$="/missions"]')).toBeNull();
-		const add = rail.querySelector<HTMLAnchorElement>(".rail-add")!;
-		expect(add.hidden).toBe(false);
+		expect(rail.querySelector<HTMLAnchorElement>(".rail-add")!.hidden).toBe(true);
 		const toggle = rail.querySelector<HTMLButtonElement>(".rail-sidebar-toggle")!;
 		expect(frame.classList.contains("rail-website")).toBe(true);
 		expect(toggle.nextElementSibling).toBe(rail.querySelector(".rail-company"));
-		expect(toggle.compareDocumentPosition(add) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-		add.click();
-		expect(document.querySelector(".surface-create-sheet[open]")).not.toBeNull();
-		document.querySelector<HTMLButtonElement>(".surface-create-sheet .surface-close")!.click();
 		document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, cancelable: true }));
 		await draw();
 		expect(document.querySelector("dialog.search-window[open]")).not.toBeNull();
@@ -2569,7 +2568,7 @@ describe("a new website's first publish in the app", () => {
 		expect(rail.style.getPropertyValue("--rail-width")).toBe(before);
 		expect(getComputedStyle(search).display).not.toBe("none");
 		expect(frame.classList.contains("rail-website")).toBe(false);
-		expect(add.nextElementSibling).toBe(toggle);
+		expect(toggle.previousElementSibling).toBe(rail.querySelector(".rail-add"));
 	});
 
 	it.each(["github_pr", "github_push"] as const)(
@@ -2664,7 +2663,7 @@ describe("cold-boot waterfall optimizations", () => {
 		await draw();
 	});
 
-	it("resolves Co-Founder home as soon as org, team, staff, and sessions load without waiting on sidebar or activity", async () => {
+	it("shows the company's page without waiting on sidebar or activity", async () => {
 		history.replaceState(null, "", `/#/c/${profileA.profileId}`);
 		const f = fixture();
 		f.cloud.config.publishableKey = "sb_publishable_fixturekey";
@@ -2697,7 +2696,8 @@ describe("cold-boot waterfall optimizations", () => {
 		document.body.append(root);
 		dispose = mountApplication(root, f.cloud, f.api);
 		await draw();
-		expect(location.hash).toBe(`#/c/${profileA.profileId}/chat/${session.sessionId}`);
+		expect(location.hash).toBe(`#/c/${profileA.profileId}`);
+		expect(root.querySelector("main > .company-home")).not.toBeNull();
 		pendingSidebar.resolve({ sections: [], placements: {}, pinned: [], hidden: [] });
 		pendingActivity.resolve([]);
 		await draw();
