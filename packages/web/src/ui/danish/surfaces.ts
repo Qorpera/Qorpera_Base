@@ -114,6 +114,17 @@ export const SURFACES: Record<string, string> = {
 	"Confirm pull request": "Bekræft pull request",
 	"Confirm push": "Bekræft push",
 	"Confirm publish": "Bekræft udgivelse",
+	"No longer fits the app as it is now": "Passer ikke længere til appen, som den er nu",
+	"Can't be combined with {title}": "Kan ikke kombineres med {title}",
+	"Can't be combined with {title} and {count} more": "Kan ikke kombineres med {title} og {count} mere",
+	"{title} is left out, because it can't be combined with the rest.":
+		"{title} er udeladt, fordi den ikke kan kombineres med resten.",
+	"{title} and {other} are left out, because they can't be combined with the rest.":
+		"{title} og {other} er udeladt, fordi de ikke kan kombineres med resten.",
+	"{title} and {count} more are left out, because they can't be combined with the rest.":
+		"{title} og {count} mere er udeladt, fordi de ikke kan kombineres med resten.",
+	"Switch off what is left out to publish the rest.": "Slå det udeladte fra for at udgive resten.",
+	"Combine them": "Kombinér dem",
 	"These changes clash. Switch off a change or ask for a fix.":
 		"Ændringerne er i konflikt. Slå en ændring fra, eller bed om en rettelse.",
 	"The repository has changed since these edits were prepared. Check the included changes.":

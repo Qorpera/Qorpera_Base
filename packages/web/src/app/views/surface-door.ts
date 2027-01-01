@@ -8,6 +8,7 @@ import {
 } from "@qorpera/contracts";
 import { h } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
+import { leftOutLine } from "../surface-clashes.ts";
 import { SITE_DOOR_PASS, SITE_DOOR_READY, SITE_DOOR_SHOWN, SITE_DOOR_URL } from "./site-view.ts";
 
 export const IDENTITY_TOKENS_CSS_MESSAGE = "qorpera:identity-tokens-css";
@@ -327,7 +328,7 @@ export class SurfaceDoorStage {
 		}
 		this.#mark = frame.fixing
 			? { words: t("Being fixed"), kind: "running" }
-			: { words: previewFailureText(frame.errorDetail), kind: "failed" };
+			: { words: leftOutLine(kept.leftOut) ?? previewFailureText(frame.errorDetail), kind: "failed" };
 		this.#show(
 			{
 				...frame,

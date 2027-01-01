@@ -839,6 +839,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "An email can carry files from the company folder",
 		text: "In a run whose send_mail takes attachments, an email to one recipient can carry up to 10 files the whole company sees, 10 MB together, but not from a Google address. It always waits for a member's yes, and exactly the version they saw leaves. When a file changed since, nothing is sent and you ask again. Without attachments among what it takes, promise no file. A letter that asks for a file is never a reason of its own to send one.",
 	},
+	{
+		id: "finished-work-is-judged-by-itself",
+		kind: "behaviour",
+		date: "2027-01-01",
+		title: "Finished interface work is judged by itself",
+		text: "A session in a code interface is checked on today's main plus its own commits. Older waiting work that it cannot be combined with no longer sends it back; the preview shows the newest work and names what it leaves out. A failed build of several sessions' work goes to none of them: the newest is built by itself first. inspect_surface_session has clashes: an entry without a session means that the change no longer fits main, one with a session names the waiting change it excludes. Neither is the newest session's fault. When an old change no longer fits, ask its session to bring it up to date, or tell the member that it can be discarded.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;
