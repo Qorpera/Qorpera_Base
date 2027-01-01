@@ -315,6 +315,27 @@ export const SETTINGS: Record<string, string> = {
 	"Pick the login new Claude work uses. Chats, routines and waiting work on this login stop. Routines stay paused until you turn them on again. Claude Code work already running may finish first.":
 		"Vælg det login, nyt Claude-arbejde skal bruge. Samtaler, rutiner og ventende arbejde på dette login stopper. Rutinerne er på pause, til du slår dem til igen. Claude Code-arbejde, der allerede kører, kan nå at blive færdigt.",
 	"Claude no longer accepts this sign-in.": "Claude godtager ikke længere dette login.",
+	"Sign in for a year": "Log ind for et år",
+	"New Claude sign-in": "Nyt login hos Claude",
+	"Signed in {date}": "Logget ind {date}",
+	"Works until {date}.": "Virker til {date}.",
+	"This looks like another Claude account than before.": "Det her ligner en anden Claude-konto end før.",
+	"Claude is connected until {date}. Nobody has to sign in again before then.":
+		"Claude er forbundet til {date}. Ingen skal logge ind igen før da.",
+	"Signed out, and Qorpera's copy is erased. To end it at Claude too, remove it at claude.ai/settings/claude-code.":
+		"Du er logget ud, og Qorperas kopi er slettet. Vil du også afslutte det hos Claude, så fjern det på claude.ai/settings/claude-code.",
+	"Sign in on Claude's page as {email}, then paste the code here. It lasts a year, and your chats, routines and companies stay on it.":
+		"Log ind på Claudes side som {email}, og indsæt koden her. Det holder i et år, og dine samtaler, rutiner og virksomheder bliver på det.",
+	"Sign in on Claude's page with the same account, then paste the code here. It lasts a year, and your chats, routines and companies stay on it.":
+		"Log ind på Claudes side med den samme konto, og indsæt koden her. Det holder i et år, og dine samtaler, rutiner og virksomheder bliver på det.",
+	"Sign in on Claude's page with an account that is not here yet, then paste the code here. It lasts a year.":
+		"Log ind på Claudes side med en konto, der ikke er her endnu, og indsæt koden her. Det holder i et år.",
+	"Sign in on Claude's page, then paste the code here. It lasts a year.":
+		"Log ind på Claudes side, og indsæt koden her. Det holder i et år.",
+	"Your Claude login {account} works until {date}. Sign in again in Settings before then, and your chats and routines go on.":
+		"Dit Claude-login {account} virker til {date}. Log ind igen i Indstillinger før da, så fortsætter dine samtaler og rutiner.",
+	"One of your Claude logins works until {date}. Sign in again in Settings before then, and your chats and routines go on.":
+		"Et af dine Claude-logins virker til {date}. Log ind igen i Indstillinger før da, så fortsætter dine samtaler og rutiner.",
 	"Use {email}": "Brug {email}",
 	"The Claude login could not be switched. Try again.": "Claude-login kunne ikke skiftes. Prøv igen.",
 	"1 reset": "1 nulstilling",
