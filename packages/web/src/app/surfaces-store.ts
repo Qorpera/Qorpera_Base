@@ -7293,10 +7293,15 @@ export class SurfacesStore {
 		);
 	}
 
+	keptPreviewFits(surfaceId: string, frame: SurfacePreviewFrameState): boolean {
+		if (!frame.kept?.leftOut) return this.previewMatchesLayers(surfaceId, frame.kept?.previewId);
+		return [...frame.toggledChangeIds].sort().join(",") === this.#previewSelectionInfo(surfaceId).toggledKey;
+	}
+
 	canShowEdgePreview(surfaceId: string, frame: SurfacePreviewFrameState): boolean {
 		const info = this.#previewSelectionInfo(surfaceId);
 		if (!info.hasOpenChanges) return false;
-		if (frame.status === "failed" && frame.kept) return this.previewMatchesLayers(surfaceId, frame.kept.previewId);
+		if (frame.status === "failed" && frame.kept) return this.keptPreviewFits(surfaceId, frame);
 		if (frame.status !== "ready") return true;
 		if (!frame.previewId || [...frame.toggledChangeIds].sort().join(",") !== info.toggledKey) return false;
 		const known = this.#previewIdSelectionKey.get(frame.previewId);

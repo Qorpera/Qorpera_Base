@@ -42,7 +42,7 @@ import { companyInSentence } from "../../ui/company-name.ts";
 import { button, fmtDate, fmtTime, h, replace } from "../../ui/dom.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
 import { ClaudeKeyForm, limitNeeded, MonthlyLimit, useClaudeByDefault } from "./settings-claude-key.ts";
-import { planRoomRows } from "./settings-plan-room.ts";
+import { planRoomRows, planSumRow } from "./settings-plan-room.ts";
 
 export type ConnectionsClient = Pick<
 	WebNativeSubscription,
@@ -1292,6 +1292,9 @@ export class ConnectionsView {
 			if (!this.#lifetime.signal.aborted) this.#draw();
 		}
 	}
+	#fills(login: WebClaudeLogin): boolean {
+		return this.#planShares.some((plan) => plan.loginId === login.loginId && plan.fills);
+	}
 	#planRoom(loginId: string | undefined): HTMLElement[] {
 		const plan = this.#planShares.find((each) => each.loginId === loginId);
 		return plan && this.#client.setPlanShare
@@ -1691,9 +1694,11 @@ export class ConnectionsView {
 					"small",
 					{ class: "connection-scope" },
 					idle
-						? logins.some((item) => item.inUse)
-							? t("Not in use. New Claude work goes to the login marked In use.")
-							: t("Not in use.")
+						? this.#fills(login)
+							? t("For work this company starts by itself. What you start goes to the login marked In use.")
+							: logins.some((item) => item.inUse)
+								? t("Not in use. New Claude work goes to the login marked In use.")
+								: t("Not in use.")
 						: t("Claude chats, Claude Code work and the routines you put on it, in all your companies."),
 				),
 				login.needsSignIn ? h("small", { role: "status" }, t("Claude no longer accepts this sign-in.")) : null,
@@ -1733,7 +1738,7 @@ export class ConnectionsView {
 				h(
 					"span",
 					{ class: "muted" },
-					(this.#claude?.logins.length ?? 0) > 1 && !login.inUse
+					(this.#claude?.logins.length ?? 0) > 1 && !login.inUse && !this.#fills(login)
 						? t("Usage updates once this login is in use and Claude works on a task.")
 						: t("Usage updates the next time Claude works on a task."),
 				),
@@ -2385,6 +2390,11 @@ export class ConnectionsView {
 						.sort((a, b) => Number(Boolean(b.inUse)) - Number(Boolean(a.inUse)))
 						.map((login) => this.#claudeCard(login)),
 				];
+		const signedOut = new Set(
+			(this.#claude?.logins ?? []).filter((login) => login.needsSignIn).map((login) => login.loginId),
+		);
+		const sum = accountWide ? null : planSumRow(this.#planShares.filter((plan) => !signedOut.has(plan.loginId)));
+		if (sum) cards.unshift(sum);
 		const busy = this.#loading || this.#memberRefreshing || this.#claudeReset?.phase === "using";
 		const refresh = button(
 			this.#memberRefreshing ? t("Refreshing…") : this.#updated ? t("Updated") : t("Refresh"),

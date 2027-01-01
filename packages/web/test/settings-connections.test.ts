@@ -2799,6 +2799,7 @@ describe("several Claude logins, one In use", () => {
 			freePercent: 60,
 			early: false,
 			byDay: false,
+			fills: false,
 			room: {
 				places: 3,
 				why: "ready",
@@ -2842,6 +2843,41 @@ describe("several Claude logins, one In use", () => {
 				"50",
 				"60",
 			]);
+		});
+
+		it("adds the plans a company works on together, and says what each is for", async () => {
+			const second: WebClaudeLogin = {
+				...login,
+				loginId: id(78),
+				clientConnectionId: id(178),
+				providerAccountEmail: "second@example.com",
+				inUse: false,
+			};
+			const plans = [
+				{ ...ready, fills: true },
+				{ ...ready, loginId: id(78), fills: true, room: { ...ready.room!, places: 4 } },
+			];
+			const shown = async (logins: readonly WebClaudeLogin[], rooms: readonly WebPlanShare[]) => {
+				const client = await open(rooms);
+				client.listClaudeLogins = vi.fn(async () => ({ signInOpen: true, readable: false, logins }));
+				view.dispose();
+				document.body.replaceChildren();
+				view = new ConnectionsView(client, new AbortController().signal);
+				document.body.append(view.el);
+				await settle();
+				return view.el.querySelector(".connection-plan-sum strong")?.textContent;
+			};
+			expect(await shown([login, second], plans)).toBe("2 plans together: room for 7 agents");
+			expect(room()?.textContent).toContain(
+				"Work this company starts by itself takes these places, and waits when none is free.",
+			);
+			const card = view.el.querySelector(`[data-claude-login-id="${id(78)}"]`);
+			expect(card?.textContent).toContain("For work this company starts by itself.");
+			expect(card?.textContent).not.toContain("Not in use.");
+			expect(card?.textContent).not.toContain("once this login is in use");
+			expect(await shown([login, { ...second, needsSignIn: true }], plans)).toBeUndefined();
+			expect(await shown([login, second], [plans[0]!, { ...plans[1]!, fills: false }])).toBeUndefined();
+			expect(view.el.querySelector(`[data-claude-login-id="${id(78)}"]`)?.textContent).toContain("Not in use.");
 		});
 
 		it("saves the share and the pace the owner picks, and keeps the other as it is", async () => {
