@@ -43,6 +43,40 @@ plan, or the plan has no share for it. `payer` is the only member who can start 
 
 ## 3. On
 
+### First: what can its threads write to people outside with?
+
+A thread runs its own commands on its machine. It gets no `send_mail` while there are no agreements, but
+a mail provider's key that the company saved for its website is set in its shell. So look first. This lists the names of the secrets the
+company's threads can see, never a value, and its mailboxes:
+
+```sql
+with company as (select cofounder.profile_id, cofounder.environment_id, pulse.owner_user_id as payer from public.qorpera_company_cofounders as cofounder
+	join public.qorpera_surface_automations as pulse on pulse.profile_id = cofounder.profile_id and pulse.key = 'cofounder-pulse' where cofounder.profile_id = '<company id>')
+select 'secret' as what, upper(secret.secret_name) as name, case secret.owner_kind when 'member' then 'everywhere, the payer''s own'
+	else (select string_agg(given.repository, ', ' order by given.repository) from public.qorpera_coding_environment_grants as given where given.secret_id = secret.id and given.status = 'active') end as seen_in
+from company join public.qorpera_cloud_secrets as secret on secret.profile_id = company.profile_id and secret.environment_id = company.environment_id
+where secret.connector_id = 'environment' and secret.status = 'active' and (secret.owner_kind = 'member' and secret.owner_user_id = company.payer
+	or secret.owner_kind = 'company' and exists (select 1 from public.qorpera_coding_environment_grants as given where given.secret_id = secret.id and given.status = 'active'))
+union all
+select 'mailbox', coalesce(public.qorpera_threads_mailbox(mailbox), mailbox.local_part), null from company join public.qorpera_company_mailboxes as mailbox on mailbox.profile_id = company.profile_id and mailbox.removed_at is null
+order by what desc, name, seen_in;
+```
+
+Go through every `secret`. Can one write to people outside with it, such as a key for mail, text messages, chat, calls or a newsletter? Then do
+one of two things:
+
+- take the secret's grant away from every repository in `seen_in`, and run the query again. `everywhere, the payer's own` has no grant: the
+  payer removes that secret;
+- or do not switch the company on before agreements are in.
+
+If a name does not tell what it is for, ask the company. A `mailbox` does not stand in the way: its letters go out with `send_mail` alone,
+which no thread has yet. It says whose letters the threads will see listed.
+
+No row at all is a good answer. A secret that is saved or granted later is in the shell from the next round on, so this is done again with
+every new secret, and it is part of watching (section 4).
+
+### Then
+
 ```sql
 update public.qorpera_fill_places_companies set threads_from = now()
 where profile_id = '<company id>' and sentences_by = 'session' and threads_from is null returning profile_id, threads_from;
@@ -83,6 +117,8 @@ all the same, it ends at once. The names, in the run's error and in `journalctl 
 | `THREAD_CUT_OFF` | the host was stopped in the middle; the next round goes on from there |
 
 ## 4. Watching
+
+Run the query of section 3 again whenever the company has saved or granted a secret.
 
 The query above, whenever one likes. `thread_id` goes into these:
 
