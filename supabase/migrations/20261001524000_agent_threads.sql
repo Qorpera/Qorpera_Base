@@ -160,14 +160,21 @@ create table public.qorpera_thread_answers (
 	primary key (thread_id, asked)
 );
 
+-- WHY: a table of its own, so that no row of a thread carries the key into an answer, a message or a log; only the turn itself is told it.
+create table public.qorpera_thread_memory_keys (
+	thread_id uuid primary key references public.qorpera_threads(id) on delete cascade,
+	memory_key text not null default encode(extensions.gen_random_bytes(32), 'hex') check (memory_key ~ '^[0-9a-f]{64}$')
+);
+
 alter table public.qorpera_threads enable row level security;
+alter table public.qorpera_thread_memory_keys enable row level security;
 alter table public.qorpera_thread_rounds enable row level security;
 alter table public.qorpera_thread_things enable row level security;
 alter table public.qorpera_thread_hand_ins enable row level security;
 alter table public.qorpera_thread_entries enable row level security;
 alter table public.qorpera_thread_answers enable row level security;
 revoke all on public.qorpera_threads, public.qorpera_thread_rounds, public.qorpera_thread_things, public.qorpera_thread_hand_ins,
-	public.qorpera_thread_entries, public.qorpera_thread_answers from public, anon, authenticated, service_role, qorpera_secret_broker;
+	public.qorpera_thread_entries, public.qorpera_thread_answers, public.qorpera_thread_memory_keys from public, anon, authenticated, service_role, qorpera_secret_broker;
 
 create index qorpera_surface_sessions_thread on public.qorpera_surface_sessions(thread_id) where thread_id is not null;
 alter table public.qorpera_fill_places_companies add column threads_from timestamptz,
@@ -566,6 +573,7 @@ begin
 	return jsonb_build_object('schema', 'qorpera.thread-turn/v1',
 		'thread', jsonb_build_object('threadId', v_thread.id, 'number', v_thread.number, 'name', v_thread.name, 'goal', v_thread.goal, 'sign', v_thread.sign),
 		'round', jsonb_build_object('number', v_round.number, 'reason', v_round.reason), 'resumes', v_round.resumes,
+		'memoryKey', (select kept.memory_key from public.qorpera_thread_memory_keys as kept where kept.thread_id = v_thread.id),
 		'notesPath', format('/company/code/company/desk/worktrees/%s/NOTES.md', v_thread.worker_id),
 		'things', (select coalesce(jsonb_agg(jsonb_build_object('surfaceId', surface.id, 'slug', surface.slug, 'title', left(surface.title, 160), 'path', thing.path,
 				'unavailable', case when thing.path is null then coalesce(thing.unavailable, 'It was not checked out for this round.') end,
@@ -928,6 +936,8 @@ declare
 	v_counted boolean;
 	v_empty integer;
 	v_why text;
+	v_limit boolean;
+	v_broke text;
 begin
 	select round.* into v_round from public.qorpera_thread_rounds as round where round.id = p_round_id and round.ended_at is null for update skip locked;
 	if not found then return false; end if;
@@ -944,6 +954,8 @@ begin
 		when exists (select 1 from public.qorpera_thread_entries as question where question.thread_id = v_thread.id
 			and question.ask_id = public.qorpera_thread_open_question(v_thread.id) and question.round = v_round.number) then 'passed_on'
 		else 'nothing' end;
+	v_limit := v_ended = 'failed' and public.qorpera_coding_turn_usage_limit(v_turn.occurrence_id) ? 'usageLimit';
+	v_broke := case when v_limit then 'The Claude plan that pays reached its limit in the middle of it. It goes on when there is room again.' else nullif(btrim(v_turn.outcome ->> 'summary'), '') end;
 	select round.* into v_last from public.qorpera_thread_rounds as round
 	where round.thread_id = v_thread.id and round.number < v_round.number and round.ended_as not in ('failed', 'stopped') order by round.number desc limit 1;
 	-- WHY: a round a person asked for, and one cut short for a person, say nothing about the goal; mending what came back is one piece with the round that made it.
@@ -951,7 +963,7 @@ begin
 		and not (v_round.reason = 'sent_back' and v_last.ended_as = 'nothing' and v_last.counted);
 	perform public.qorpera_thread_platform_says(v_thread.id, 'round_ended', case when v_ended = 'stopped'
 			then coalesce(v_thread.stopped_by, 'Somebody') || ' stopped you in the middle. That was a stop, not a no to what you were doing.' || coalesce(' You left: ' || v_round.left_off, '')
-		else coalesce(v_round.left_off, case v_ended when 'failed' then left('It broke off: ' || coalesce(nullif(btrim(v_turn.outcome ->> 'summary'), ''), 'nobody knows why.'), 2000)
+		else coalesce(v_round.left_off, case v_ended when 'failed' then left('It broke off: ' || coalesce(v_broke, 'nobody knows why.'), 2000)
 			else 'The round is over.' end) end, null, v_ended = 'stopped', false);
 	update public.qorpera_thread_rounds set ended_at = p_at, ended_as = v_ended, moved = v_moved, counted = v_counted,
 		showed = (select coalesce(array_agg(entry.says order by entry.ended_at), '{}') from public.qorpera_surface_sessions as own
@@ -962,11 +974,12 @@ begin
 			where own.thread_id = v_thread.id and stranger.created_at >= v_round.started_at and stranger.checks_summary ? 'summary' order by stranger.created_at desc limit 1)
 	where id = v_round.id;
 	if v_ended = 'failed' then
-		update public.qorpera_threads set failed = failed + 1, rests_until = p_at + public.qorpera_thread_rest(failed + 1), doing = null,
-			trouble = left(coalesce(nullif(btrim(v_turn.outcome ->> 'summary'), ''), 'The last round broke off.'), 300), trouble_at = p_at where id = v_thread.id;
-		if v_thread.failed + 1 >= 5 then
+		-- WHY: a plan that runs out says nothing about the thread, and five of its limits must not take the thread back.
+		update public.qorpera_threads set failed = case when v_limit then failed else failed + 1 end, rests_until = case when not v_limit then p_at + public.qorpera_thread_rest(failed + 1) end, doing = null,
+			trouble = left(coalesce(v_broke, 'The last round broke off.'), 300), trouble_at = p_at where id = v_thread.id;
+		if not v_limit and v_thread.failed + 1 >= 5 then
 			perform public.qorpera_thread_goes_back(v_thread.id, 'Five rounds in a row broke off.' || coalesce(' The last one: '
-				|| nullif(btrim(v_turn.outcome ->> 'summary'), ''), ''), false, p_at);
+				|| v_broke, ''), false, p_at);
 		end if;
 		return true;
 	end if;
@@ -1255,6 +1268,7 @@ begin
 	insert into public.qorpera_threads(profile_id, number, client_id, payer_user_id, started_by, name, goal)
 	select p_profile_id, coalesce(max(thread.number), 0) + 1, p_client_id, p_payer, left(p_started_by, 160), v_name, v_goal
 	from public.qorpera_threads as thread where thread.profile_id = p_profile_id returning id into v_id;
+	insert into public.qorpera_thread_memory_keys(thread_id) values (v_id);
 	return v_id;
 end $$;
 
@@ -1326,12 +1340,15 @@ begin
 	elsif public.qorpera_thread_is_tried(p_thread.id, v_at) then
 		now := 'being_tried';
 		why := case when not exists (select 1 from public.qorpera_surface_sessions as own join public.qorpera_surface_sessions as stranger on stranger.tries_session_id = own.id
-			where own.thread_id = p_thread.id and stranger.state = 'running') then public.qorpera_thread_cannot_work(p_thread, v_at) end;
+			join public.qorpera_coding_sessions as coding on coding.worker_id = stranger.worker_id and coding.phase in ('preparing', 'running', 'publishing')
+			where own.thread_id = p_thread.id) then public.qorpera_thread_cannot_work(p_thread, v_at) end;
 	elsif p_thread.state = 'back' then now := 'back';
 	elsif p_thread.trouble is not null then
 		now := 'stopped';
-		why := p_thread.trouble;
+		why := coalesce(public.qorpera_thread_cannot_work(p_thread, v_at), p_thread.trouble);
 	elsif p_thread.rests_until > v_at then
+		select question.says into why from public.qorpera_thread_entries as question where question.thread_id = p_thread.id and question.ask_id = public.qorpera_thread_open_question(p_thread.id);
+		if found then now := 'needs_you'; return; end if;
 		now := 'rests';
 		why := case when p_thread.empty > 1 then p_thread.empty || ' rounds in a row moved nothing.' else 'The last round moved nothing.' end;
 	else

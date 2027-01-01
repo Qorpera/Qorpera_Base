@@ -608,7 +608,7 @@ begin
 	perform pg_temp.base_assert(pg_temp.tr_calls(v_run, 'qorpera_company_threads', '{"p_request":{"action":"tell","key":"k2","number":9,"says":"Hello."}}') ->> 'refused' = 'no_such_thread'
 		and pg_temp.tr_calls(v_run, 'qorpera_company_threads', '{"p_request":{"action":"end","number":1,"why":"x"}}') ->> 'state' = '22023', '22: and starts, changes and ends none');
 	foreach v_role in array array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker'] loop
-		for v_name in select unnest(array['qorpera_threads', 'qorpera_thread_rounds', 'qorpera_thread_things', 'qorpera_thread_hand_ins', 'qorpera_thread_entries', 'qorpera_thread_answers']) loop
+		for v_name in select unnest(array['qorpera_threads', 'qorpera_thread_rounds', 'qorpera_thread_things', 'qorpera_thread_hand_ins', 'qorpera_thread_entries', 'qorpera_thread_answers', 'qorpera_thread_memory_keys']) loop
 			perform pg_temp.base_assert(not has_table_privilege(v_role, 'public.' || v_name, 'select'), '22: ' || v_role || ' reads ' || v_name);
 		end loop;
 	end loop;
@@ -728,6 +728,29 @@ begin
 	perform pg_temp.tr_hands(v_binding, 'shop', '5', 'The website shows it quietly.');
 	v := pg_temp.cis_error(format('select pg_temp.tr_dana(%L)', format('select public.qorpera_undo_surface_change(%L)', v_no.change_id)));
 	perform pg_temp.base_assert(v like '%has newer work there that has not landed yet, so "Work 2" cannot come back now%', '27: a no is not taken back over newer work: ' || v);
+end $$;
+rollback to savepoint tr_ready;
+
+do $$
+declare v_binding jsonb; v_key text; v_table regclass; v_holds boolean; v_where text[] := '{}';
+begin
+	perform public.qorpera_thread_begins(pg_temp.clp_company(), pg_temp.cis_dana(), 'Dana', 'People nearby find us by themselves.', 'Being found', null);
+	perform pg_temp.tr_two_wait();
+	v_binding := pg_temp.tr_starts();
+	v_key := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn') ->> 'memoryKey';
+	perform pg_temp.base_assert(v_key ~ '^[0-9a-f]{64}$' and v_key = (select memory_key from public.qorpera_thread_memory_keys where thread_id = (pg_temp.tr_thread()).id), '28: the turn is told the key its thread was made with');
+	perform pg_temp.tr_over(v_binding);
+	v_binding := pg_temp.tr_starts(2);
+	perform pg_temp.base_assert(pg_temp.tr_calls(v_binding, 'qorpera_thread_turn') ->> 'memoryKey' <> v_key, '28: each thread has its own');
+	v_binding := pg_temp.tr_starts(1);
+	perform pg_temp.base_assert(pg_temp.tr_calls(v_binding, 'qorpera_thread_turn') ->> 'memoryKey' = v_key, '28: and keeps it in every round');
+	perform pg_temp.base_assert(position(v_key in pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_read_thread(%L)', (pg_temp.tr_thread()).id))::text
+		|| pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_read_threads(%L)', pg_temp.clp_company()))::text) = 0, '28: no page is told it');
+	for v_table in select class.oid::regclass from pg_catalog.pg_class as class where class.relkind = 'r' and class.relnamespace = 'public'::regnamespace loop
+		execute format('select exists (select 1 from %s as held where position(%L in held::text) > 0)', v_table, v_key) into v_holds;
+		if v_holds then v_where := v_where || v_table::text; end if;
+	end loop;
+	perform pg_temp.base_assert(v_where = '{qorpera_thread_memory_keys}', '28: and nothing else that is stored holds it: ' || v_where::text);
 end $$;
 rollback to savepoint tr_ready;
 
