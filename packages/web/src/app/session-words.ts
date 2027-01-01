@@ -46,7 +46,7 @@ export function sessionState(
 		return facts.made.length
 			? { tone: "plain", says: open ? t("Finished, but not confirmed") : t("Stopped after what it made") }
 			: { tone: "failed", says: t("Stopped before it was done") };
-	if (session?.state === "discarded") return { tone: "plain", says: t("Discarded") };
+	if (session?.state === "discarded") return { tone: "plain", says: t("Not used") };
 	if (facts.made.some((made) => made.status === "conflicted"))
 		return { tone: "needs", says: t("Does not fit with newer work") };
 	if (facts.made.some((made) => made.status === "staged"))

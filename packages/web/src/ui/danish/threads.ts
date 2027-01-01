@@ -55,7 +55,7 @@ export const THREADS: Readonly<Record<string, string>> = {
 		"Ja’et til {title} kunne ikke føres ud i livet lige nu. Det venter på et ja igen.",
 	"Approved: {title}": "Godkendt: {title}",
 	"Taken back: {title}": "Taget tilbage: {title}",
-	"Discarded: {title}": "Kasseret: {title}",
+	"Not used: {title}": "Ikke brugt: {title}",
 	"Where it stands: {words}": "Status: {words}",
 	"Did not pass the check": "Kom ikke gennem tjekket",
 	"Changed nothing": "Ændrede intet",
@@ -186,4 +186,5 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"If all of it may come back, ask for a change instead.":
 		"Må det hele gerne komme igen, så bed om en ændring i stedet.",
 	"{title} may come back": "{title} må gerne komme igen",
+	"This may come back: {titles}.": "Det her må gerne komme igen: {titles}.",
 };

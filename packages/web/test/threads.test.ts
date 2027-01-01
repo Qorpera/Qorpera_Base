@@ -848,7 +848,7 @@ describe("what needs a person", () => {
 		expect(cardButtons()).toContain("Yes, put it live");
 	});
 
-	it("lists everything one yes covers, the oldest first, and says no to all of it", async () => {
+	it("lists everything one yes covers, the oldest first, and can say no to some of it", async () => {
 		const holds = [
 			{ headSha: "1".repeat(40), title: "Prices", saw: "I saw 249.", at: back(50) },
 			{ headSha: null, title: "A map", saw: null, at: back(40) },
@@ -882,8 +882,11 @@ describe("what needs a person", () => {
 		]);
 		boxes()[1]!.click();
 		document.querySelector<HTMLTextAreaElement>(".thread-no-why")!.value = "No map";
+		client.page.mockResolvedValueOnce(page({ handIns: [several] }));
+		client.page.mockResolvedValue(page({ handIns: [{ ...several, state: "dropped", mayDecide: false }] }));
 		await press("Say no to the rest");
 		expect(client.refuse).toHaveBeenCalledExactlyOnceWith(SITE.handInId, ["1".repeat(40)], "No map");
+		expect(text(".thread-yes-told")).toBe("You said no 10:00 AM. It has been told. This may come back: Prices.");
 		expect(surfaces.answerShownWork).not.toHaveBeenCalled();
 	});
 

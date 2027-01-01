@@ -25,6 +25,7 @@ import {
 	askedBackAt,
 	askedForChangeAt,
 	backWords,
+	listed,
 	onlyName,
 	piecesOf,
 	resultState,
@@ -63,7 +64,7 @@ export class AgentThread implements ThreadSource {
 	readonly #listeners = new Set<() => void>();
 	readonly #busy = new Set<string>();
 	readonly #problems = new Map<string, string>();
-	readonly #answered = new Map<string, { readonly yes: boolean; readonly at: string }>();
+	readonly #answered = new Map<string, { readonly yes: boolean; readonly at: string; readonly back: string }>();
 	readonly #order: string[] = [];
 	readonly #stop: () => void;
 	#answeredAt = Number.NEGATIVE_INFINITY;
@@ -357,7 +358,10 @@ export class AgentThread implements ThreadSource {
 		this.#answeredAt = Date.now();
 		clearTimeout(this.#restTimer);
 		this.#restTimer = setTimeout(() => this.#changed(), BETWEEN_ANSWERS_MS);
-		this.#answered.set(handIn.handInId, { yes, at: new Date().toISOString() });
+		const back = piecesOf(handIn).flatMap((piece) =>
+			!yes && piece.headSha && no?.mayReturn.includes(piece.headSha) ? [piece.title] : [],
+		);
+		this.#answered.set(handIn.handInId, { yes, at: new Date().toISOString(), back: listed(back) });
 		const done = await this.#act(handIn.handInId, () => this.#room.decide(handIn, yes, preview?.shownHead, no));
 		if (done) return;
 		this.#answered.delete(handIn.handInId);
@@ -369,7 +373,9 @@ export class AgentThread implements ThreadSource {
 		const answer = this.#answered.get(handInId);
 		if (!answer) return "";
 		const time = clockWords(answer.at, Date.now());
-		return answer.yes ? t("You said yes {time}.", { time }) : t("You said no {time}. It has been told.", { time });
+		if (answer.yes) return t("You said yes {time}.", { time });
+		const told = t("You said no {time}. It has been told.", { time });
+		return answer.back ? `${told} ${t("This may come back: {titles}.", { titles: answer.back })}` : told;
 	}
 
 	#receipt(handIn: ThreadHandIn): Omit<Receipt, "answered"> {

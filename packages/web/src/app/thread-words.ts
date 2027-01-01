@@ -197,7 +197,7 @@ export function resultState(handIn: Pick<ThreadHandIn, "state" | "mayDecide">, t
 			return thing.seen ? t("Live") : t("On the page, but the page is not public");
 		},
 		undone: () => t("Taken back"),
-		dropped: () => t("Discarded"),
+		dropped: () => t("Not used"),
 	};
 	return words[handIn.state]();
 }
@@ -289,7 +289,7 @@ export function entryLook(
 		case "undone":
 			return event(title ? t("Taken back: {title}", { title }) : t("Taken back"));
 		case "dropped":
-			return { ...event(title ? t("Discarded: {title}", { title }) : t("Discarded")), ...why };
+			return { ...event(title ? t("Not used: {title}", { title }) : t("Not used")), ...why };
 		case "round_ended":
 			return says ? event(t("Where it stands: {words}", { words: says })) : { as: "none" };
 		case "goal_changed":
@@ -373,9 +373,11 @@ export function askedForChangeAt(handIn: ThreadHandIn, entries: readonly ThreadE
 
 export function togetherWith(pieces: readonly YesPiece[]): string | undefined {
 	const others = pieces.slice(0, -1).map((piece) => piece.title);
-	if (!others.length) return undefined;
-	const list = new Intl.ListFormat(presentationLocale(), { type: "conjunction" });
-	return t("Together with {titles}", { titles: list.format(others) });
+	return others.length ? t("Together with {titles}", { titles: listed(others) }) : undefined;
+}
+
+export function listed(titles: readonly string[]): string {
+	return new Intl.ListFormat(presentationLocale(), { type: "conjunction" }).format(titles);
 }
 
 export function titlesOf(entries: readonly ThreadEntry[]): ReadonlyMap<number, string> {
