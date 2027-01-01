@@ -3021,13 +3021,15 @@ It holds wherever `sentences_by` is set.
    change and the live one. When they see it, the entry ends as false, and only then. When
    they do not, or nobody could look, it stays open. An earlier no to the sentence is told
    to them and ends nothing. The next stranger of that sentence hears which part was
-   doubted. Until somebody has looked no other session takes the entry, and a finding is
+   doubted, and so does the stranger of what does hold. Until somebody has looked no other session takes the entry, and a finding is
    settled when its session ends or is stopped.
 4. **What does hold is a sentence of its own**, no wider than what was seen, which another
    stranger tries. A no to one is none to the other. It stands on the list by the list's
    own rules.
-5. **Work that nobody tried** never goes live by itself and never counts as verified,
-   whatever the Interface allows. It waits for a member's yes. A session whose sentence was
+5. **Work that nobody tried** never goes live by itself, whatever the Interface allows. It
+   waits for a member's yes, and the Co-Founder is told that it is untried and why. Where
+   the Co-Founder reviews (`critic`), their review counts as the verification, as before.
+   Elsewhere it does not count as verified. A session whose sentence was
    found false owes a new one before new work, except for what a member asks of it.
 6. The Co-Founder hears the finding and the change in one message, also when the change
    fails.

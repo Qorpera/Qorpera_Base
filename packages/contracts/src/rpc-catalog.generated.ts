@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1037,
 	lastMigration: "20261001523000_found_false_ends_as_false.sql",
-	migrationsSha256: "db62bcd14254890432f39286ddb92d379d78944157c7b63490ea7e4f422b88c9",
-	rpcCount: 3486,
+	migrationsSha256: "eef1dabafffdefdddc1abe6c5af93e8fba1a094c9f6722674a787ee91e76bad4",
+	rpcCount: 3485,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3388,7 +3388,7 @@ export const RPC_CATALOG = {
 	qorpera_to_prove_may_steer: { overloads: [{ r: ["p_session"], o: [] }], roles: [] },
 	qorpera_to_prove_mended: { overloads: [{ r: ["p_change"], o: [] }], roles: [] },
 	qorpera_to_prove_nobody_looks: { overloads: [{ r: ["p_session_id"], o: [] }], roles: [] },
-	qorpera_to_prove_nobody_tried: { overloads: [{ r: ["p_session"], o: [] }], roles: [] },
+	qorpera_to_prove_nobody_tried: { overloads: [{ r: ["p_session_id"], o: [] }], roles: [] },
 	qorpera_to_prove_owed: { overloads: [{ r: ["p_session"], o: [] }], roles: [] },
 	qorpera_to_prove_session_moves: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_to_prove_session_turns: { overloads: [{ r: [], o: [] }], roles: [] },
@@ -3399,7 +3399,6 @@ export const RPC_CATALOG = {
 	qorpera_to_prove_turn: { overloads: [{ r: ["p_session"], o: [] }], roles: [] },
 	qorpera_to_prove_untried: { overloads: [{ r: ["p_note"], o: [] }], roles: [] },
 	qorpera_to_prove_verdict_first: { overloads: [{ r: ["p_session","p_summary"], o: [] }], roles: [] },
-	qorpera_to_prove_waits_untried: { overloads: [{ r: ["p_session"], o: [] }], roles: [] },
 	qorpera_to_prove_week: { overloads: [{ r: ["p_profile_id"], o: ["p_from"] }], roles: [] },
 	qorpera_to_prove_work: { overloads: [{ r: ["p_session_id"], o: [] }], roles: [] },
 	qorpera_to_prove_work_moves: { overloads: [{ r: [], o: [] }], roles: [] },

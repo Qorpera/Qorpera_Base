@@ -96,7 +96,13 @@ somebody else sees the same in one or two steps, and in `instead` what does hold
 | Another stranger tries `instead` | As above | As above. Only noes to this sentence count |
 | Nobody, because there is a change and no `instead` | | The change waits for a member's yes, also on an Interface that applies work directly |
 
-So a refuted sentence costs one stranger, not two strangers and three turns. Where the Co-Founder reviews (`critic`), they still do.
+So a refuted sentence costs one stranger, not two strangers and three turns. Where the Co-Founder reviews (`critic`), they still do, and
+their review counts as the verification.
+
+What nobody tried is held back by one row in `qorpera_to_prove_hand_ins` (`untried`), and the function that writes it says why in the
+session and to the Co-Founder, who is woken with the reason `untried_ready`, not `verified_ready`. The reasons: no answer about the
+sentence, a sentence that is not open any more, a change in conflict, or a finding without an `instead`. The stranger who tries an
+`instead` hears which part of the first sentence was doubted.
 
 ```sql
 select entry.number, entry.says, finding.saw, finding.repeat_it, finding.same, finding.stranger_saw, finding.looked_at

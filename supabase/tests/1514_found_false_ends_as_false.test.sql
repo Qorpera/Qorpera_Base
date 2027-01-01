@@ -85,7 +85,7 @@ begin
 	foreach v_role in array array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker'] loop
 		for v_name in select p.oid::regprocedure::text from pg_catalog.pg_proc as p where p.pronamespace = 'public'::regnamespace
 			and p.proname = any (array['qorpera_to_prove_asks_verdict', 'qorpera_to_prove_asks', 'qorpera_to_prove_found_line', 'qorpera_to_prove_nobody_tried',
-				'qorpera_to_prove_waits_untried', 'qorpera_to_prove_finding_settles', 'qorpera_to_prove_nobody_looks', 'qorpera_to_prove_session_turns',
+				'qorpera_to_prove_finding_settles', 'qorpera_to_prove_nobody_looks', 'qorpera_to_prove_session_turns',
 				'qorpera_to_prove_ends', 'qorpera_to_prove_verdict_first', 'qorpera_to_prove_finding_looked']) loop
 			perform pg_temp.base_assert(not has_function_privilege(v_role, v_name, 'execute'), v_role || ' calls ' || v_name);
 		end loop;
@@ -143,6 +143,7 @@ begin
 		and (pg_temp.tp_entry(1)).ended_note = 'The price is right in 5 of 20 cases. A stranger saw the same: I ran it: 5 of 20.', '3: seen by a stranger too, it ends as false');
 	perform pg_temp.base_assert(pg_temp.ff_strangers(v) = 'looks, tries' and (pg_temp.st_stranger(v)).prompt like 'The range shown holds the true price.%' and pg_temp.st_hears() = '',
 		'3: what holds is tried by its own sentence, and nobody is woken in between');
+	perform pg_temp.base_assert(public.qorpera_to_prove_turn(pg_temp.st_stranger(v)) ->> 'doubted' = 'the true price', '3: its stranger hears which part was doubted, lest it says the same in other words');
 	perform pg_temp.st_tries(v, 'passed', 'The range is there.');
 	perform pg_temp.base_assert((pg_temp.cis_session(v)).state = 'ready' and (pg_temp.tp_entry(2)).ended_as = 'proven', '3: and is proven');
 	v_heard := pg_temp.st_hears();
@@ -172,7 +173,7 @@ begin
 	v_heard := pg_temp.st_hears();
 	perform pg_temp.base_assert(pg_temp.ff_strangers(v) = 'nobody' and (pg_temp.tp_entry(1)).place = 'list' and (pg_temp.tp_entry(1)).ended_as is null and pg_temp.ff_waits(v),
 		'5: silence sends no stranger, so it proves nothing: ' || pg_temp.ff_strangers(v) || ' ' || to_jsonb(pg_temp.cis_session(v))::text);
-	perform pg_temp.base_assert(v_heard like '%did not say whether its sentence holds%waits for a member''s yes.', '5: and that is told: ' || v_heard);
+	perform pg_temp.base_assert(v_heard like 'untried_ready: %did not say whether its sentence holds%waits for a member''s yes.', '5: and that is told, by a name that does not say it is ready: ' || v_heard);
 	perform pg_temp.ff_again(v);
 	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_to_prove_hand_ins where session_id = v), '5: a new turn begins with nothing said');
 	perform pg_temp.ff_builds(v, '3', '{"shown":true}');
@@ -234,7 +235,51 @@ begin
 		perform pg_temp.st_tries(v, v_seen, 'Looked.');
 		perform pg_temp.base_assert(pg_temp.ff_strangers(v) = 'looks' and pg_temp.ff_waits(v), '8: a change nobody tried waits for a yes, also where work is applied directly: '
 			|| coalesce(v_seen, 'nothing') || ' ' || to_jsonb(pg_temp.cis_session(v))::text);
-		perform pg_temp.base_assert(pg_temp.st_hears() like 'verified_ready: % false%waits for a member''s yes.', '8: and the Co-Founder hears what was found');
+		perform pg_temp.base_assert(pg_temp.st_hears() like 'untried_ready: % false%waits for a member''s yes.', '8: and the Co-Founder hears what was found');
+		raise exception using errcode = 'FF001';
+	exception when sqlstate 'FF001' then null; end; end loop;
+end $$;
+rollback to savepoint ff_ready;
+
+do $$
+declare v uuid := pg_temp.cis('built')::uuid; v_kind boolean;
+begin
+	foreach v_kind in array array[true, false] loop begin
+		perform pg_temp.ff_direct();
+		set local session_replication_role = replica;
+		update public.qorpera_surface_sessions set applies_directly = v_kind where id = v;
+		set local session_replication_role = origin;
+		update public.qorpera_fill_places_companies set sentences_by = null;
+		perform pg_temp.ff_builds(v, '2', null);
+		perform pg_temp.base_assert((pg_temp.cis_session(v)).to_prove_id is not null and (pg_temp.cis_session(v)).verification_passed and pg_temp.ff_lands(v) = v_kind
+			and public.qorpera_surface_approval_block(pg_temp.cis_session(v), null) is null, '8: where the sentences are switched off, an old session that still holds one goes on as before: '
+			|| to_jsonb(pg_temp.cis_session(v))::text);
+		raise exception using errcode = 'FF001';
+	exception when sqlstate 'FF001' then null; end; end loop;
+end $$;
+rollback to savepoint ff_ready;
+
+do $$
+declare v uuid := pg_temp.cis('built')::uuid; v_turn jsonb; v_heard text; v_case text;
+begin
+	foreach v_case in array array['Its sentence is not open any more', 'Its change is in conflict'] loop begin
+		perform pg_temp.ff_direct();
+		v_turn := pg_temp.cis_turn(v);
+		perform pg_temp.cis_change(v, 'Range', '2', 'index.html');
+		perform pg_temp.ff_says(v, '{"shown":true}');
+		set local session_replication_role = replica;
+		update public.qorpera_surface_sessions set checks_summary = '{"status":"passed","summary":"Built."}' where id = v;
+		if v_case like 'Its sentence%' then update public.qorpera_to_prove set place = 'drawer' where id = (pg_temp.tp_entry(1)).id;
+		else
+			update public.qorpera_surface_changes set status = 'conflicted' where session_id = v;
+			update public.qorpera_surface_sessions set review_policy = 'none' where id = v;
+		end if;
+		set local session_replication_role = origin;
+		perform pg_temp.cis_done(v_turn, '2');
+		v_heard := pg_temp.st_hears();
+		perform pg_temp.base_assert((pg_temp.cis_session(v)).state = 'ready' and not pg_temp.ff_lands(v) and pg_temp.ff_strangers(v) = 'nobody'
+			and public.qorpera_surface_approval_block(pg_temp.cis_session(v), null) is null, '8: nobody tried it, so it waits, and a member can say yes: ' || v_case);
+		perform pg_temp.base_assert(v_heard like 'untried_ready: %' || v_case || '%', '8: and why is told: ' || v_heard);
 		raise exception using errcode = 'FF001';
 	exception when sqlstate 'FF001' then null; end; end loop;
 end $$;
@@ -269,7 +314,12 @@ begin
 	set local session_replication_role = origin;
 	perform pg_temp.ff_builds(v, '2', null);
 	perform pg_temp.base_assert((pg_temp.cis_session(v)).state = 'needs_input' and not (pg_temp.cis_session(v)).verification_passed
-		and pg_temp.st_hears() like 'verification_requested:%waits for a member''s yes.', '10: where the Co-Founder reviews, they still do');
+		and public.qorpera_to_prove_nobody_tried(v), '10: where the Co-Founder reviews, they still do');
+	perform pg_temp.cis_approve(v);
+	perform pg_temp.base_assert((pg_temp.cis_session(v)).state = 'ready' and (pg_temp.cis_session(v)).verification_passed and not pg_temp.ff_lands(v)
+		and public.qorpera_surface_approval_block(pg_temp.cis_session(v), null) is null, '10: and their review counts, as before');
+	perform pg_temp.base_assert((select reason = 'verified_ready' from public.qorpera_surface_escalations where session_id = v order by created_at desc, id desc limit 1),
+		'10: so it is not called untried after that');
 end $$;
 rollback to savepoint ff_ready;
 
