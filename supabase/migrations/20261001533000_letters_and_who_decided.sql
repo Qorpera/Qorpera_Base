@@ -161,8 +161,8 @@ begin
 		where sent.profile_id = p_profile_id and (sent.status <> 'cancelled' or sent.attempt_count > 0 or correction.review_id is not null)
 			and case when p_thread_id is not null then sent.run_id in (select run.run_id from run)
 					or exists (select 1 from public.qorpera_action_reviews as review where review.id = correction.review_id and review.run_id in (select run.run_id from run))
-				else coalesce(sent.settled_at, sent.created_at) > v_since and sent.created_at > v_since - interval '7 days' end
-		order by sent.created_at desc limit 101
+				else coalesce(sent.settled_at, sent.created_at) > v_since and sent.created_at > v_since - interval '7 days' or correction.review_id is not null and public.qorpera_failed_letter_waits_for(correction, auth.uid()) end
+		order by coalesce(public.qorpera_failed_letter_waits_for(correction, auth.uid()), false) desc, sent.created_at desc limit 101
 	), asked as materialized (
 		select review as itself, public.qorpera_letter_call(review) as call from public.qorpera_action_reviews as review
 		where review.profile_id = p_profile_id and review.tool_name = 'send_mail' and review.decision = 'ask' and review.answer is null and review.consumed_at is null
@@ -190,8 +190,9 @@ begin
 			where wake.source_kind = 'worker-dispatch' and wake.run_id = (asked.itself).run_id limit 1) as writer on true
 		cross join lateral (select public.qorpera_letter_may_answer(asked.itself) as answer) as may
 	)
-	select coalesce(jsonb_agg(late.told order by late.told ->> 'state' = 'waits' desc, late.at desc, late.told ->> 'letterId') filter (where late.place <= 100), '[]'), count(*) into v_letters, v_count
-	from (select letter.*, row_number() over (order by letter.told ->> 'state' = 'waits' desc, letter.at desc, letter.told ->> 'letterId') as place from letter) as late;
+	select coalesce(jsonb_agg(late.told order by late.first desc, late.at desc, late.told ->> 'letterId') filter (where late.place <= 100), '[]'), count(*) into v_letters, v_count
+	from (select letter.*, asks.first, row_number() over (order by asks.first desc, letter.at desc, letter.told ->> 'letterId') as place from letter
+		cross join lateral (select letter.told ->> 'state' = 'waits' or letter.told ->> 'retry' is not null as first) as asks) as late;
 	return jsonb_build_object('schema', 'qorpera.letters/v1', 'letters', v_letters, 'more', v_count > 100, 'askFirst', public.qorpera_letters_asked_first(p_profile_id));
 end $$;
 

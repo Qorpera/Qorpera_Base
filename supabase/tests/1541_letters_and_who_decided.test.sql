@@ -273,6 +273,24 @@ begin
 	update public.qorpera_company_mail_outbox set status = 'failed', attempt_count = 8, settled_at = clock_timestamp() where id = v_mail;
 	perform pg_temp.base_assert(pg_temp.lw_answers(v_mail, false) = 'ok' and pg_temp.lw_need(v_mail) = 'nothing' and pg_temp.lw_last_word() like 'Nobody knows whether my letter to left@example.com reached them, and I leave it at that.%', '14: left alone the agent is not told that they heard nothing: ' || pg_temp.lw_last_word());
 
+	v_mail := pg_temp.lw_corrected('c1', 'old@example.com');
+	set local session_replication_role = replica;
+	update public.qorpera_company_mail_outbox set status = 'failed', attempt_count = 8, created_at = clock_timestamp() - interval '60 days', settled_at = clock_timestamp() - interval '60 days' where id = v_mail;
+	insert into public.qorpera_company_mail_outbox(profile_id, environment_id, mailbox_id, run_id, call_id, staff_agent_id, from_name, recipients_to, subject, body, status, attempt_count, thread, settled_at)
+	select mail.profile_id, mail.environment_id, mail.mailbox_id, pg_temp.lw_run(), 'many' || n, extensions.gen_random_uuid(), 'Answers', array['many@example.com'], 'One of many', 'Hello.', 'sent', 1, repeat('m', 43), clock_timestamp()
+	from public.qorpera_company_mail_outbox as mail cross join generate_series(1, 120) as n where mail.id = v_mail;
+	set local session_replication_role = origin;
+	v_new := pg_temp.lw_asks('w9', 'first@example.com');
+	set local session_replication_role = replica;
+	update public.qorpera_action_reviews set created_at = clock_timestamp() - interval '3 days' where id = v_new;
+	set local session_replication_role = origin;
+	v := pg_temp.lw_letters() -> 'letters';
+	perform pg_temp.base_assert(jsonb_array_length(v) = 100 and v #>> '{0,letterId}' = v_new::text and v #>> '{1,letterId}' = v_mail::text and v #>> '{1,retry}' = 'ask', '14: whatever waits for her stands first, behind however many others and however old: ' || (v #>> '{0,to}') || (v #>> '{1,to}'));
+	set local session_replication_role = replica;
+	delete from public.qorpera_company_mail_outbox where recipients_to = array['many@example.com'];
+	set local session_replication_role = origin;
+	perform pg_temp.lw_as(pg_temp.cis_dana());
+
 	v_mail := pg_temp.lw_corrected('e1', 'paused@example.com');
 	update public.qorpera_event_hooks set status = 'paused' where purpose = 'mail' and profile_id = pg_temp.clp_company();
 	perform pg_temp.lw_tried(v_mail, null, null);
