@@ -189,7 +189,8 @@ select public.qorpera_release_thread_secret('<company id>', 'ONE_NAME', '<who re
 ```
 
 Worked: it answers with the names that still wait. It releases every secret of that name that the company's threads see now. Commands that
-start half a minute later have it, also in a round that runs, and the next round is told its name. Who read what, and when;
+start half a minute later have it, also in a round that runs, and the next round is told its name. Nothing is built anew for it: a preview that
+stands goes on without it until it starts anew. Who read what, and when;
 `released_version` is the value they read, `seen_version` the one that is there now:
 
 ```sql
@@ -212,8 +213,9 @@ read it, leave it as it is. If they may:
 select public.qorpera_name_thread_database('<company id>', 'one_database', '<who looked at it>');
 ```
 
-Worked: it answers with the names that still wait. The previews that are built from then on read it, and one that stands already goes on without
-it. A database that no app is linked to any more has to be named anew when it comes back. Who looked at what, and when:
+Worked: it answers with the names that still wait. The previews that are built from then on read it. Nothing is built anew for it: one
+that stands goes on without it. A database that no app is linked to any more has to be named anew when it comes back. Who looked at what, and
+when:
 
 ```sql
 select database, named_by, named_at from public.qorpera_thread_databases where profile_id = '<company id>' order by database;
