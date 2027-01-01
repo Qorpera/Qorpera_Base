@@ -601,3 +601,84 @@ describe("a coding machine's values for the folder service's save check (5j-5 (a
 		expect(masked(appMask.stream(), "sk-proj-scoped-12345678 prod 3000")).toBe("*** prod 3000");
 	});
 });
+
+describe("the secrets of a thread, which works in several repositories", () => {
+	const SHOP_DATABASE = "postgres-of-the-shop-CANARY";
+	const PORTAL_DATABASE = "postgres-of-the-portal-CANARY";
+	const PAY = "pay-key-of-both-CANARY";
+	const HOME_PAY = "pay-key-of-the-member-CANARY";
+	const NOTES = "notes-key-of-the-home-CANARY";
+	const served: Record<string, Readonly<Record<string, string>>> = {
+		home: { NOTES_KEY: NOTES, PAY_KEY: HOME_PAY },
+		"surfaces/shop": { DATABASE_URL: SHOP_DATABASE, PAY_KEY: PAY },
+		"surfaces/portal": { DATABASE_URL: PORTAL_DATABASE, PAY_KEY: PAY },
+	};
+	const all = { things: ["surfaces/portal", "surfaces/shop"], home: true };
+	const only = (repository: string) => ({ things: [repository], home: false });
+
+	function thread() {
+		const environment = vi.fn<CodingEnvironmentSource["environment"]>(async ({ repository }) => {
+			const found = served[repository ?? "home"];
+			if (!found) throw new Error("CODING_ENVIRONMENT_UNAVAILABLE");
+			return answer({ ...found }, repository === "surfaces/shop" ? [OLDER_KEY] : []);
+		});
+		const secrets = new CodingMachineCommandSecrets({ environment });
+		const scope = { companyId: randomUUID(), workerId: randomUUID(), leaseToken: randomUUID() };
+		const request = (vaultEnvVersion?: string): CodingCommandSecretRequest => ({
+			companyId: scope.companyId,
+			workerId: scope.workerId,
+			machineId: "machine-1",
+			commandId: randomUUID(),
+			kind: "command",
+			...(vaultEnvVersion ? { vaultEnvVersion } : {}),
+		});
+		const asked = () => environment.mock.calls.map(([{ repository }]) => repository ?? "home").sort();
+		return { environment, secrets, scope, request, asked };
+	}
+
+	it("gives a turn those of all its things, and leaves out a name that differs between two", async () => {
+		const f = thread();
+		const turn = f.secrets.session("machine-1", f.scope, all);
+		const resolved = await turn.resolve(f.request(), signal());
+		expect(resolved.environment).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY });
+		expect(f.asked()).toEqual(["home", "surfaces/portal", "surfaces/shop"]);
+		for (const value of [SHOP_DATABASE, PORTAL_DATABASE, PAY, HOME_PAY, NOTES, OLDER_KEY]) {
+			expect(masked(resolved.mask(), `it is ${value}.`)).not.toContain(value);
+			expect(f.secrets.values("machine-1")).toContain(value);
+		}
+	});
+
+	it("gives the check of a hand-in those of its own repository and nothing else, with the whole machine masked", async () => {
+		const f = thread();
+		await f.secrets.session("machine-1", f.scope, all).resolve(f.request(), signal());
+		f.environment.mockClear();
+		const check = await f.secrets.session("machine-1", f.scope, only("surfaces/shop")).resolve(f.request(), signal());
+		expect(check.environment).toEqual(served["surfaces/shop"]);
+		expect(f.asked()).toEqual(["surfaces/shop"]);
+		for (const value of [PORTAL_DATABASE, NOTES, HOME_PAY])
+			expect(masked(check.mask(), `it is ${value}.`)).not.toContain(value);
+	});
+
+	it("never takes one repository's answer for another's, though the vault has not changed", async () => {
+		const f = thread();
+		const resolve = async (repositories: typeof all) =>
+			(await f.secrets.session("machine-1", f.scope, repositories).resolve(f.request("v7"), signal())).environment;
+		expect(await resolve(only("surfaces/shop"))).toEqual(served["surfaces/shop"]);
+		expect(await resolve(only("surfaces/portal"))).toEqual(served["surfaces/portal"]);
+		expect(await resolve(all)).toEqual({ NOTES_KEY: NOTES, PAY_KEY: PAY });
+		expect(await resolve(only("surfaces/shop"))).toEqual(served["surfaces/shop"]);
+		f.environment.mockClear();
+		expect(await resolve(only("surfaces/shop"))).toEqual(served["surfaces/shop"]);
+		expect(f.asked()).toEqual([]);
+	});
+
+	it("starts nothing when one repository is refused, and asks a session without a thread once, as before", async () => {
+		const f = thread();
+		const gone = f.secrets.session("machine-1", f.scope, { things: ["surfaces/shop", "surfaces/gone"], home: true });
+		await expect(gone.resolve(f.request(), signal())).rejects.toThrow("CODING_ENVIRONMENT_UNAVAILABLE");
+		f.environment.mockClear();
+		const plain = await f.secrets.session("machine-1", f.scope).resolve(f.request(), signal());
+		expect(plain.environment).toEqual(served.home);
+		expect(f.environment).toHaveBeenCalledExactlyOnceWith(f.scope, expect.any(AbortSignal));
+	});
+});

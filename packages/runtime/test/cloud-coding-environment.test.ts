@@ -136,6 +136,35 @@ describe("a coding session's environment through the company's secret broker", (
 		expect(f.authorizeCodingEnvironment).toHaveBeenCalledExactlyOnceWith(f.request, expect.any(AbortSignal));
 	});
 
+	it("asks for one repository of a thread, and takes only the answer for that one", async () => {
+		const served = (owner: string, name: string) => (answer: Answer) => ({
+			...answer,
+			repository: { host: "qorpera", owner, name, baseBranch: "main" },
+		});
+		const entries: Entry[] = [{ name: "API_KEY", fields: { value: API_KEY } }];
+		const f = fixture(entries, served("surfaces", "shop"));
+		const request = { ...f.request, repository: "surfaces/shop" };
+		await expect(f.broker.codingEnvironment(request, signal())).resolves.toMatchObject({ environment: { API_KEY } });
+		expect(f.authorizeCodingEnvironment).toHaveBeenCalledExactlyOnceWith(request, expect.any(AbortSignal));
+		const other = fixture(entries, served("surfaces", "portal"));
+		await expectRefusal(other.broker.codingEnvironment({ ...other.request, repository: "surfaces/shop" }, signal()));
+		const none = fixture(entries, (answer) => ({ ...answer, repository: null }));
+		await expectRefusal(none.broker.codingEnvironment({ ...none.request, repository: "surfaces/shop" }, signal()));
+		for (const repository of [
+			"",
+			"shop",
+			"Surfaces/shop",
+			"surfaces/shop/",
+			"surfaces/shop ",
+			"../shop",
+			"surfaces/%",
+		]) {
+			const g = fixture(entries, served("surfaces", "shop"));
+			await expectRefusal(g.broker.codingEnvironment({ ...g.request, repository }, signal()));
+			expect(g.authorizeCodingEnvironment).not.toHaveBeenCalled();
+		}
+	});
+
 	it("gives an empty environment to a session with no environment secrets", async () => {
 		const f = fixture([]);
 		await expect(f.broker.codingEnvironment(f.request, signal())).resolves.toEqual({

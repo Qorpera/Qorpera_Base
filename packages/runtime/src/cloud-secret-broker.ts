@@ -83,6 +83,7 @@ const CAPABILITY = /^[A-Za-z0-9_-]{32,256}$/;
 const EXECUTOR_OWNER = /^[A-Za-z0-9_.:-]{1,120}$/;
 const REPOSITORY_TOKEN = /^[A-Za-z0-9_]{20,512}$/;
 const ENVIRONMENT_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
+const ENVIRONMENT_REPOSITORY = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\/[a-z0-9_][a-z0-9_.-]{0,99}$/;
 const MCP_ORIGIN = /^https:\/\/[a-z0-9.-]{1,253}(?::[1-9][0-9]{0,4})?$/;
 const MCP_SIGN_IN_VALUE = /^[\x21-\x7e](?:[\x20-\x7e]{0,4094}[\x21-\x7e])?$/;
 const MCP_HEADER_PREFIX = /^(?:[A-Za-z][A-Za-z0-9_-]{0,31} )?$/;
@@ -206,6 +207,7 @@ export interface CodingEnvironmentRequest {
 	readonly workerId: string;
 	readonly leaseToken: string;
 	readonly executorOwner: string;
+	readonly repository?: string;
 }
 
 export type AppSecretScope = "build" | "test" | "runtime";
@@ -650,13 +652,20 @@ export function parseCodingEnvironmentRequest(value: {
 	readonly workerId: unknown;
 	readonly leaseToken: unknown;
 	readonly executorOwner: unknown;
+	readonly repository?: unknown;
 }): CodingEnvironmentRequest {
-	if (typeof value.executorOwner !== "string" || !EXECUTOR_OWNER.test(value.executorOwner))
+	if (
+		typeof value.executorOwner !== "string" ||
+		!EXECUTOR_OWNER.test(value.executorOwner) ||
+		(value.repository !== undefined &&
+			(typeof value.repository !== "string" || !ENVIRONMENT_REPOSITORY.test(value.repository)))
+	)
 		throw new Error("Coding environment request is invalid");
 	return {
 		workerId: brokerUuid(value.workerId, "Coding worker").toLowerCase(),
 		leaseToken: brokerUuid(value.leaseToken, "Coding lease").toLowerCase(),
 		executorOwner: value.executorOwner,
+		...(value.repository === undefined ? {} : { repository: value.repository }),
 	};
 }
 
@@ -807,6 +816,11 @@ function parseCodingEnvironmentAuthorization(
 	)
 		throw new Error("Coding environment authorization differs from its request");
 	const repository = input.repository === null ? null : parseCloudCodingRepository(input.repository);
+	if (
+		request.repository !== undefined &&
+		(!repository || `${repository.owner}/${repository.name}`.toLowerCase() !== request.repository)
+	)
+		throw new Error("Coding environment authorization differs from its request");
 	const companyId = brokerUuid(input.companyId, "Cloud secret company");
 	const environmentId = brokerUuid(input.environmentId, "Cloud secret environment");
 	const names = new Set<string>();
@@ -2218,13 +2232,16 @@ export class PostgresCloudSecretBrokerAuthority
 
 	authorizeCodingEnvironment(request: CodingEnvironmentRequest, signal: AbortSignal): Promise<unknown> {
 		return this.#rpc(
-			"select public.qorpera_authorize_coding_environment($1::uuid,$2::text,$3::uuid,$4::uuid,$5::text) as result",
+			request.repository === undefined
+				? "select public.qorpera_authorize_coding_environment($1::uuid,$2::text,$3::uuid,$4::uuid,$5::text) as result"
+				: "select public.qorpera_authorize_coding_environment($1::uuid,$2::text,$3::uuid,$4::uuid,$5::text,$6::text) as result",
 			[
 				this.#brokerAuthorityId,
 				this.#brokerCapabilitySha256,
 				request.workerId,
 				request.leaseToken,
 				request.executorOwner,
+				...(request.repository === undefined ? [] : [request.repository]),
 			],
 			signal,
 		);

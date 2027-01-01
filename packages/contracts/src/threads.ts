@@ -270,6 +270,11 @@ export interface ThreadLetter {
 	readonly subject: string;
 }
 
+export interface ThreadSecrets {
+	readonly things: readonly { readonly surfaceId: string; readonly names: readonly string[] }[];
+	readonly leftOut: readonly string[];
+}
+
 export interface ThreadTurn {
 	readonly schema: "qorpera.thread-turn/v1";
 	readonly thread: {
@@ -659,6 +664,7 @@ export const THREAD_PROMISES = {
 		"A thread has at most one unlanded hand-in for each repository. Handing the same thing in again revises it, also while it waits for a yes; while it is being tried the stranger is stopped, and while it is landing it is refused with landing_now. Another thing in that repository is refused with shares_a_repository, in words that say to wait for the first.",
 		"A revision may have another parent than the version before it whenever the executor has answered staged. It is recorded as a rebase and nothing is refused for that.",
 		"A stranger that is stopped because its hand-in was revised says nothing: no word, and the hand-in stays as it was asked for.",
+		"A thread reaches the secrets of its home repository and of the repositories of its things, and no others: qorpera_authorize_coding_environment refuses every other name, in whatever spelling. In a turn of a thread qorpera_read_coding_turn_context carries threadSecrets, a ThreadSecrets with names only, and secretNames are the names that are set in the commands of that turn.",
 		"started, recorded and settled speak of the repository, so they are the same for every thing that lies in it. started is false only while it has never had a commit. recorded is true only while a recorded change there has not landed: not for a hand-in that was only asked for, and not for one that was refused without a recorded change. settled holds what this thread has had landed, undone and dropped there, the newest first. checks is the switch of the repository of that hand-in.",
 		"Nothing of a thread is applied directly, whatever its thing allows: every hand-in waits for a yes.",
 		"What goes wrong with a hand-in is sent back with a word: a stranger who could not do it or could not try, a build or a check that failed, a clash when it lands. It starts no reconciliation and no run of the Co-Founder, and the thread's hand-ins start no run at all except a stranger. qorpera_reconcile_surface_changes refuses the change of a hand-in. The session of a hand-in has an origin_kind of its own, thread, which brings no check-in forward.",
@@ -699,6 +705,7 @@ export const THREAD_PROMISES = {
 		"Refused work is not found after git merge --squash, after git reset --soft with a new commit, or after an amend that changes both message and content. That counts as typed anew and cannot be told from a new try, so a person sees that hand-in again.",
 		"A first repository is made only for a thing that was never started. One that is missing though it was started is reported as failed and never replaced by an empty one.",
 		"Hand-ins left open are answered before a turn begins. After the run has ended, whatever its outcome, and while the lease holds, every hand-in to check is answered before qorpera_complete_coding_turn.",
+		"The checks of a hand-in run with the secrets of its own repository and no others. The commands of a turn have those of all its things, and of its home where no thing has the name. A name that stands for different secrets in two things is left out of the turn, because a guess would run the work of one against the data of the other; leftOut names it.",
 		"parentSha is where the branch left main as it is now, or the newest landed head when the branch stands on that, so a staged hand-in is all that the branch has beyond what is in.",
 	],
 	web: [

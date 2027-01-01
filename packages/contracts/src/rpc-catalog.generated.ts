@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1041,
-	lastMigration: "20261001524100_agent_threads_hold.sql",
-	migrationsSha256: "43c64825e4a7889c0be410fd70a8834382324cc6dccfa2ef5d7b00a747abd875",
-	rpcCount: 3598,
+	migrationCount: 1042,
+	lastMigration: "20261001526000_thread_secrets.sql",
+	migrationsSha256: "b16b28363a3d87e317fa3607a4534c7b911f69432356ac8c7c7fb841697b7691",
+	rpcCount: 3601,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -179,7 +179,7 @@ export const RPC_CATALOG = {
 	qorpera_authorize_coding_channel: { overloads: [{ r: ["p_binding","p_scope","p_kind"], o: [] }], roles: ["service_role"] },
 	qorpera_authorize_coding_command: { overloads: [{ r: ["p_binding","p_scope","p_action","p_command_id","p_input_sha256"], o: [] }], roles: ["service_role"] },
 	qorpera_authorize_coding_command_v2: { overloads: [{ r: ["p_binding","p_holder","p_scope","p_action","p_command_id","p_input_sha256"], o: ["p_lease_token","p_binding_text","p_storage","p_machine_id_sha256"] }], roles: ["service_role"] },
-	qorpera_authorize_coding_environment: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256","p_worker_id","p_lease_token","p_executor_owner"], o: [] }], roles: [] },
+	qorpera_authorize_coding_environment: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256","p_worker_id","p_lease_token","p_executor_owner"], o: ["p_repository"] }], roles: [] },
 	qorpera_authorize_coding_machine_custody: { overloads: [{ r: ["p_machine_id","p_owner","p_binding_text","p_machine_id_sha256","p_intent"], o: ["p_worker_id","p_lease_token"] }], roles: ["service_role"] },
 	qorpera_authorize_coding_machine_run: { overloads: [{ r: ["p_worker_id","p_lease_token","p_binding_text","p_storage","p_machine_id_sha256"], o: [] }], roles: ["service_role"] },
 	qorpera_authorize_coding_mcp_sign_in: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256","p_worker_id","p_lease_token","p_executor_owner","p_origin"], o: [] }], roles: [] },
@@ -599,9 +599,11 @@ export const RPC_CATALOG = {
 	qorpera_coding_quiet_mark: { overloads: [{ r: ["p_quiet_since"], o: [] }], roles: [] },
 	qorpera_coding_reads_hold: { overloads: [{ r: ["p_environment_id","p_profile_id","p_actor","p_run_id","p_machine_id","p_view_id"], o: [] }], roles: [] },
 	qorpera_coding_relay_session: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256","p_worker_id","p_lease_token","p_executor_owner"], o: [] }], roles: [] },
+	qorpera_coding_repository_served: { overloads: [{ r: ["p_session","p_repository"], o: [] }], roles: [] },
 	qorpera_coding_repository_valid: { overloads: [{ r: ["p_repository"], o: [] }], roles: [] },
 	qorpera_coding_results_due: { overloads: [{ r: ["p_worker_id","p_sequence"], o: [] }], roles: [] },
 	qorpera_coding_results_held: { overloads: [{ r: ["p_worker"], o: [] }], roles: [] },
+	qorpera_coding_secrets_of: { overloads: [{ r: ["p_session","p_owner_user_id","p_repository"], o: [] }], roles: [] },
 	qorpera_coding_session_claim_json: { overloads: [{ r: ["p_session","p_worker"], o: [] }], roles: [] },
 	qorpera_coding_session_login_candidates: { overloads: [{ r: ["p_worker","p_harness"], o: [] }], roles: [] },
 	qorpera_coding_session_login_state: { overloads: [{ r: ["p_worker"], o: [] }], roles: [] },
@@ -3455,6 +3457,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_rounds_text: { overloads: [{ r: ["p_thread_id","p_newest"], o: [] }], roles: [] },
 	qorpera_thread_same_goal: { overloads: [{ r: ["p_profile_id","p_except","p_goal","p_at"], o: [] }], roles: [] },
 	qorpera_thread_says: { overloads: [{ r: ["p_binding","p_lines"], o: [] }], roles: ["service_role"] },
+	qorpera_thread_secret_names: { overloads: [{ r: ["p_session","p_owner_user_id"], o: [] }], roles: [] },
 	qorpera_thread_settled: { overloads: [{ r: ["p_thread_id","p_repository"], o: [] }], roles: [] },
 	qorpera_thread_since: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_thread_speaker: { overloads: [{ r: ["p_entry"], o: [] }], roles: [] },

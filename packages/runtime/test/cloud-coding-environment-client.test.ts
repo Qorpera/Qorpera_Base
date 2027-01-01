@@ -48,7 +48,7 @@ function unusedAuthority(): CloudSecretBrokerAuthority {
 /** A broker HTTP service whose fake kernel authorizes API_KEY and DATABASE_URL for the asking session, and older
  * versions of API_KEY with the `masked` values when given, and the executor's client for it on the shared public
  * origin. */
-async function fixture(options: { refuse?: boolean; masked?: readonly string[] } = {}) {
+async function fixture(options: { refuse?: boolean; masked?: readonly string[]; serves?: typeof repository } = {}) {
 	const companyId = randomUUID();
 	const environmentId = randomUUID();
 	const keyring = new CloudSecretKeyring({ [KEY]: randomBytes(32) });
@@ -75,7 +75,7 @@ async function fixture(options: { refuse?: boolean; masked?: readonly string[] }
 			companyId,
 			environmentId,
 			workerId: request.workerId,
-			repository,
+			repository: options.serves ?? repository,
 			secrets,
 			...(maskSecrets ? { maskSecrets } : {}),
 		};
@@ -121,6 +121,15 @@ async function expectUnavailable(promise: Promise<unknown>): Promise<void> {
 }
 
 describe("a coding session's environment through the executor's broker client", () => {
+	it("names the repository of a thread it asks for, and has no answer when another is served", async () => {
+		const serves = { host: "qorpera", owner: "surfaces", name: "shop", baseBranch: "main" } as const;
+		const f = await fixture({ serves });
+		const asked = { ...f.scope, repository: "surfaces/shop" };
+		await expect(f.environment.environment(asked, signal())).resolves.toMatchObject({ environment: { API_KEY } });
+		expect(f.authorizeCodingEnvironment.mock.calls[0]?.[0]).toMatchObject({ repository: "surfaces/shop" });
+		await expectUnavailable(f.environment.environment({ ...f.scope, repository: "surfaces/portal" }, signal()));
+	});
+
 	it("gets each variable of the session the executor holds, asking again each time", async () => {
 		const f = await fixture();
 		const answer = await f.environment.environment(f.scope, signal());

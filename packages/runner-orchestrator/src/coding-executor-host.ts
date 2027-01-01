@@ -522,7 +522,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		this.#setupLifecycle = options.setupLifecycle ?? new CodingSetupLifecycle();
 		this.#checksRunner = new CodingChecksRunner({
 			folder: this.#options.folder,
-			active: (claim) => this.#active(claim),
+			active: (claim) => this.#checked(claim),
 			packageCacheEnv: (ready) => packageCacheEnvironment(ready),
 			commandAuthority: (ready) => this.#commandAuthority(ready),
 			folderTransport: (folder, ready, session) => this.#folderTransport(folder, ready, session),
@@ -1182,11 +1182,20 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 	}
 	#sessionSecrets(ready: Prepared): CodingCommandSecrets | undefined {
 		const { machineId } = ready.machine;
-		const secrets = this.#commandSecrets?.session(machineId, {
-			companyId: ready.claim.profileId,
-			workerId: ready.claim.workerId,
-			leaseToken: ready.claim.leaseToken,
-		});
+		const named = (repository: CloudCodingRepository) => `${repository.owner}/${repository.name}`.toLowerCase();
+		const things = ready.claim.thread?.things;
+		const repositories = ready.turnOf
+			? { things: [named(requireGitClaim(ready.claim).repository)], home: false }
+			: things && { things: [...new Set(things.map((thing) => named(thing.repository)))].sort(), home: true };
+		const secrets = this.#commandSecrets?.session(
+			machineId,
+			{
+				companyId: ready.claim.profileId,
+				workerId: ready.claim.workerId,
+				leaseToken: ready.claim.leaseToken,
+			},
+			repositories,
+		);
 		const control = this.#options.folder?.control;
 		if (!secrets || !control) return secrets;
 		return {
@@ -1199,13 +1208,19 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		};
 	}
 	#current(ready: Prepared): void {
-		if (this.#prepared.get(ready.claim.workerId) !== ready) throw new Error("CODING_HOST_TURN_NOT_PREPARED");
+		if (this.#prepared.get(ready.claim.workerId) !== (ready.turnOf ?? ready))
+			throw new Error("CODING_HOST_TURN_NOT_PREPARED");
 	}
 	#active(claim: CodingSessionClaim): Prepared {
 		const ready = this.#prepared.get(claim.workerId);
 		if (!ready || ready.claim.leaseToken !== claim.leaseToken || ready.scope.turn !== claim.sequence)
 			throw new Error("CODING_HOST_TURN_NOT_PREPARED");
 		return ready;
+	}
+	#checked(claim: CodingSessionClaim): Prepared {
+		const ready = this.#active(claim);
+		if (!ready.claim.thread || isDeepStrictEqual(claim.repository, ready.claim.repository)) return ready;
+		return { ...ready, claim, turnOf: ready };
 	}
 	#transfer(ready: Prepared, seeding = false): LxdCodingGitTransfer {
 		const gitClaim = requireGitClaim(ready.claim);

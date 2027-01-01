@@ -126,6 +126,7 @@ export class BrokerCodingEnvironment implements CodingEnvironmentSource {
 							workerId: scope.workerId.toLowerCase(),
 							leaseToken: scope.leaseToken.toLowerCase(),
 							executorOwner: this.#owner,
+							...(scope.repository === undefined ? {} : { repository: scope.repository }),
 						}),
 					},
 				);

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { CODING_GUEST } from "@qorpera/contracts";
 import { CODING_SECRET_MASK_MINIMUM_BYTES, CodingSecretMask } from "./coding-secret-mask.ts";
 
 const MAX_SESSION_COMMANDS = 1024;
@@ -63,6 +64,12 @@ export interface CodingEnvironmentScope {
 	readonly workerId: string;
 	readonly leaseToken: string;
 	readonly vaultEnvVersion?: string;
+	readonly repository?: string;
+}
+
+export interface CodingSecretRepositories {
+	readonly things: readonly string[];
+	readonly home: boolean;
 }
 
 export interface CodingEnvironmentAnswer {
@@ -83,6 +90,7 @@ interface CommandRef {
 
 interface CachedEnvironment {
 	readonly version: string;
+	readonly of: string;
 	readonly envHash: string;
 	readonly environment: Environment;
 	readonly history: readonly string[];
@@ -133,7 +141,11 @@ export class CodingMachineCommandSecrets {
 		this.#source = source;
 	}
 
-	session(machineId: string, scope: CodingEnvironmentScope): CodingCommandSecrets {
+	session(
+		machineId: string,
+		scope: CodingEnvironmentScope,
+		repositories?: CodingSecretRepositories,
+	): CodingCommandSecrets {
 		const session = this.#session(machineId, scope.workerId);
 		const asked = Object.freeze({
 			companyId: scope.companyId,
@@ -142,7 +154,7 @@ export class CodingMachineCommandSecrets {
 			...(scope.vaultEnvVersion === undefined ? {} : { vaultEnvVersion: scope.vaultEnvVersion }),
 		});
 		return {
-			resolve: (request, signal) => this.#resolve(machineId, asked, session, request, signal),
+			resolve: (request, signal) => this.#resolve(machineId, asked, session, request, signal, repositories),
 			output: (request, signal) => this.#output(machineId, asked, session, request, signal),
 			accepted: (request) => {
 				this.#check(machineId, asked, request);
@@ -229,12 +241,45 @@ export class CodingMachineCommandSecrets {
 		return [...combined];
 	}
 
+	async #environment(
+		scope: CodingEnvironmentScope,
+		repositories: CodingSecretRepositories | undefined,
+		signal: AbortSignal,
+	): Promise<CodingEnvironmentAnswer> {
+		if (!repositories) return await this.#source.environment(scope, signal);
+		const [home, ...things] = await Promise.all([
+			repositories.home ? this.#source.environment(scope, signal) : undefined,
+			...repositories.things.map((repository) => this.#source.environment({ ...scope, repository }, signal)),
+		]);
+		const values = new Map<string, Set<string>>();
+		for (const thing of things)
+			for (const [name, value] of Object.entries(thing?.environment ?? {}))
+				values.set(name, (values.get(name) ?? new Set()).add(value));
+		const environment: Record<string, string> = {};
+		const mask = new Set([home, ...things].flatMap((answer) => answer?.mask ?? []));
+		for (const [name, one] of Object.entries(home?.environment ?? {}))
+			if (values.has(name)) mask.add(one);
+			else environment[name] = one;
+		// WHY: a name that means different things in two repositories is left out. A guess would run the tests of one
+		// against the data of the other.
+		for (const [name, all] of values) {
+			const [only] = all;
+			if (all.size === 1 && only !== undefined) environment[name] = only;
+			else for (const one of all) mask.add(one);
+		}
+		if (Buffer.byteLength(JSON.stringify(environment)) > CODING_GUEST.maxInputBytes)
+			throw new Error("CODING_ENVIRONMENT_TOO_LARGE");
+		for (const one of Object.values(environment)) mask.delete(one);
+		return { environment, mask: [...mask] };
+	}
+
 	async #resolve(
 		machineId: string,
 		scope: CodingEnvironmentScope,
 		session: Session,
 		request: CodingCommandSecretRequest,
 		signal: AbortSignal,
+		repositories: CodingSecretRepositories | undefined,
 	): Promise<{ environment: Environment; mask(): CodingCommandSecretMask }> {
 		this.#check(machineId, scope, request);
 		signal.throwIfAborted();
@@ -250,18 +295,19 @@ export class CodingMachineCommandSecrets {
 			}
 		}
 		const version = request.vaultEnvVersion ?? scope.vaultEnvVersion;
+		const of = repositories ? JSON.stringify([repositories.home, ...repositories.things]) : "";
 		let environment: Environment;
 		let envHash: string;
 		let history: readonly string[];
 		let fromCache = false;
-		if (version !== undefined && session.cached?.version === version) {
+		if (version !== undefined && session.cached?.version === version && session.cached.of === of) {
 			environment = session.cached.environment;
 			envHash = session.cached.envHash;
 			history = session.cached.history;
 			fromCache = true;
 		} else {
 			if (version !== undefined) session.cached = undefined;
-			const asked = await this.#source.environment(scope, signal);
+			const asked = await this.#environment(scope, repositories, signal);
 			const frozen = Object.freeze({ ...asked.environment });
 			envHash = environmentHash(frozen);
 			environment = session.envByHash.get(envHash) ?? frozen;
@@ -283,7 +329,7 @@ export class CodingMachineCommandSecrets {
 			}
 			session.envByHash.set(envHash, environment);
 			if (version !== undefined) {
-				session.cached = { version, envHash, environment, history };
+				session.cached = { version, of, envHash, environment, history };
 			}
 		}
 		const raced = session.commands.get(request.commandId);

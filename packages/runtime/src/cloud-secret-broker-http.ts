@@ -255,13 +255,15 @@ function parseRepositoryCredentialRequest(value: unknown): CodingRepositoryCrede
 
 function parseCodingEnvironmentHttpRequest(value: unknown): CodingEnvironmentRequest {
 	const input = plainRecord(value, "Coding environment request");
-	exact(input, ["schema", "workerId", "leaseToken", "executorOwner"], "Coding environment request");
+	const keys = ["schema", "workerId", "leaseToken", "executorOwner"];
+	exact(input, Object.hasOwn(input, "repository") ? [...keys, "repository"] : keys, "Coding environment request");
 	if (input.schema !== "qorpera.coding-environment-request/v1")
 		throw new Error("Coding environment request is invalid");
 	return parseCodingEnvironmentRequest({
 		workerId: input.workerId,
 		leaseToken: input.leaseToken,
 		executorOwner: input.executorOwner,
+		...(Object.hasOwn(input, "repository") ? { repository: input.repository ?? "" } : {}),
 	});
 }
 

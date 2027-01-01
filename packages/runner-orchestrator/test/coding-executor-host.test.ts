@@ -6223,6 +6223,59 @@ describe("a run of a repository's checks in the session's machine (own code stor
 		expect(copies.filter((run) => run.includes("/company/code/acme/app/repo.git")).length).toBeGreaterThan(0);
 		expect(copies.filter((run) => run.includes("/company/code/acme/shop/"))).toEqual([]);
 	});
+	it("runs a hand-in's checks with its own repository's secrets, and the thread's turn with those of all its things", async () => {
+		const values: Record<string, Record<string, string>> = {
+			home: { NOTES_KEY: "notes-key-CANARY-1" },
+			"acme/site": { DATABASE_URL: "database-of-the-site-CANARY", PAY_KEY: "pay-key-of-both-CANARY" },
+			"acme/app": { DATABASE_URL: "database-of-the-app-CANARY", PAY_KEY: "pay-key-of-both-CANARY" },
+		};
+		const f = await checksFixture({ secrets: {} });
+		f.vault.mockImplementation(async ({ repository }) => ({
+			environment: values[repository ?? "home"] ?? {},
+			mask: [],
+		}));
+		const thing = (name: string) => ({
+			surfaceId: randomUUID(),
+			slug: name,
+			title: name,
+			repository: { host: "qorpera" as const, owner: "acme", name, baseBranch: "main" },
+			subpath: null,
+			started: true,
+			recorded: false,
+			settled: [],
+		});
+		f.claim.thread = { threadId: randomUUID(), number: 1, round: 1, things: [thing("site"), thing("app")] };
+		f.ending((run) => (checkOf(run) ? { printed: Object.values(run.environment).join(" ") } : {}));
+		const checkHandIn = vi.fn<CodingThreadRepositories["checkHandIn"]>(async (session, { headSha }, signal) => {
+			const input = { commit: headSha, checks: CHECKS.slice(0, 1), attempt: 1, site: null };
+			expect(await session.runChecks?.(input, signal)).toMatchObject({ state: "passed" });
+			return { outcome: "unchanged" };
+		});
+		Object.assign(f.repositories, { checkHandIn });
+		const secrets = ({ environment }: CodingGuestRunRequest) =>
+			Object.fromEntries(Object.entries(environment).filter(([, value]) => value.includes("CANARY")));
+		for (const [place, one] of f.claim.thread.things.entries()) {
+			const from = f.ran().length;
+			const handIn = { handInId: randomUUID(), headSha: COMMIT, checks: true, ...one };
+			await f.host.checkHandIn(f.claim, handIn, place, f.signal);
+			const check = f
+				.ran()
+				.slice(from)
+				.find((run) => checkOf(run) !== undefined) as CodingGuestRunRequest;
+			expect(secrets(check)).toEqual(values[`acme/${one.slug}`]);
+		}
+		await f.host.commandTransport(f.scope(), async () => undefined, f.signal);
+		const turn = mocked.folderTransports.at(-1) as unknown as LxdCodingFolderCommandTransportOptions;
+		const { profileId: companyId, workerId } = f.claim;
+		const resolved = await turn.secrets?.resolve(
+			{ companyId, workerId, machineId: f.machine.machineId, commandId: randomUUID(), kind: "command" },
+			f.signal,
+		);
+		expect(resolved?.environment).toEqual({ ...values.home, PAY_KEY: "pay-key-of-both-CANARY" });
+		const logged = JSON.stringify(f.logged);
+		for (const value of Object.values(values).flatMap((one) => Object.values(one)))
+			expect(logged).not.toContain(value);
+	});
 	it("lands through a session that runs the checks: the switch under the turn's lease, then a run that passes", async () => {
 		const f = await checksFixture();
 		expect(CODING_HOST_RPCS).toContain("qorpera_code_checks_switch");
