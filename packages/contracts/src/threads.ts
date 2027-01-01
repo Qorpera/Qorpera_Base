@@ -12,6 +12,7 @@ export const THREAD_NOW = [
 	"being_tried",
 	"needs_you",
 	"rests",
+	"stopping",
 	"stopped",
 	"paused",
 	"back",
@@ -25,7 +26,7 @@ export type ThreadCarries = (typeof THREAD_CARRIES)[number];
 export const THREAD_ROUND_REASONS = ["place", "words", "answer", "sent_back", "cut_off"] as const;
 export type ThreadRoundReason = (typeof THREAD_ROUND_REASONS)[number];
 
-export const THREAD_ROUND_ENDS = ["moved", "nothing", "found", "passed_on", "failed"] as const;
+export const THREAD_ROUND_ENDS = ["moved", "nothing", "found", "passed_on", "stopped", "failed"] as const;
 export type ThreadRoundEnd = (typeof THREAD_ROUND_ENDS)[number];
 
 export const THREAD_GOAL_CALLS = ["wrong", "reached", "stuck"] as const;
@@ -50,7 +51,7 @@ export const THREAD_HAND_IN_NEXT = {
 	asked: ["refused", "unchanged", "trying", "waiting", "dropped"],
 	refused: ["asked", "dropped"],
 	unchanged: ["asked"],
-	trying: ["sent_back", "waiting", "dropped"],
+	trying: ["asked", "sent_back", "waiting", "dropped"],
 	sent_back: ["asked", "dropped"],
 	waiting: ["asked", "sent_back", "landing", "dropped"],
 	landing: ["waiting", "sent_back", "landed"],
@@ -82,6 +83,7 @@ export const THREAD_ENTRY_KINDS = [
 	"refused",
 	"sent_back",
 	"passed",
+	"moved",
 	"landed",
 	"live",
 	"undone",
@@ -91,12 +93,25 @@ export const THREAD_ENTRY_KINDS = [
 ] as const;
 export type ThreadEntryKind = (typeof THREAD_ENTRY_KINDS)[number];
 
+export const THREAD_PLATFORM_WORDS = {
+	refused: "starts_a_round",
+	sent_back: "starts_a_round",
+	dropped: "starts_a_round",
+	undone: "starts_a_round",
+	moved: "starts_a_round",
+	passed: "waits_to_be_heard",
+	landed: "waits_to_be_heard",
+	live: "waits_to_be_heard",
+} as const satisfies { readonly [Kind in ThreadEntryKind]?: "starts_a_round" | "waits_to_be_heard" };
+
 export const THREAD_REFUSALS = [
 	"no_such_thing",
 	"no_such_thread",
 	"taken",
 	"shown_before",
 	"shares_a_repository",
+	"landing_now",
+	"another_pays",
 	"one_question",
 	"too_much",
 	"ended",
@@ -126,6 +141,8 @@ export const THREAD_LIMITS = {
 	sawChars: 500,
 	repeatChars: 200,
 	things: 8,
+	settled: 20,
+	stopMs: 30_000,
 	pageEntries: 100,
 } as const;
 
@@ -149,6 +166,13 @@ export interface ThreadWord {
 	readonly handInId: string | null;
 }
 
+export const THREAD_SETTLED_STATES = ["landed", "undone", "dropped"] as const satisfies readonly ThreadHandInState[];
+
+export interface ThreadSettled {
+	readonly state: (typeof THREAD_SETTLED_STATES)[number];
+	readonly headSha: string;
+}
+
 export interface ThreadClaimedThing {
 	readonly surfaceId: string;
 	readonly slug: string;
@@ -157,6 +181,7 @@ export interface ThreadClaimedThing {
 	readonly subpath: string | null;
 	readonly started: boolean;
 	readonly unlanded: boolean;
+	readonly settled: readonly ThreadSettled[];
 }
 
 export interface ThreadClaim {
@@ -172,6 +197,7 @@ export interface ThreadCheckout {
 	readonly mainSha: string;
 	readonly headSha: string;
 	readonly behindMain: number;
+	readonly stillHolds: string | null;
 }
 
 export interface ThreadCheckoutFailed {
@@ -185,6 +211,7 @@ export interface ThreadHandInToCheck {
 	readonly repository: CloudCodingRepository;
 	readonly headSha: string;
 	readonly checks: boolean;
+	readonly settled: readonly ThreadSettled[];
 }
 
 export type ThreadHandInChecked =
@@ -211,6 +238,7 @@ export interface ThreadThing {
 	readonly path: string | null;
 	readonly unavailable: string | null;
 	readonly behindMain: number;
+	readonly stillHolds: string | null;
 	readonly liveUrl: string | null;
 }
 
@@ -299,6 +327,7 @@ export interface ThreadLeaves {
 	readonly sign: string | null;
 	readonly called: ThreadGoalCall | null;
 	readonly calledWhy: string | null;
+	readonly stopped: boolean;
 }
 
 export type ThreadCompanyRequest =
@@ -353,6 +382,12 @@ export interface ThreadEntry {
 		readonly options: SurfaceSessionQuestion["options"];
 		readonly answeredBy: number | null;
 	} | null;
+	readonly found: {
+		readonly says: string;
+		readonly part: string;
+		readonly saw: string;
+		readonly looked: { readonly same: boolean; readonly saw: string } | null;
+	} | null;
 }
 
 export interface ThreadHandIn {
@@ -376,6 +411,7 @@ export interface ThreadPage {
 	readonly thread: ThreadSummary;
 	readonly entries: readonly ThreadEntry[];
 	readonly before: number | null;
+	readonly heardTo: number;
 	readonly handIns: readonly ThreadHandIn[];
 	readonly mayWrite: boolean;
 	readonly mayNotWrite: "reader" | "another_pays" | "ended" | null;
@@ -402,6 +438,7 @@ export interface ThreadBoxAsk {
 export interface ThreadBoxTalk {
 	readonly resumed: boolean;
 	say(words: string): Promise<void>;
+	interrupt(): Promise<void>;
 	finish(): Promise<void>;
 	saveMemory(conversationId: string, signal: AbortSignal): Promise<boolean>;
 }
@@ -483,7 +520,7 @@ export interface ThreadCalls {
 	>;
 	readonly qorpera_thread_leaves: ThreadCall<
 		"turn",
-		{ readonly p_binding: ThreadRunBinding; readonly p_leaves: ThreadLeaves },
+		{ readonly p_binding: ThreadRunBinding; readonly p_heard_to: number; readonly p_leaves: ThreadLeaves },
 		{ readonly recorded: true }
 	>;
 	readonly qorpera_company_threads: ThreadCall<
@@ -551,7 +588,7 @@ export const THREAD_CALLS = {
 	},
 	qorpera_thread_hands_in: { by: "turn", args: { p_binding: "required", p_hand_in: "required" } },
 	qorpera_thread_found_false: { by: "turn", args: { p_binding: "required", p_found: "required" } },
-	qorpera_thread_leaves: { by: "turn", args: { p_binding: "required", p_leaves: "required" } },
+	qorpera_thread_leaves: { by: "turn", args: { p_binding: "required", p_heard_to: "required", p_leaves: "required" } },
 	qorpera_company_threads: { by: "turn", args: { p_binding: "required", p_request: "required" } },
 	qorpera_read_threads: { by: "web", args: { p_profile_id: "required" } },
 	qorpera_read_thread: {
@@ -591,7 +628,12 @@ export const THREAD_CALLS_KEPT = {
 		"qorpera_submit_coding_turn",
 		"qorpera_send_agent_mail",
 	],
-	web: ["qorpera_approve_session_all", "qorpera_discard_surface_session", "qorpera_publish_surface"],
+	web: [
+		"qorpera_approve_session_all",
+		"qorpera_discard_surface_session",
+		"qorpera_publish_surface",
+		"qorpera_undo_surface_change",
+	],
 } as const satisfies { readonly [Side in ThreadSide]?: readonly KnownRpcName[] };
 
 export const THREAD_TOOLS = ["hand_in", "ask_member", "tell_thread", "send_mail", "found_false", "my_goal"] as const;
@@ -607,40 +649,54 @@ export const THREAD_PROMISES = {
 		"The claim of such a turn carries `thread` beside what it carries today, and the wake of its run carries `thread` in its payload. Without `thread` nothing changes for anybody.",
 		"That wake has no parent run, names claude-code as its harness with a model and an effort, and has a followUp from the second turn on.",
 		"The tools a thread may be given are THREAD_TOOLS and THREAD_TOOLS_KEPT, each at most once, and no others.",
-		"Words stay unheard until qorpera_thread_words or the next qorpera_thread_turn is called with a p_heard_to at or past them. Unheard words start a round as soon as the thread has none.",
-		"A hand-in that was asked for is never lost: it is offered by qorpera_thread_hand_ins_to_check until qorpera_thread_hand_in_checked has answered it, in this turn or a later one.",
-		"A thread has at most one unlanded hand-in for each repository. Handing the same thing in again revises it, also while it waits for a yes. Another thing in that repository is refused with shares_a_repository, in words that name both ways out: hand both in as one, or wait for the first.",
-		"started and unlanded speak of the repository, so they are the same for every thing that lies in it. started is false only while it has never had a commit. checks is the switch of the repository of that hand-in.",
-		"What is sent back becomes a word in the thread and never a run of its own. No hand-in starts a run except a stranger.",
-		"resumes is set while a piece is open, after an answer and after a round that was cut off; with carries always, in every round that left a conversation. Otherwise it is null.",
+		"qorpera_thread_turn may be asked again by the same run and by a run that took its place in the same turn, and tells how things stand then.",
+		"Words stay unheard until qorpera_thread_words, qorpera_thread_leaves or the next qorpera_thread_turn is called with a p_heard_to at or past them. Unheard words start a round as soon as the thread has none, apart from the platform's own words that wait to be heard in THREAD_PLATFORM_WORDS and the words of a run that another member pays.",
+		"Whatever becomes of a hand-in that the thread did not do itself is a word of the platform in that thread, with the handInId. A thing that moved under a hand-in that waits is such a word too.",
+		"A hand-in that was asked for is never lost: it is offered by qorpera_thread_hand_ins_to_check until qorpera_thread_hand_in_checked has answered it, in this turn or a later one. An answer that comes again, or for a hand-in that has moved on, changes nothing and returns the state it has now.",
+		"A thread has at most one unlanded hand-in for each repository. Handing the same thing in again revises it, also while it waits for a yes; while it is being tried the stranger is stopped, and while it is landing it is refused with landing_now. Another thing in that repository is refused with shares_a_repository, in words that name both ways out: hand both in as one, or wait for the first.",
+		"started, unlanded and settled speak of the repository, so they are the same for every thing that lies in it. started is false only while it has never had a commit. settled holds what this thread has had landed, undone and dropped there, the newest first. checks is the switch of the repository of that hand-in.",
+		"Nothing of a thread is applied directly, whatever its thing allows: every hand-in waits for a yes.",
+		"What goes wrong with a hand-in is sent back with a word: a stranger who could not do it or could not try, a build or a check that failed, a clash when it lands. It starts no reconciliation and no run of the Co-Founder, and the thread's hand-ins start no run at all except a stranger.",
+		"Nothing that happens to a hand-in cancels, archives or cleans up the worker of its thread. No hand-in names that worker, and that worker names no session.",
+		"A thread that is paused is paused by a person; one that is stopped cannot work, and nowWhy says what stands in its way; one that is stopping was paused or ended while a round was open, until that round has closed.",
+		"While a thread is paused its hand-ins are checked and its strangers wait until it is at work again. When it has ended, what waits for a yes can still get one, what was open is dropped with a word, and its checkouts are given to the nightly care only when nothing of it waits any more.",
+		"resumes is set while a piece is open, after an answer and after a round that was stopped or cut off; with carries always, in every round that left a conversation. Otherwise it is null.",
+		"A thread belongs to the member whose plan pays for it, and only that member writes in it. Everybody who may read the company reads. Who may say yes to a hand-in is the rule of its thing, and mayDecide tells it.",
+		"qorpera_company_threads serves a run of the Co-Founder, which may start, change and end threads that its own payer pays for, and nobody else's: that is refused with another_pays. A run of a thread may read and tell with it, and nothing more. qorpera_change_thread serves the payer; an owner of the company may also pause and end.",
 		"A stranger who looks at what was found false hears which part was doubted. Without a thing it looks in the one the sentence was handed in for, otherwise in the one of the last hand-in of the thread.",
 		"Calls with a key may be made again with the same key: the first answer comes back and nothing is written twice.",
-		"Only the member whose plan pays writes in a thread. Everybody who may read the company reads. Who may say yes to a hand-in is the rule of its thing, and mayDecide tells it.",
 	],
 	box: [
-		"say resolves when the words are on their way to Claude; Claude sees them at its next step, in the same run. Words said before finish are heard before the process ends. After finish or the end of the process say rejects.",
+		"say resolves when Claude has taken the words in, which it does at its next step and in the same run. Until then the words may still be lost with the process, and say rejects when they are. Words said before finish are taken in before the process ends.",
+		"interrupt ends the step Claude is in, at once, and resolves when Claude has stopped. Words it had not taken in are rejected. The process stays up, and what was done so far is in the memory.",
 		"The process stays up after a result and waits for words until finish or close is called.",
 		"Memory is saved every saveEveryMs while the process lives, when saveMemory is called and before close resolves. It holds no login.",
 		"When the memory asked for is gone or unreadable, Claude starts with an empty head and resumed is false. That is never an error.",
 		"attachReviewer hands over the reviewer that judges mail, as the conversation box does, and the shell is not reviewed for it.",
 	],
 	turn: [
-		"qorpera_thread_turn is called once, before the model starts, and qorpera_thread_leaves once, before the turn is submitted.",
-		"p_heard_to is the highest word Claude was given, never one that is still on its way.",
+		"qorpera_thread_turn is called before the model starts, and qorpera_thread_leaves once, before the turn is submitted.",
+		"p_heard_to is the highest word Claude has taken in, with every word before it.",
+		"After a stop Claude is interrupted, its memory saved, qorpera_thread_leaves called with stopped and the turn submitted, all within stopMs. Nothing is handed in after a stop.",
 		"Every hand-in names a commit that lies on the branch of this worker in the repository of that thing.",
 		"A hand-in says that its maker saw every part of its sentence hold: false in any part is false. What was found false names the part, and the thing where a stranger can look when it is known.",
+		"The thread itself brings its work up to date with main. Nobody else moves its branch while a round is open.",
 		"The turn ends with a finish whose commit is the base of the home repository, so nothing is landed from there.",
 	],
 	executor: [
 		"Before qorpera_begin_coding_turn every thing of the claim is checked out at path or reported as failed, and qorpera_thread_checked_out has answered. One failed thing does not stop the round.",
 		"A thing without an unlanded hand-in and without work of its own stands on main. Work that is there is never thrown away.",
+		"Before a round the branch is moved for one reason only, what is settled, and an unlanded hand-in does not stand in the way of that. Work that came later is the difference between the settled head and the branch, and is put on main as one commit.",
+		"Where that clashes, or work lies there uncommitted, nothing is moved. stillHolds then says to the agent what is still inside and how to get it out.",
+		"Refused work, dropped or undone, is found by history and also through a rebase, an amend and a squash. A hand-in that still holds it is answered refused, in the same words. What has landed is never a reason to refuse. Lines that were typed anew in another commit cannot be told from a new try, so a person sees that hand-in again.",
 		"A first repository is made only for a thing that was never started. One that is missing though it was started is reported as failed and never replaced by an empty one.",
-		"After the run has ended, whatever its outcome, and while the lease holds, every hand-in to check is answered before qorpera_complete_coding_turn.",
-		"parentSha is where the branch left main as it is now, so a staged hand-in is all that the branch has beyond main.",
+		"Hand-ins left open are answered before a turn begins. After the run has ended, whatever its outcome, and while the lease holds, every hand-in to check is answered before qorpera_complete_coding_turn.",
+		"parentSha is where the branch left main as it is now, or the newest landed head when the branch stands on that, so a staged hand-in is all that the branch has beyond what is in.",
 	],
 	web: [
-		"The yes, the no and going live use the calls that exist, with the sessionId of the hand-in.",
+		"The yes, the no, going live and taking back use the calls that exist, with the sessionId or the changeId of the hand-in.",
 		"A hand-in is shown in its thread and under what was made, never as a session of its own.",
-		"Nothing is drawn as true before the database has said so: a word that was sent shows as sent until its entry comes back.",
+		"Nothing is drawn as true before the database has said so: a word that was sent shows as sent until its entry comes back, and as heard when heardTo has reached it.",
+		"What was found false shows as looked at only when looked is there.",
 	],
 } as const satisfies { readonly [Side in ThreadSide]: readonly string[] };
