@@ -406,6 +406,11 @@ const alive = async (): Promise<boolean> => {
 const saves = async (): Promise<string> => (await onMachine("stat -c '%Y %s' /home/qorpera-2001/.qorpera-thread/* 2>/dev/null")).trim();
 const processes = async (): Promise<number> => Number((await exec("bash", ["-c", "pgrep -fc '[q]orpera-service-proof/claude' || true"])).stdout.trim());
 
+const KEPT = ["/var/crash", "/var/lib/apport", "/var/lib/systemd/coredump"];
+const kept = async (): Promise<string[]> =>
+	(await exec("sudo", ["bash", "-c", `find ${KEPT.join(" ")} -type f -printf '%p %s %T@\\n' 2>/dev/null; find ${B}/host -name 'core*' -type f 2>/dev/null; true`])).stdout.split("\n").filter(Boolean).sort();
+const crashLog = async (): Promise<string[]> => (await exec("sudo", ["bash", "-c", "cat /var/log/apport.log 2>/dev/null; true"], { maxBuffer: 67_108_864 })).stdout.split("\n").filter(Boolean);
+
 async function everything(): Promise<void> {
 	const first = await plays("a round on the service as built", async function* (prompt) {
 		const shop = /`shop`[^\n]*?Your copy: (\/company\/\S+?)\.(?:\s|$)/.exec(prompt)?.[1] ?? "/nowhere";
@@ -444,6 +449,7 @@ async function everything(): Promise<void> {
 	check("the round goes on in the same conversation", restarted.requests[0]!.includes("HERON") && restarted.requests[0]!.includes("The button is not there."));
 	check("the runner hears that it was cut off, by name", restarted.code === "THREAD_CUT_OFF", restarted.code);
 	check("the service is back within its ten seconds", stop.done - stop.asked < 10_000, `${stop.done - stop.asked} ms`);
+	check("the host stays until the runner can have written down why", stop.done - restarted.endedAt >= 1_500, `${stop.done - restarted.endedAt} ms`);
 	check("the memory was saved on the way out", (await saves()) !== memory);
 	const savedIn = channels.filter(({ at, answer }) => at >= stop.asked && !/^(?:ended|says) /.test(answer));
 	check("before the runner gave the lease back", savedIn.length > 0 && savedIn.every(({ answer }) => answer === "opened"), savedIn);
@@ -507,6 +513,27 @@ async function everything(): Promise<void> {
 	check("it completes in the same conversation", later.code === "completed" && /KESTREL|HERON/.test(later.requests[0] ?? ""), later.code);
 	console.log(`          (${later.requests[0]?.includes("PLOVER") ? "also with" : "without"} the step before the runner went)`);
 	await ends(later.binding);
+
+	await onMachine("rm -f /tmp/begun");
+	await session.json(`select pg_temp.cis_member(pg_temp.cis_dana(), ${quoted(`select public.qorpera_write_in_thread('${(await row("select * from pg_temp.tr_thread()")).id}', '${randomUUID()}', 'And the hours.')`)})::text;`);
+	const files = await kept();
+	const logged = (await crashLog()).length;
+	let limits = "";
+	const crashed = await plays("everything in the slot crashes at once, the service, Claude and the mount", async function* () {
+		yield [bash(HANG, "Something long")];
+		return "Never said.";
+	}, async () => {
+		await hanging();
+		const main = await systemctl("show", "-p", "MainPID", "--value", UNIT);
+		limits = (await exec("sudo", ["bash", "-c", `readlink /proc/${Number(main)}/exe; grep 'core file' /proc/${Number(main)}/limits; cat /proc/${Number(main)}/coredump_filter`])).stdout.replace(/\s+/g, " ").trim();
+		await systemctl("kill", "-s", "SEGV", UNIT);
+	});
+	await delay(6_000);
+	const newFiles = (await kept()).filter((file) => !files.includes(file));
+	check("the service runs from where packages lie, and the kernel dumps nothing of it", /^\/usr\/(?!local).* size 1 1 bytes 00000000$/.test(limits), limits);
+	check("nothing of its memory is kept on the disk", newFiles.length === 0, newFiles);
+	for (const line of (await crashLog()).slice(logged)) console.log(`          apport: ${line.slice(0, 200)}`);
+	await breaks(crashed.binding);
 
 	for (const [without, named] of [["coding", "THREAD_HOST_HAS_NO_CODING"], ["box", "THREAD_HOST_HAS_NO_CLAUDE_BOX"]] as const) {
 		if (without === "box") await exec("sudo", ["rm", `${P}/sshfs`]);

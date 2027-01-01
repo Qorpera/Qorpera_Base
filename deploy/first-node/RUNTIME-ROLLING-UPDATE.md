@@ -249,9 +249,10 @@ Never run `qorpera_configure_runtime_node` on a node switched off fully during a
      within a minute; long ones take up to 14 minutes. Waiting is fine: node B serves meanwhile.
      A round of a thread can take more than an hour. To go on sooner, tell its slot's host alone:
      `systemctl kill --kill-whom=main --signal=TERM qorpera-shared-run-host@<slot>`. It saves the round's
-     memory (at most 7 s) before it lets the runner go, and the thread goes on in its next round, on
-     node B, at the latest when the run's lease has lapsed. `systemctl stop` of either unit stops the
-     runner first, which gives the lease back: then the round goes on from its last save while it ran.
+     memory (at most 7 s), lets the runner write down `THREAD_CUT_OFF`, and the thread goes on in its next
+     round, on node B. `systemctl stop` of either unit stops the
+     runner first, which gives the lease back: then the round goes on from its last save while it ran,
+     only when the run's lease has lapsed, and it counts as one that broke off.
      Computers, coding machines and agent machines on A carry on.
    - Parked warm hosts on A's fast host need no separate step: the rebuild ends them
      (`EXEC_CLEAR_PARKED=1`, step 5).

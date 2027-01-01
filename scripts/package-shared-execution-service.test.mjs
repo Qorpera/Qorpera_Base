@@ -81,6 +81,8 @@ test("packages and pins the shared execution service", async () => {
 		assert.match(hostUnit, /^InaccessiblePaths=\/var\/lib\/qorpera\/identities /m);
 		assert.match(hostUnit, /^RestrictNamespaces=user mnt pid net ipc uts cgroup$/m);
 		assert.match(hostUnit, /^Restart=no$/m);
+		// A crash leaves nothing of the runs' logins on the disk: at 1 the kernel dumps neither to a file nor to a pipe.
+		assert.deepEqual(hostUnit.match(/^(?:LimitCORE|CoredumpFilter)=.*$/gm), ["LimitCORE=1", "CoredumpFilter=0x0"]);
 		// The Claude Code box's mount (slice C2): the FUSE device alone joins the slot's private /dev, and only where the
 		// host has it (the dash: a host without it still starts its runs); nothing else of the unit's hardening moves.
 		assert.match(hostUnit, /^PrivateDevices=yes$/m);

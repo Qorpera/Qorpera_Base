@@ -74,6 +74,7 @@ const LOGIN_SCHEMA = "qorpera.native-provider-login/v1";
 const EXECUTION_SCHEMA = "qorpera.native-company-execution/v1";
 const CANCEL_SCHEMA = "qorpera.native-provider-cancel/v1";
 const STOP_HOLD_MS = 7_000;
+const STOP_LINGER_MS = 2_000;
 const EXECUTE_KEEPALIVE_MS = 60_000;
 const RESULT_SCHEMA = "qorpera.native-provider-result/v1";
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
@@ -854,7 +855,8 @@ export class HttpNativeProviderHostService {
 			controller.abort(new Error("Native provider host stopped"));
 		this.#executions.clear();
 		// WHY: the runner gives the run's lease back as soon as its connection ends, and a thread's memory is saved under that lease.
-		if (this.#inFlight.size > 0 && this.#host.holdsAtStop())
+		const held = this.#inFlight.size > 0 && this.#host.holdsAtStop();
+		if (held)
 			await Promise.race([Promise.allSettled([...this.#inFlight]), delay(STOP_HOLD_MS, undefined, { ref: false })]);
 		if (server) {
 			const closed = new Promise<void>((resolve, reject) =>
@@ -866,6 +868,8 @@ export class HttpNativeProviderHostService {
 		while (this.#inFlight.size > 0) {
 			await Promise.allSettled([...this.#inFlight]);
 		}
+		// WHY: systemd stops the runner with this host, and a runner that is stopped no longer reports why its run ended.
+		if (held) await delay(STOP_LINGER_MS);
 	}
 
 	async #readBody(request: IncomingMessage): Promise<unknown> {

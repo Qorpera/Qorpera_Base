@@ -143,19 +143,22 @@ describe("a service that is stopped", () => {
 		await begun;
 		const from = Date.now();
 		await service.close();
+		const closedAfter = Date.now() - from;
 		const heard = await answer;
 		log.mockRestore();
-		return { order, heard, took: Date.now() - from };
+		return { order, heard, closedAfter };
 	};
 
 	it("keeps the runner waiting until a thread has saved its memory, and then says what happened", async () => {
-		const { order, heard } = await stopped(true, 150);
+		const { order, heard, closedAfter } = await stopped(true, 150);
+		expect(closedAfter).toBeGreaterThan(1_900);
 		expect(order).toEqual(["saved", "the runner hears"]);
 		expect(JSON.parse(heard)).toEqual({ error: "request rejected", code: "THREAD_CUT_OFF" });
 	});
 
 	it("lets go of every other run at once, as it always did", async () => {
-		const { order, heard } = await stopped(false, 150);
+		const { order, heard, closedAfter } = await stopped(false, 150);
+		expect(closedAfter).toBeLessThan(1_000);
 		expect(order).toEqual(["the runner hears", "saved"]);
 		expect(heard).toBe("");
 	});
