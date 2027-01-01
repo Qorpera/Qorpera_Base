@@ -1,4 +1,5 @@
 import type {
+	StandingWord,
 	ThreadCallName,
 	ThreadCalls,
 	ThreadClaim,
@@ -138,7 +139,29 @@ const turn: ThreadTurn = {
 	letters: [{ at: at(0), mailbox: "hello@example.invalid", from: "kim@example.invalid", subject: "Flat tyre" }],
 	sentLetters: [{ at: at(1), to: ["kim@example.invalid"], subject: "A time on Wednesday" }],
 	mailboxes: ["hello@example.invalid"],
+	wishes: [
+		{
+			wish: 9,
+			thing: "website",
+			by: "Dana",
+			at: at(20),
+			says: "The button must be green.",
+			done: null,
+			did: null,
+			met: null,
+			saw: null,
+		},
+	],
+	wishesBehind: [{ thing: "website", more: 3 }],
 	company: null,
+	standing: [
+		{
+			wordId: id(20),
+			says: "We do not repair children's bikes any more.",
+			by: "Dana",
+			at: "2027-01-01T09:00:00.000Z",
+		},
+	],
 };
 
 const summary: ThreadSummary = {
@@ -170,6 +193,32 @@ const siteOnPage: ThreadHandIn = {
 	summary: "The front page has a button that opens the booking.",
 	says: "One gets from the front page to a booked time.",
 	holds: [{ headSha: "b".repeat(40), title: "Book a time" }],
+	wishes: [
+		{
+			wish: 9,
+			by: "Dana",
+			at: at(20),
+			says: "The button must be green.",
+			done: true,
+			did: "Every button is green now.",
+			met: "met",
+			saw: "The button is green.",
+			stands: "in",
+			mayWithdraw: true,
+		},
+		{
+			wish: 16,
+			by: "Ida",
+			at: at(31),
+			says: "Make the button bigger.",
+			done: null,
+			did: null,
+			met: null,
+			saw: null,
+			stands: "after",
+			mayWithdraw: true,
+		},
+	],
 	tried: { worked: true, saw: "I booked Wednesday at ten." },
 	mayDecide: true,
 	askedAt: at(8),
@@ -184,9 +233,22 @@ const entry: ThreadEntry = {
 	from: ida,
 	says: "Make the button bigger.",
 	handInId: siteHandIn,
+	withdraws: null,
 	about: null,
+	standing: null,
 	question: null,
 	found: null,
+};
+
+const standingWord: StandingWord = {
+	wordId: id(20),
+	says: "We do not repair children's bikes any more.",
+	by: "Dana",
+	at: "2027-01-01T09:00:00.000Z",
+	heard: 5,
+	of: 8,
+	takenBack: null,
+	mayTakeBack: true,
 };
 
 export const threadExample = {
@@ -355,7 +417,9 @@ export const threadExample = {
 					from: self,
 					says: "Are you open every day?",
 					handInId: null,
+					withdraws: null,
 					about: null,
+					standing: null,
 					question: { askId: question, options: [], answeredBy: 13 },
 					found: null,
 				},
@@ -367,7 +431,9 @@ export const threadExample = {
 					from: ida,
 					says: "Tuesdays we are closed.",
 					handInId: null,
+					withdraws: null,
 					about: null,
+					standing: null,
 					question: null,
 					found: null,
 				},
@@ -379,7 +445,9 @@ export const threadExample = {
 					from: self,
 					says: siteOnPage.title,
 					handInId: siteHandIn,
+					withdraws: null,
 					about: null,
+					standing: null,
 					question: null,
 					found: null,
 				},
@@ -391,7 +459,9 @@ export const threadExample = {
 					from: self,
 					says: "People cannot pick their wheel size alone.",
 					handInId: null,
+					withdraws: null,
 					about: null,
+					standing: null,
 					question: null,
 					found: {
 						says: "People know their wheel size and can pick it alone.",
@@ -416,6 +486,16 @@ export const threadExample = {
 		args: { p_thread_id: thread, p_client_id: id(18), p_says: entry.says, p_hand_in_id: siteHandIn },
 		answer: entry,
 	},
+	qorpera_withdraw_wish: {
+		args: { p_thread_id: thread, p_wish: entry.seq },
+		answer: {
+			...entry,
+			seq: 17,
+			at: at(32),
+			says: 'I take back what I asked for here: "Make the button bigger."',
+			withdraws: entry.seq,
+		},
+	},
 	qorpera_change_thread: {
 		args: { p_thread_id: thread, p_change: { carries: "always" } },
 		answer: { ...summary, carries: "always" },
@@ -423,5 +503,21 @@ export const threadExample = {
 	qorpera_refuse_hand_in: {
 		args: { p_hand_in_id: siteHandIn, p_shown: { [id(19)]: "b".repeat(40) }, p_reason: "Too loud." },
 		answer: { handInId: siteHandIn, state: "dropped" },
+	},
+	qorpera_say_to_threads: {
+		args: { p_profile_id: profile, p_client_id: id(21), p_says: "We do not repair children's bikes any more." },
+		answer: standingWord,
+	},
+	qorpera_take_back_standing_word: {
+		args: { p_word_id: id(20) },
+		answer: {
+			...standingWord,
+			takenBack: { by: "Dana", at: "2027-01-02T09:00:00.000Z", left: false },
+			mayTakeBack: false,
+		},
+	},
+	qorpera_read_standing_words: {
+		args: { p_profile_id: profile },
+		answer: { schema: "qorpera.standing-words/v1", words: [standingWord], takenBack: [], maySay: true },
 	},
 } satisfies { readonly [Name in ThreadCallName]: Pick<ThreadCalls[Name], "args" | "answer"> };

@@ -3079,6 +3079,8 @@ company until an operator sets `threads_from`. The shapes and the promises of ev
    counts every second time, what a person asked for never does. Five rounds in a row that broke off take it back too.
    A plan that ran out, and a round that could not begin, count as neither. A round stopped before its agent had started is none: its
    words, its memory and what moved meanwhile belong to the next one.
+   One cut off by a restart of the platform (`20261001524700`) is neither broken off nor moved: the next goes on at once from the saved
+   memory, and only from the third in a row after a rest. The run's recorded error says so, `THREAD_CUT_OFF`, never the turn.
    **It builds only so far ahead of a yes**: five new things in a repository (`threads_ahead`), counted afresh after a person's
    yes, no or word. What it adds after that moves nothing. A round that moved nothing while a piece waits for a yes is not
    held against the thread: it rests, and after three it stands, says what waits and since when, and goes on by itself as soon as
@@ -3088,10 +3090,22 @@ company until an operator sets `threads_from`. The shapes and the promises of ev
    of what may, and work that still holds a refused part is refused again.
 4. **A person comes first.** A person's words begin a round without waiting for a place, a rest or the nightly care,
    also in a thread that was taken back: there it may answer, and hands nothing in until a person changes its goal or starts it again.
-   A word starts one round. One that a round left unheard is told again in the rounds that come anyway.
+   A word starts one round. One that a round left unheard is told again in the rounds that come anyway. When its round could not begin, it is
+   tried again after 10 minutes, 30 minutes, 2 hours and then every 6 hours, without end, and only the first try goes ahead of the places. A new word, a changed
+   goal, a new sign-in or a round that began starts the count again. From the third in a row the platform tells its operator, once a day for each thread.
+   **A word to everybody** (`20261001524600`) reaches every thread that lives as a line of that person, and wakes none. It stands in the picture of every later round
+   and of every thread started after it, with who said it and when, until a person takes it back, which every thread is told as well. Words that go against each other
+   are shown as they were said, the newest last. Who pays for the threads now may say one, and the company's owners and admins; they and the one who said it may take it
+   back. When that person leaves the company the word falls, and every thread is told so.
 5. **A hand-in is a change like any other**: recorded, tried by a stranger, and live only on a member's yes, whatever the thing
    allows. What goes wrong with it, a stranger who could not do it, a build, a clash or a no, is a word in the thread, and the thread mends it.
    Nothing else is set to work on it, and the Co-Founder is not woken. What a member refused or took back stays so: work that still holds it is refused.
+   **What a person asks for on its card is looked at** (`20261001524800`). Each open wish goes word for word to the stranger who tries the next version, as
+   something a person said and never as an order to the stranger, who has to answer each: met, not met, or not to be seen from outside, with what they saw.
+   One that is not met sends the work back before any person sees it. The agent says for each what it changed because of it, or that it did not do it
+   and why, and the page shows all of it beside the yes. One version is looked at for eight of them, those without an answer first and the oldest before the
+   newer; how many wait behind them is told to the agent and to the person. A yes or a no closes what its version answered. What waited behind, and what was
+   written after the version was handed in, stays open for the next one and stands on the card as such. Whoever asked may take it back.
 6. **Its places and its plan** are those of the company's own work. Where threads are on, the check-in and the
    Co-Founder start no sessions and no missions beside them, and nobody is woken to look for work.
 7. **A first letter** to somebody who has never written to the company needs a member's yes. Each round is told the last eight

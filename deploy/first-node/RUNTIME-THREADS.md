@@ -43,6 +43,43 @@ plan, or the plan has no share for it. `payer` is the only member who can start 
 
 ## 3. On
 
+### First: what can its threads write to people outside with?
+
+A thread runs its own commands on its machine. It gets no `send_mail` while there are no agreements, but
+a mail provider's key that the company saved for its website is set in its shell. So look first. This lists the names of the secrets the
+company's threads can see, never a value, and its mailboxes:
+
+```sql
+with company as (select profile_id, environment_id from public.qorpera_company_cofounders where profile_id = '<company id>'),
+payers as (select pulse.owner_user_id as user_id from company join public.qorpera_surface_automations as pulse on pulse.profile_id = company.profile_id and pulse.key = 'cofounder-pulse'
+	union select thread.payer_user_id from company join public.qorpera_threads as thread on thread.profile_id = company.profile_id and thread.state <> 'ended')
+select 'secret' as what, upper(secret.secret_name) as name, case secret.owner_kind when 'member' then 'everywhere, for threads that ' || public.qorpera_threads_member_name(company.profile_id, secret.owner_user_id) || ' pays'
+	else (select string_agg(given.repository, ', ' order by given.repository) from public.qorpera_coding_environment_grants as given where given.secret_id = secret.id and given.status = 'active') end as seen_in
+from company join public.qorpera_cloud_secrets as secret on secret.profile_id = company.profile_id and secret.environment_id = company.environment_id
+where secret.connector_id = 'environment' and secret.status = 'active' and (secret.owner_kind = 'member' and secret.owner_user_id in (select user_id from payers)
+	or secret.owner_kind = 'company' and exists (select 1 from public.qorpera_coding_environment_grants as given where given.secret_id = secret.id and given.status = 'active'))
+union all
+select 'mailbox', coalesce(public.qorpera_threads_mailbox(mailbox), mailbox.local_part), null from company
+	join public.qorpera_company_mailboxes as mailbox on mailbox.profile_id = company.profile_id and mailbox.removed_at is null
+order by what desc, name, seen_in;
+```
+
+Go through every `secret`. Can one write to people outside with it, such as a key for mail, text messages, chat, calls or a newsletter? Then do
+one of two things:
+
+- take the secret's grant away from every repository in `seen_in`, and run the query again. `everywhere, for threads that ... pays` is a
+  member's own secret and has no grant: that member removes it;
+- or do not switch the company on before agreements are in.
+
+With each repository's own secrets (#2713) the shell gets those of every thing, so the list is wide on purpose. A thread keeps the payer it was
+started with, so their own secrets are in it too. If a name does not tell what it is for, ask the company. A `mailbox` does not stand in the way: its letters go out with `send_mail` alone,
+which no thread has yet. It says whose letters the threads will see listed.
+
+No row at all is a good answer. A secret that is saved or granted later is in the shell from the next round on, so this is done again with
+every new secret, and it is part of watching (section 4).
+
+### Then
+
 ```sql
 update public.qorpera_fill_places_companies set threads_from = now()
 where profile_id = '<company id>' and sentences_by = 'session' and threads_from is null returning profile_id, threads_from;
@@ -84,6 +121,8 @@ all the same, it ends at once. The names, in the run's error and in `journalctl 
 
 ## 4. Watching
 
+Run the query of section 3 again whenever the company has saved or granted a secret.
+
 The query above, whenever one likes. `thread_id` goes into these:
 
 ```sql
@@ -103,7 +142,12 @@ from public.qorpera_thread_hand_ins as hand_in where hand_in.thread_id = '<threa
 | `back` | Three rounds moved nothing, or five broke off. A person changes its goal or starts it again in the app |
 | `paused`, `stopping`, `ended` | A person did that |
 
-The database log has `could not begin a round` and `could not end` with the reason when a round fails to open or to close.
+`stopped` with "Could not start since 17:10 UTC: ... Tries again at 19:40 UTC." means that rounds are due and never begin: the box, its machine or the
+login. It is shown also for a thread that was taken back and waits for the answer to a word.
+
+The database log has `could not begin a round` and `could not end` with the reason when a round fails to open or to close. From the third
+round in a row that never began it has one line for each thread and day, which is for the operator and not for the company:
+`qorpera_threads: thread <id> of company <id> could not start 3 times in a row since <time>: <reason>`.
 
 How far a thread builds ahead of a yes is `threads_ahead` (1 to 19, 5 at first), for the whole company and at once:
 

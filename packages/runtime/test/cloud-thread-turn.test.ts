@@ -14,6 +14,29 @@ vi.mock("../src/cloud-coding-page-check.ts", async (original) => ({
 }));
 afterEach(() => vi.mocked(runCodingPageCheck).mockReset().mockResolvedValue(null));
 
+const agreements = vi.hoisted(() => ({ areThere: false }));
+vi.mock("../src/cloud-thread-tools.ts", async (original) => {
+	const tools = await original<typeof import("../src/cloud-thread-tools.ts")>();
+	const agreement: CloudNativeTool = {
+		name: tools.AGREEMENT_TOOL,
+		source: "worker",
+		description: "Tell a person what was agreed for them.",
+		inputSchema: { type: "object", properties: {}, additionalProperties: false },
+		parseArguments: (value) => value,
+		execute: async () => ({ kind: "text", value: "told" }),
+	};
+	return {
+		...tools,
+		createThreadTools: (options: Parameters<typeof tools.createThreadTools>[0]) => [
+			...tools.createThreadTools(options),
+			...(agreements.areThere ? [agreement] : []),
+		],
+	};
+});
+afterEach(() => {
+	agreements.areThere = false;
+});
+
 const exampleTurn: ThreadTurn = threadExample.qorpera_thread_turn.answer;
 const siteHandIn = {
 	thing: "website",
@@ -85,7 +108,11 @@ describe("a round of a thread", () => {
 			["app", "e".repeat(40)],
 			["website", "d".repeat(40)],
 		]);
-		expect(handIns[1]?.p_hand_in).toMatchObject({ says: siteHandIn.trueNow, shownWhen: siteHandIn.tryIt });
+		expect(handIns[1]?.p_hand_in).toMatchObject({
+			says: siteHandIn.trueNow,
+			shownWhen: siteHandIn.tryIt,
+			wishes: [],
+		});
 		expect(new Set(handIns.map((given) => given.p_hand_in.key)).size).toBe(2);
 		expect(f.database.given.qorpera_thread_asks?.[0]).toMatchObject({
 			p_question: { text: "May one book on a Sunday?", options: ["Yes", "No"] },
@@ -145,7 +172,7 @@ describe("a round of a thread", () => {
 		const f = await threadTurnFixture({ mailTool: mailTool([]), review: awayReviewer([]) });
 		await f.run();
 		const allowed: readonly string[] = [...THREAD_TOOLS, ...THREAD_TOOLS_KEPT];
-		expect([...f.tools].sort()).toEqual([...THREAD_TOOLS].sort());
+		expect([...f.tools].sort()).toEqual(THREAD_TOOLS.filter((name) => name !== "send_mail").sort());
 		for (const name of f.tools) expect(allowed).toContain(name);
 	});
 });
@@ -404,6 +431,78 @@ describe("a round that does not end by itself", () => {
 		expect(answer).not.toBe("");
 		expect(f.database.given.qorpera_thread_hands_in).toBeUndefined();
 		expect(f.database.left).toMatchObject({ stopped: true });
+	});
+
+	it.each([
+		[null, true],
+		[{ kind: "finish", summary: "It is done.", question: null, options: [], headSha: "0".repeat(40) }, false],
+	])(
+		"warns of an uncertain last step when the round before never left, whatever starts this one (%#)",
+		async (submitted, warned) => {
+			const outcome = {
+				state: "failed",
+				summary: "It ended.",
+				reason: null,
+				needs: null,
+				options: [],
+				pullRequest: null,
+			};
+			const earlier = { sequence: 3, input: { from: "agent", text: "Round 3" }, submitted, outcome };
+			const f = await threadTurnFixture({
+				context: { earlierTurns: [earlier], omittedEarlierTurns: 2 },
+				claude: [async () => "Done."],
+			});
+			expect((await f.run()).error).toBeUndefined();
+			expect(f.claudes[0]!.heard[0]!.includes("You were stopped in the middle.")).toBe(warned);
+		},
+	);
+
+	it("begins also while the database knows nothing yet of words to every thread", async () => {
+		const f = await threadTurnFixture({ turn: { standing: undefined } as never, claude: [async () => "Done."] });
+		expect((await f.run()).error).toBeUndefined();
+		expect(f.claudes[0]!.heard[0]).not.toContain("Said to you and to all the others");
+	});
+
+	it("answers what people asked for on a card with the hand-in, each once", async () => {
+		const wish = { wish: 9, done: true, did: "Every button is green now." };
+		const f = await threadTurnFixture({
+			claude: [
+				async (claude) => {
+					expect(await claude.uses("hand_in", { ...siteHandIn, wishes: [wish, wish] })).toContain(
+						"Name each wish once",
+					);
+					await claude.uses("hand_in", { ...siteHandIn, wishes: [wish] });
+					return "Done.";
+				},
+			],
+		});
+		expect((await f.run()).error).toBeUndefined();
+		const handIns = f.database.given.qorpera_thread_hands_in as { p_hand_in: Record<string, unknown> }[];
+		expect(handIns.map((given) => given.p_hand_in.wishes)).toEqual([[wish]]);
+	});
+
+	it("reads whole what its prompt had no room for, piece by piece, and writes nothing down by it", async () => {
+		const company = `first ${"and so on ".repeat(1_500)}last`;
+		const heard: string[] = [];
+		const f = await threadTurnFixture({
+			turn: { company },
+			claude: [
+				async (claude) => {
+					for (let piece = 0; piece < 3; piece += 1) heard.push(await claude.uses("my_goal", { read: "company" }));
+					heard.push(await claude.uses("my_goal", { read: "nothing like it" }));
+					heard.push(await claude.uses("my_goal", { read: "company", is: "stuck", why: "x" }));
+					return "Done.";
+				},
+			],
+		});
+		expect((await f.run()).error).toBeUndefined();
+		expect(heard[0]).toContain("first and so on");
+		expect(heard[0]).toContain("There is more of it: read it again.");
+		expect(heard[1]).toContain("so on last");
+		expect(heard[2]).toContain("first and so on");
+		expect(heard[3]).toContain("read is one of: new, words, wishes");
+		expect(heard[4]).toContain("read goes alone");
+		expect(f.database.left).toMatchObject({ called: null, sign: null });
 	});
 
 	it("says by name that its box did not start", async () => {
@@ -864,6 +963,7 @@ describe("what goes out to others", () => {
 describe("letters", () => {
 	it("go out only past the reviewer, who hears what members wrote and not what a letter says", async () => {
 		const sent: unknown[] = [];
+		agreements.areThere = true;
 		const asked: Record<string, unknown>[] = [];
 		const f = await threadTurnFixture({
 			turn: {
@@ -898,7 +998,20 @@ describe("letters", () => {
 		expect(prompt).toContain("Of letters you see only who wrote and the subject.");
 	});
 
+	it("cannot be sent before a thread can tell a person what it agreed for them, and then can by itself", async () => {
+		const unable = "You cannot write to anybody outside the company yet";
+		for (const areThere of [false, true]) {
+			agreements.areThere = areThere;
+			const f = await threadTurnFixture({ mailTool: mailTool([]), review: awayReviewer([]) });
+			expect((await f.run()).error).toBeUndefined();
+			expect(f.tools.includes("send_mail")).toBe(areThere);
+			expect(f.claudes[0]!.heard[0]!.includes(unable)).toBe(!areThere);
+			expect(f.claudes[0]!.options.thread!.whenForgotten.includes(unable)).toBe(!areThere);
+		}
+	});
+
 	it("cannot be sent at all where nobody reviews them", async () => {
+		agreements.areThere = true;
 		const sent: unknown[] = [];
 		let answer = "";
 		const f = await threadTurnFixture({

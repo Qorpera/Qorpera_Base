@@ -11,6 +11,7 @@ import {
 	THREAD_MEMORY_KEY,
 	THREAD_REFUSALS,
 	THREAD_ROUND_REASONS,
+	THREAD_WISH_ANSWERS,
 	type ThreadCallName,
 	type ThreadCalls,
 	type ThreadFoundFalse,
@@ -196,7 +197,47 @@ export function parseThreadTurn(
 			};
 		}),
 		mailboxes: list(turn.mailboxes, "turn.mailboxes", 50).map((box, at) => text(box, `turn.mailboxes[${at}]`, 320)),
+		wishes:
+			turn.wishes === undefined
+				? []
+				: list(turn.wishes, "turn.wishes", 500).map((item, at) => {
+						const label = `turn.wishes[${at}]`;
+						const wish = parseRecord(item, label);
+						if (wish.done !== null && typeof wish.done !== "boolean") throw new WireValueError(`${label}.done`);
+						return {
+							wish: count(wish.wish, `${label}.wish`),
+							thing: text(wish.thing, `${label}.thing`, 64),
+							by: text(wish.by, `${label}.by`, 200),
+							at: text(wish.at, `${label}.at`, 40),
+							says: text(wish.says, `${label}.says`, 2 * THREAD_LIMITS.wishChars),
+							done: wish.done,
+							did: maybe(wish.did, `${label}.did`, 2 * THREAD_LIMITS.wishDidChars),
+							met: wish.met === null ? null : oneOf(wish.met, THREAD_WISH_ANSWERS, `${label}.met`),
+							saw: maybe(wish.saw, `${label}.saw`, 2 * THREAD_LIMITS.wishSawChars),
+						};
+					}),
+		wishesBehind:
+			turn.wishesBehind === undefined
+				? []
+				: list(turn.wishesBehind, "turn.wishesBehind", 64).map((item, at) => {
+						const label = `turn.wishesBehind[${at}]`;
+						const behind = parseRecord(item, label);
+						return { thing: text(behind.thing, `${label}.thing`, 64), more: count(behind.more, `${label}.more`) };
+					}),
 		company: maybe(turn.company, "turn.company"),
+		standing:
+			turn.standing === undefined
+				? []
+				: list(turn.standing, "turn.standing", THREAD_LIMITS.standing).map((item, at) => {
+						const label = `turn.standing[${at}]`;
+						const word = parseRecord(item, label);
+						return {
+							wordId: parseUuid(word.wordId, `${label}.wordId`),
+							says: text(word.says, `${label}.says`, THREAD_LIMITS.wordChars),
+							by: text(word.by, `${label}.by`, 200),
+							at: text(word.at, `${label}.at`, 40),
+						};
+					}),
 	};
 	return { turn: read, memoryKey: turn.memoryKey };
 }

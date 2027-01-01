@@ -83,6 +83,10 @@ import {
 	surfaceTalkPosts,
 	surfaceTalkStarter,
 	surfaceWhyPointers,
+	THREAD_LIMITS,
+	THREAD_WISH_ANSWERS,
+	type ThreadWishAsked,
+	type ThreadWishSeen,
 	WireValueError,
 } from "@qorpera/contracts";
 import { withAbortScopes } from "./abort-scope.ts";
@@ -98,7 +102,7 @@ import {
 } from "./cloud-native-tool-boundary.ts";
 import { mergeFolderPatchOps, type SurfaceSessionOpenChange } from "./cloud-surface-preview-overlay.ts";
 import { applyStudioJsonMerge } from "./cloud-surface-shared.ts";
-import { type CompanyToProve, parseCompanyToProve } from "./cloud-to-prove.ts";
+import { type CompanyToProve, parseCompanyToProve, strangerWishes } from "./cloud-to-prove.ts";
 
 const RESERVED_SURFACE_FOLDER_ROOTS = new Set(["qorperaos", "hooks", "digital-post", "bank", "members", "code"]);
 
@@ -3821,6 +3825,7 @@ export function createCodingPublishArtifactTool(
 export function createCodingReportProgressTool(
 	sessionId: string,
 	port: { reportProgress: NonNullable<CloudSurfaceToolsPort["reportProgress"]> },
+	wishes: readonly ThreadWishAsked[] = [],
 ): CloudNativeTool {
 	return {
 		name: "coding_report_progress",
@@ -3874,6 +3879,25 @@ export function createCodingReportProgressTool(
 								},
 							},
 						},
+						...(wishes.length > 0
+							? {
+									wishes: {
+										type: "array",
+										maxItems: THREAD_LIMITS.wishes,
+										items: {
+											type: "object",
+											additionalProperties: false,
+											required: ["wish", "met", "saw"],
+											properties: {
+												wish: { type: "integer", enum: wishes.map(({ wish }) => wish) },
+												met: { type: "string", enum: [...THREAD_WISH_ANSWERS] },
+												saw: { type: "string", minLength: 1, maxLength: THREAD_LIMITS.wishSawChars },
+											},
+										},
+										description: "Every wish once: whether it is so now, and what you saw yourself.",
+									},
+								}
+							: {}),
 					},
 					description: "Latest build, lint, or test verification summary for this track.",
 				},
@@ -3937,7 +3961,7 @@ export function createCodingReportProgressTool(
 					throw new CloudToolArgumentRefusal("progressSteps exceeds 8192 bytes");
 				}
 			}
-			let checksSummary: SurfaceSessionChecksSummary | undefined;
+			let checksSummary: (SurfaceSessionChecksSummary & { wishes?: readonly ThreadWishSeen[] }) | undefined;
 			if (hasChecks) {
 				if (raw.checksSummary === null) {
 					throw new CloudToolArgumentRefusal("checksSummary must be an object");
@@ -3947,7 +3971,7 @@ export function createCodingReportProgressTool(
 						raw.checksSummary,
 						"checksSummary",
 						["status"],
-						["summary", "commands", "updatedAt"],
+						["summary", "commands", "updatedAt", ...(wishes.length > 0 ? ["wishes"] : [])],
 					);
 					if (closed.commands !== undefined && closed.commands !== null) {
 						if (!Array.isArray(closed.commands) || closed.commands.length > 16) {
@@ -3963,6 +3987,8 @@ export function createCodingReportProgressTool(
 						}
 					}
 					checksSummary = parseSurfaceSessionChecksSummary(closed, "checksSummary");
+					if (wishes.length > 0 && (checksSummary.status === "passed" || checksSummary.status === "failed"))
+						checksSummary = { ...checksSummary, wishes: strangerWishes(wishes, closed.wishes) };
 				} catch (error) {
 					throw new CloudToolArgumentRefusal(error instanceof Error ? error.message : "checksSummary is invalid");
 				}

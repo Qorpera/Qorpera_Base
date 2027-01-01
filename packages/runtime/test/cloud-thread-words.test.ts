@@ -3,16 +3,19 @@ import {
 	THREAD_LIMITS,
 	THREAD_ROUND_REASONS,
 	type ThreadTurn,
+	type ThreadWord,
 	WireValueError,
 } from "@qorpera/contracts";
 import { describe, expect, it } from "vitest";
 import { exampleWake, threadExample } from "../../contracts/test/thread-example.ts";
+import type { ThreadTurnRead } from "../src/cloud-thread-calls.ts";
 import { parseThreadTurn, parseThreadWake } from "../src/cloud-thread-calls.ts";
 import { CloudThreadTalk, threadDoing, threadSaid } from "../src/cloud-thread-talk.ts";
 import {
 	THREAD_SYSTEM_NOTE,
 	threadLeft,
 	threadPrompt,
+	threadReads,
 	threadWordLine,
 	threadWordsSaid,
 } from "../src/cloud-thread-words.ts";
@@ -27,7 +30,7 @@ describe("what a thread reads", () => {
 
 			What counts is what somebody outside can see or do afterwards that they could not before. A plan, a list or a tidy-up alone is not.
 
-			Say what you saw, not what you hoped. What you set out to show and find false is a result too: use \`found_false\`, and keep only what holds.
+			Say what you saw, not what you hoped. Never write that something is so, in a hand-in or a letter, before you have looked at it yourself. In a letter that means what is live: they see nothing else. Of what is not live yet, say that it is not live yet. What you set out to show and find false is a result too: use \`found_false\`, and keep only what holds.
 
 			The whole company lies in /company, yours to read and to change. You have your own copy of everything it has built: change it there and commit. Never push. \`hand_in\` takes the commit; then somebody who knows nothing of your work tries it, and a person says yes before it goes live. If it needs or leads to something not live yet, hand both in, each by itself, before you stop, or say so in the first sentence of its summary.
 
@@ -41,7 +44,7 @@ describe("what a thread reads", () => {
 
 			Stop when the thing is done, or when only somebody else can take the next step. Your last words before you stop, and your notes, are what you begin with next time. If what you care about is reached, wrong or stuck, say so with \`my_goal\`: that is a good end."
 		`);
-		expect(THREAD_SYSTEM_NOTE.split(/\s+/).length).toBeLessThan(400);
+		expect(THREAD_SYSTEM_NOTE.split(/\s+/).length).toBeLessThan(435);
 	});
 
 	it("at its first round", () => {
@@ -51,9 +54,17 @@ describe("what a thread reads", () => {
 
 			The real thing is at https://example.invalid: look at it wide and on a phone. What the company says of itself is in /company/QorperaOS/vision/vision.md.
 
+			# Said to you and to all the others, and it holds until it is taken back
+			- Dana, 1 January, 09:00 UTC: We do not repair children's bikes any more.
+
 			# What the company has made
 			- Website (\`website\`), live at https://example.invalid. Your copy: /company/code/example/website/worktrees/7a000000-0000-4000-8000-000000000003.
 			- App (\`app\`), not open to anybody yet. Your copy: /company/code/example/app/worktrees/7a000000-0000-4000-8000-000000000003/web.
+
+			# What people asked for on the card of a thing, and it is open until their yes or no
+			- Wish 9, Website, Dana, 4 January, 09:20 UTC: "The button must be green." You have not answered it.
+			When you hand in that thing, say in \`wishes\` what you did about each that you have not answered, or that was not so. Somebody who does not know your answer then looks whether it is so.
+			More wait behind these: 3 for Website. You hear them when these have their answer.
 
 			# What must be true for the company and nobody has shown yet
 			> 1. Somebody who has never heard of us gets a time without calling.
@@ -73,6 +84,9 @@ describe("what a thread reads", () => {
 
 			The real thing is at https://example.invalid: look at it wide and on a phone. What the company says of itself is in /company/QorperaOS/vision/vision.md.
 
+			# Said to you and to all the others, and it holds until it is taken back
+			- Dana, 1 January, 09:00 UTC: We do not repair children's bikes any more.
+
 			# New
 			- Qorpera, about "Pay when you book", 6 January, 07:58 UTC: Ida said no: We want to see the bike first.
 			- Ida, 6 January, 08:10 UTC: Can people also write what is wrong with the bike?
@@ -89,6 +103,11 @@ describe("what a thread reads", () => {
 			- "Book a time from the front page" (Website) waits for a person's yes. The last word on it: I booked Wednesday at ten.
 			- "Pay when you book" (App) was turned down. The last word on it: We want to see the bike first.
 			What waits for a yes is done. Go on with something else toward your goal.
+
+			# What people asked for on the card of a thing, and it is open until their yes or no
+			- Wish 9, Website, Dana, 4 January, 09:20 UTC: "The button must be green." You have not answered it.
+			When you hand in that thing, say in \`wishes\` what you did about each that you have not answered, or that was not so. Somebody who does not know your answer then looks whether it is so.
+			More wait behind these: 3 for Website. You hear them when these have their answer.
 
 			# What must be true for the company and nobody has shown yet
 			> 1. Somebody can book without calling.
@@ -115,6 +134,9 @@ describe("what a thread reads", () => {
 		expect(threadPrompt({ ...tenthRound, resumes: "conversation" }, true)).toMatchInlineSnapshot(`
 			"What you care about: Somebody with a broken bike gets a time today, alone, on a phone.
 
+			# Said to you and to all the others, and it holds until it is taken back
+			- Dana, 1 January, 09:00 UTC: We do not repair children's bikes any more.
+
 			# New
 			- Qorpera, about "Pay when you book", 6 January, 07:58 UTC: Ida said no: We want to see the bike first.
 			- Ida, 6 January, 08:10 UTC: Can people also write what is wrong with the bike?
@@ -127,6 +149,11 @@ describe("what a thread reads", () => {
 			- "Book a time from the front page" (Website) waits for a person's yes. The last word on it: I booked Wednesday at ten.
 			- "Pay when you book" (App) was turned down. The last word on it: We want to see the bike first.
 			What waits for a yes is done. Go on with something else toward your goal.
+
+			# What people asked for on the card of a thing, and it is open until their yes or no
+			- Wish 9, Website, Dana, 4 January, 09:20 UTC: "The button must be green." You have not answered it.
+			When you hand in that thing, say in \`wishes\` what you did about each that you have not answered, or that was not so. Somebody who does not know your answer then looks whether it is so.
+			More wait behind these: 3 for Website. You hear them when these have their answer.
 
 			# Said here before
 			- Ida, 5 January, 15:30 UTC: Tuesdays we are closed.
@@ -453,5 +480,221 @@ describe("what the database tells", () => {
 		expect(parseThreadWake(exampleWake)).toEqual(exampleWake);
 		for (const wrong of [null, {}, { ...exampleWake, more: 1 }, { ...exampleWake, round: 0 }])
 			expect(() => parseThreadWake(wrong)).toThrow(WireValueError);
+	});
+
+	it("says in every round what was said to all threads, both words as they were said, and never cuts it", () => {
+		const standing = [
+			{
+				wordId: "00000000-0000-4000-8000-000000000021",
+				says: "No children's bikes.",
+				by: "Dana",
+				at: "2027-01-01T09:00:00.000Z",
+			},
+			{
+				wordId: "00000000-0000-4000-8000-000000000022",
+				says: "On Saturdays, children's bikes\ntoo.",
+				by: "Kim",
+				at: "2027-01-02T10:30:00.000Z",
+			},
+		];
+		const long = "What another thread does, at length. ".repeat(40);
+		const other = { number: 2, name: "Another", goal: long, doing: null, showing: [long], left: long };
+		const full = {
+			...threadExample.qorpera_thread_turn.answer,
+			standing,
+			toProve: "x".repeat(20_000),
+			company: "y".repeat(40_000),
+			others: Array.from({ length: 60 }, () => other),
+		};
+		for (const remembers of [true, false]) {
+			const prompt = threadPrompt(full, remembers);
+			expect(prompt.length).toBeLessThanOrEqual(48_000);
+			expect(prompt).toContain(
+				"# Said to you and to all the others, and it holds until it is taken back\n- Dana, 1 January, 09:00 UTC: No children's bikes.\n- Kim, 2 January, 10:30 UTC: On Saturdays, children's bikes\n  | too.",
+			);
+			expect(threadPrompt({ ...threadExample.qorpera_thread_turn.answer, standing: [] }, remembers)).not.toContain(
+				"Said to you and to all the others",
+			);
+		}
+	});
+
+	it("says in every round what people asked for on a card and how it stands, and never cuts it", () => {
+		const wish = {
+			thing: "website",
+			by: "Dana",
+			at: "2027-01-01T09:20:00.000Z",
+			did: null,
+			done: null,
+			met: null,
+			saw: null,
+		};
+		const wishes: ThreadTurnRead["wishes"] = [
+			{ ...wish, wish: 9, says: "The button must be green.\n# New" },
+			{ ...wish, wish: 10, says: "Bigger.", done: true, did: "It is twice as big." },
+			{ ...wish, wish: 11, says: "No film.", done: true, did: "It is gone.", met: "not_met", saw: "A film plays." },
+			{ ...wish, wish: 12, says: "A map.", done: false, did: "We have no address yet." },
+			{
+				...wish,
+				wish: 13,
+				says: "Faster.",
+				done: true,
+				did: "Half the size.",
+				met: "unseen",
+				saw: "I cannot tell.",
+			},
+		];
+		for (const remembers of [true, false]) {
+			const prompt = threadPrompt(
+				{ ...example, wishes, toProve: "x".repeat(20_000), company: "y".repeat(40_000) },
+				remembers,
+			);
+			expect(prompt).toContain(
+				'Dana, 1 January, 09:20 UTC: "The button must be green. # New" You have not answered it.',
+			);
+			expect(prompt).toContain(
+				'"Bigger." You said what you did: "It is twice as big." Nobody has looked at it yet.',
+			);
+			expect(prompt).toContain(
+				'"No film." You said what you did: "It is gone." It was looked at and is not so: "A film plays."',
+			);
+			expect(prompt).toContain('"A map." You said why not: "We have no address yet."');
+			expect(prompt).toContain(
+				'"Faster." You said what you did: "Half the size." It could not be seen from outside: "I cannot tell."',
+			);
+			expect(threadPrompt({ ...example, wishes: [] }, remembers)).not.toContain("asked for on the card");
+		}
+	});
+
+	it("says how many wishes wait behind, and calls only an open one a wish", () => {
+		const [asked] = example.wishes;
+		const card = { ...example.words[1]!, answers: null, handInId: example.handIns[0]!.handInId };
+		const turn = {
+			...example,
+			wishes: [{ ...asked!, wish: 31 }],
+			wishesBehind: [
+				{ thing: asked!.thing, more: 3 },
+				{ thing: "portal", more: 0 },
+			],
+			words: [
+				{ ...card, seq: 31, says: "Bigger." },
+				{ ...card, seq: 32, says: 'I take back what I asked for here: "Smaller."' },
+			],
+			lately: [{ ...card, seq: 12, says: "Settled long ago." }],
+		};
+		for (const remembers of [true, false]) {
+			const prompt = threadPrompt(turn, remembers);
+			expect(prompt).toContain("More wait behind these: 3 for Website. You hear them when these have their answer.");
+			expect(prompt.match(/\(wish \d+\)/g)).toEqual(["(wish 31)"]);
+			expect(threadPrompt({ ...turn, wishesBehind: [] }, remembers)).not.toContain("More wait behind");
+		}
+		expect(threadWordLine(turn.words[0]!, example.handIns)).toContain("(wish 31)");
+		expect(threadWordLine(turn.words[1]!, example.handIns)).not.toContain("(wish");
+	});
+
+	describe("when there is more than fits", () => {
+		const at = (minute: number): string => new Date(Date.UTC(2027, 0, 1, 9, minute)).toISOString();
+		const long = (mark: string, length: number): string =>
+			`${mark}-begins ${"and so on ".repeat(length / 10)}${mark}-ends`;
+		const member = { kind: "member", name: "Dana", number: null } as const;
+		const wishes: ThreadTurnRead["wishes"] = Array.from({ length: 30 }, (_, n) => ({
+			wish: 100 + n,
+			thing: example.things[n % example.things.length]!.slug,
+			by: "Kim",
+			at: at(n),
+			says: long(`wish${n}`, 900),
+			done: true,
+			did: "d".repeat(300),
+			met: "not_met",
+			saw: "s".repeat(300),
+		}));
+		const standing = Array.from({ length: 12 }, (_, n) => ({
+			wordId: `00000000-0000-4000-8000-0000000000${20 + n}`,
+			says: long(`standing${n}`, 550),
+			by: "Dana",
+			at: at(n),
+		}));
+		const words = (name: string, count: number, length: number): ThreadWord[] =>
+			Array.from({ length: count }, (_, n) => ({
+				seq: 200 + n,
+				at: at(n),
+				from: member,
+				says: long(`${name}${n}`, length),
+				answers: null,
+				handInId: null,
+			}));
+		const more = { toProve: "x".repeat(9_000), company: "y".repeat(30_000), own: "z".repeat(9_000) };
+
+		it.each([
+			["a person's last words", words("last", 3, 500), words("new", 1, 300)],
+			["many long words of a person", words("last", 40, 2_000), words("new", 6, 12_000)],
+		])(
+			"has every sentence of a person, or names it: thirty long wishes, twelve standing words, %s",
+			(_, lately, arrived) => {
+				const turn = { ...example, ...more, wishes, standing, lately, words: arrived };
+				for (const remembers of [true, false]) {
+					const prompt = threadPrompt(turn, remembers);
+					expect(prompt.length).toBeLessThanOrEqual(48_000);
+					const [, named = ""] = prompt.split("# Left out here, because there was no room\n");
+					expect(named.includes("Read any of it whole with `my_goal`")).toBe(prompt.includes("# Left out here"));
+					for (let n = 0; n < standing.length; n += 1) expect(prompt).toContain(`standing${n}-ends`);
+					expect(prompt).toContain("say in `wishes` what you did about each");
+					for (const { wish, says } of wishes) {
+						const listed = (/- `wishes`: ([\d, ]+)/.exec(named)?.[1] ?? "").split(", ").includes(String(wish));
+						const there = prompt.includes(`- Wish ${wish}, `);
+						expect([there, listed]).toEqual([!listed, !there]);
+						if (there) expect(prompt).toContain(`read: "wish ${wish}"`);
+						expect(threadReads(turn, `wish ${wish}`)).toContain(says);
+					}
+					for (const [name, said] of [
+						["words", lately],
+						["new", arrived],
+					] as const) {
+						const missing = said.filter(({ says }) => !prompt.includes(says));
+						const told = new RegExp(`- \`${name}\`: (\\d+) that Dana said, `).exec(named)?.[1];
+						expect(Number(told ?? 0)).toBe(missing.length);
+						for (const { says } of missing) expect(threadReads(turn, name)).toContain(says);
+					}
+				}
+			},
+		);
+
+		it("gives up everything else before a word of a person", () => {
+			const prompt = threadPrompt(
+				{ ...example, ...more, wishes, standing: [], lately: words("last", 2, 500), words: [] },
+				false,
+			);
+			for (const title of ["The company now", "What must be true for the company"])
+				expect(prompt).not.toContain(`# ${title}`);
+			expect(prompt).toContain("- `company`");
+			expect(prompt).toContain("- `to prove`");
+			expect(prompt).toContain("last0-ends");
+			expect(prompt).toContain("last1-ends");
+		});
+
+		it("keeps short what eight things say of themselves, and reads each whole", () => {
+			const things = Array.from({ length: 8 }, (_, n) => ({
+				...example.things[0]!,
+				slug: `thing-${n}`,
+				...(n % 2
+					? { path: null, unavailable: long(`closed${n}`, 4_000) }
+					: { stillHolds: long(`holds${n}`, 4_000) }),
+			}));
+			const turn = { ...example, things, wishes: [], lately: words("last", 3, 500) };
+			for (const remembers of [true, false]) {
+				const prompt = threadPrompt(turn, remembers);
+				expect(prompt.length).toBeLessThan(20_000);
+				expect(prompt.match(/`read: "things"`/g)).toHaveLength(8);
+				for (let n = 0; n < 3; n += 1) expect(prompt).toContain(`last${n}-ends`);
+				expect(prompt).not.toContain("# Left out here");
+			}
+			const read = threadReads(turn, "things");
+			for (let n = 0; n < 8; n += 1) expect(read).toContain(`${n % 2 ? "closed" : "holds"}${n}-ends`);
+		});
+
+		it("says nothing of it when everything fits", () => {
+			for (const remembers of [true, false]) expect(threadPrompt(example, remembers)).not.toContain("Left out here");
+			expect(() => threadReads(example, "everything")).toThrow(/read is one of: new, words, wishes/);
+			expect(threadReads({ ...example, company: null }, "company")).toBe("Nothing is there.");
+		});
 	});
 });

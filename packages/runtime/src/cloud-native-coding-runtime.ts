@@ -1527,13 +1527,17 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 					recordChangeTool: [] as CloudNativeTool[],
 					workbenchTools: surfaceSession.reportProgress
 						? [
-								createCodingReportProgressTool(surfaceSession.sessionId, {
-									reportProgress: async (sessionId, request, toolContext) => {
-										const result = await surfaceSession.reportProgress!(sessionId, request, toolContext);
-										strangerAnswered ||= strangerReported(request.checksSummary);
-										return result;
+								createCodingReportProgressTool(
+									surfaceSession.sessionId,
+									{
+										reportProgress: async (sessionId, request, toolContext) => {
+											const result = await surfaceSession.reportProgress!(sessionId, request, toolContext);
+											strangerAnswered ||= strangerReported(request.checksSummary);
+											return result;
+										},
 									},
-								}),
+									surfaceSession.toProve?.kind === "stranger" ? surfaceSession.toProve.wishes : undefined,
+								),
 							]
 						: [],
 					viewAttachmentTool: [] as CloudNativeTool[],

@@ -4,10 +4,12 @@ import {
 	parseBoundedText,
 	parseClosedRecord,
 	parseInteger,
+	parseRecord,
 	THREAD_GOAL_CALLS,
 	THREAD_LIMITS,
 	type ThreadFoundFalse,
 	type ThreadGoalCall,
+	type ThreadHandInAsk,
 	type ThreadRefused,
 	type ThreadThing,
 	type ThreadTool,
@@ -22,6 +24,7 @@ import {
 	redactCloudWebhookSecrets,
 } from "./cloud-native-tool-boundary.ts";
 import type { CloudThreadCalls, ThreadTurnRead } from "./cloud-thread-calls.ts";
+import { threadReads } from "./cloud-thread-words.ts";
 
 export interface ThreadGoalWords {
 	sign: string | null;
@@ -90,12 +93,38 @@ function pageRemark(report: PageCheckReport): string {
 	return "Qorpera could not open it on this machine, so only its maker has seen it.";
 }
 
+export const AGREEMENT_TOOL = "agreement";
+
+// WHY: what a letter agrees on binds a person here, so letters go out only from a thread that can tell that person.
+export function threadWritesOutside(own: readonly Pick<CloudNativeTool, "name">[]): boolean {
+	return own.some(({ name }) => name === AGREEMENT_TOOL);
+}
+
 export const HAND_IN_DESCRIPTION = [
 	"Hand in what you have finished in one of the company's things: a commit on your own copy. Hand in each thing by itself. You can hand in several, and go on working afterwards.",
 	"Handing in says: I have seen every part of this hold, myself, on the real thing. If one part is false, all of it is false. Leave out of the sentence what you have not seen.",
 	"It is looked at when you stop. Then somebody who knows nothing of it tries what you say is true now, and after that a person can say yes. Handing in the same thing again replaces what is not in yet, also while it waits for a yes. It always holds everything your copy has beyond main.",
 	'A thing that has to be built says how in `.qorpera/checks.json`, such as {"preview":{"run":"npm ci && npm run build","folder":"dist"}}. A plain page needs nothing. Look at it yourself first, wide and on a phone.',
 ].join("\n");
+
+const READ_CHARS = 8_000;
+
+function parseWishes(value: unknown): { wish: number; done: boolean; did: string }[] {
+	if (value === undefined) return [];
+	if (!Array.isArray(value) || value.length > THREAD_LIMITS.wishes)
+		throw new Error(`wishes holds at most ${THREAD_LIMITS.wishes}`);
+	const answers = value.map((item, at) => {
+		const answer = parseRecord(item, `wishes[${at}]`);
+		if (typeof answer.done !== "boolean") throw new Error("done is true or false for each wish");
+		return {
+			wish: parseInteger(answer.wish, "wish", 0, 1_000_000_000),
+			done: answer.done,
+			did: parseBoundedText(answer.did, "did", THREAD_LIMITS.wishDidChars).trim(),
+		};
+	});
+	if (new Set(answers.map(({ wish }) => wish)).size < answers.length) throw new Error("Name each wish once");
+	return answers;
+}
 
 export function createThreadTools(options: {
 	readonly turn: ThreadTurnRead;
@@ -125,6 +154,24 @@ export function createThreadTools(options: {
 			summary: line(THREAD_LIMITS.summaryChars, "What is different now, for a person who reads no code."),
 			trueNow: line(THREAD_LIMITS.saysChars, "One sentence that was not true before and can be tried."),
 			tryIt: line(THREAD_LIMITS.shownWhenChars, "What somebody does, and sees, when it is true."),
+			wishes: {
+				type: "array",
+				maxItems: THREAD_LIMITS.wishes,
+				description: "What people asked for on this thing's card, each by its number.",
+				items: {
+					type: "object",
+					additionalProperties: false,
+					required: ["wish", "done", "did"],
+					properties: {
+						wish: { type: "integer", minimum: 0, description: "Its number." },
+						done: { type: "boolean", description: "true: it is so now. false: you did not do it." },
+						did: line(
+							THREAD_LIMITS.wishDidChars,
+							"One sentence: what you changed because of it, or why you did not.",
+						),
+					},
+				},
+			},
 		},
 		parse: (input) => {
 			if (typeof input.commit !== "string" || !/^[0-9a-f]{40}$/.test(input.commit))
@@ -136,6 +183,7 @@ export function createThreadTools(options: {
 				summary: parseBoundedText(input.summary, "summary", THREAD_LIMITS.summaryChars).trim(),
 				trueNow: parseBoundedText(input.trueNow, "trueNow", THREAD_LIMITS.saysChars).trim(),
 				tryIt: parseBoundedText(input.tryIt, "tryIt", THREAD_LIMITS.shownWhenChars).trim(),
+				wishes: parseWishes(input.wishes),
 			};
 		},
 		execute: async (input, context) => {
@@ -166,6 +214,7 @@ export function createThreadTools(options: {
 						summary: summary.slice(0, THREAD_LIMITS.summaryChars),
 						says: input.trueNow as string,
 						shownWhen: input.tryIt as string,
+						wishes: input.wishes as unknown as NonNullable<ThreadHandInAsk["wishes"]>,
 					},
 					context.signal,
 				),
@@ -280,17 +329,37 @@ export function createThreadTools(options: {
 		},
 	});
 
+	const readTo = new Map<string, number>();
+	const reads = (name: string): string => {
+		let whole: string;
+		try {
+			whole = threadReads(turn, name);
+		} catch (error) {
+			throw new CloudToolRefusal(error instanceof Error ? error.message : "read is invalid");
+		}
+		const from = readTo.get(name) ?? 0;
+		const piece = whole.slice(from, from + READ_CHARS).replace(/[\uD800-\uDBFF]$/, "");
+		const to = from + piece.length;
+		readTo.set(name, to < whole.length ? to : 0);
+		return to < whole.length ? `${piece}\n(There is more of it: read it again.)` : piece;
+	};
+
 	const myGoal = threadTool({
 		name: "my_goal",
 		description:
-			"Say how somebody outside can see that what you care about has moved, or that it is reached, wrong or stuck. The people of the company decide what follows.",
+			"Say how somebody outside can see that what you care about has moved, or that it is reached, wrong or stuck. The people of the company decide what follows. With `read` alone it says nothing, and reads whole what your prompt had no room for.",
 		required: [],
 		properties: {
 			movedWhen: line(THREAD_LIMITS.signChars, "One thing somebody outside does or sees when it has moved."),
 			is: { type: "string", enum: [...THREAD_GOAL_CALLS] },
 			why: line(THREAD_LIMITS.calledWhyChars, "With `is`: what you saw that makes it so."),
+			read: line(40, "What to read whole, by the name your prompt gives it."),
 		},
-		parse: (input) => {
+		parse: (input): Record<string, JsonValue> => {
+			if (input.read !== undefined) {
+				if (Object.keys(input).length > 1) throw new Error("read goes alone");
+				return { read: parseBoundedText(input.read, "read", 40).trim() };
+			}
 			if (input.movedWhen === undefined && input.is === undefined)
 				throw new Error("my_goal takes movedWhen, or is with why");
 			if (input.is !== undefined && !(THREAD_GOAL_CALLS as readonly unknown[]).includes(input.is))
@@ -309,6 +378,7 @@ export function createThreadTools(options: {
 			};
 		},
 		execute: async (input) => {
+			if (input.read !== undefined) return said(reads(input.read as string));
 			if (input.movedWhen !== undefined) goal.sign = input.movedWhen as string;
 			if (input.is !== undefined) {
 				goal.called = input.is as ThreadGoalCall;
