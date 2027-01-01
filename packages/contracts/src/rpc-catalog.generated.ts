@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1048,
 	lastMigration: "20261001531000_the_mail_about_an_agreement.sql",
-	migrationsSha256: "5fbb82af3cbe83201205e5aad3837282d30e530a55054c0fd60fa0e2917400bf",
-	rpcCount: 3711,
+	migrationsSha256: "cbaa4a25916f9756aded978901a23cc4950f98c4e9607cca001704fd944d739c",
+	rpcCount: 3712,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -106,6 +106,7 @@ export const RPC_CATALOG = {
 	qorpera_agreement_mail: { overloads: [{ r: ["p_news","p_at"], o: [] }], roles: [] },
 	qorpera_agreement_mails_on: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_agreement_mails_open: { overloads: [{ r: ["p_at"], o: [] }], roles: [] },
+	qorpera_agreement_mails_switched: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_agreement_may_end: { overloads: [{ r: ["p_agreement","p_user_id","p_at"], o: [] }], roles: [] },
 	qorpera_agreement_may_promise: { overloads: [{ r: ["p_agreement"], o: [] }], roles: [] },
 	qorpera_agreement_may_take: { overloads: [{ r: ["p_agreement","p_user_id","p_at"], o: [] }], roles: [] },

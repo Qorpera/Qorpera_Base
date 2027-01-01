@@ -97,11 +97,12 @@ update public.qorpera_login_mail_settings set agreements = true, updated_at = cl
 
 **This switch decides more than mails.** An agent may promise a customer only what a member has taken, and only while this
 is on, `qorpera_platform_mails` names no trouble with the login mails, and a mail reaches that member: their address is
-confirmed, and the sender has refused none to it for good. When one is refused, or the address is not confirmed, the
-agreement is an offer again, the agent hears why, and the member sees it in the app. A mail that bounces after the sender
-took it is not seen. Until then it offers and nothing more, and a thread
+confirmed, and the sender has refused none to it for good. When one of these falls away, what was promised
+is an offer again at once. The agent hears why, once, and the member who took it sees it in the app; both hear when it may
+be promised again. A fault of the sender and a turned-off switch are said only when they have stood for 30 minutes, and at
+most ten agreements a minute are told. A mail that bounces after the sender took it is not seen. Until then it offers and nothing more, and a thread
 sends no letters by itself. Before it is turned on, `login-mail` has to be live from this version on, and one mail has to have arrived. The same line with
-`false` stops the mails and the promising at once.
+`false` stops the mails and the promising at once, and after 30 minutes every agent that had promised something hears it.
 
 ```sql
 select occasion, count(*) as told, count(sent_at) as mailed, count(*) filter (where over and sent_at is null) as not_sent, max(last_error)

@@ -19,6 +19,10 @@ $$;
 create function pg_temp.am_last() returns text language sql as $$
 	select entry.says from public.qorpera_thread_entries as entry where entry.thread_id = (pg_temp.tr_thread()).id and entry.from_kind = 'platform' and entry.agreement_id is not null order by entry.seq desc limit 1
 $$;
+create function pg_temp.am_said() returns bigint language sql as $$ select count(*) from public.qorpera_agreement_events where kind in ('unreached', 'reached') $$;
+create function pg_temp.am_trouble(p_for interval) returns void language sql as $$
+	update public.qorpera_platform_mails set trouble = case when p_for is not null then 'not_taken' end, since = clock_timestamp() - p_for where mail = 'login'
+$$;
 savepoint am_ready;
 
 do $$
@@ -131,7 +135,7 @@ begin
 	perform pg_temp.ag_rests();
 	perform pg_temp.base_assert(not pg_temp.ag_woken(), '9: once');
 	update auth.users set email_confirmed_at = clock_timestamp() where id = pg_temp.ag_ida();
-	perform pg_temp.base_assert(pg_temp.ag_woken() and pg_temp.am_promises() and pg_temp.am_last() = 'Mails reach Ida again, so agreement 1 may be promised.', '9: confirmed, it may be promised, and the thread hears that as well: ' || pg_temp.am_last());
+	perform pg_temp.base_assert(pg_temp.ag_woken() and pg_temp.am_promises() and pg_temp.am_last() = 'Ida has taken agreement 1 and is reminded by mail now, so it may be promised.', '9: confirmed, it may be promised, and the thread hears that as well: ' || pg_temp.am_last());
 	update auth.users set email = ' ' where id = pg_temp.ag_ida();
 	perform pg_temp.base_assert(not pg_temp.am_promises(), '9: an empty address is none');
 end $$;
@@ -192,6 +196,67 @@ begin
 	end loop;
 	v := pg_temp.ag_makes(v_binding, 'a', '{"with":{"name":"Dana","reach":"dana@example.invalid"},"said":[{"by":"Dana","says":"Yes."}]}');
 	perform pg_temp.base_assert(v ->> 'agreement' = '1', '12: a customer may be called Dana as well: ' || v::text);
+end $$;
+rollback to savepoint am_ready;
+
+do $$
+declare v_binding jsonb := pg_temp.tr_starts(); v_told text;
+begin
+	perform pg_temp.am_on();
+	perform pg_temp.ag_makes(v_binding, 'a');
+	perform pg_temp.ag_answers(pg_temp.ag_ida(), 'seen');
+	perform public.qorpera_agreements_pass(clock_timestamp());
+	perform pg_temp.base_assert(pg_temp.am_promises() and pg_temp.am_said() = 0, '13: a yes that wakes the thread needs no second word');
+	perform pg_temp.am_trouble('29 minutes');
+	perform public.qorpera_agreements_pass(clock_timestamp());
+	perform pg_temp.base_assert(not pg_temp.am_promises() and pg_temp.am_said() = 0, '13: while no mail goes out it is an offer, and a short fault wakes nobody');
+	perform pg_temp.am_trouble(null);
+	perform public.qorpera_agreements_pass(clock_timestamp());
+	perform pg_temp.base_assert(pg_temp.am_promises() and pg_temp.am_said() = 0, '13: nor does its end');
+	perform pg_temp.am_trouble('31 minutes');
+	perform public.qorpera_agreements_pass(clock_timestamp()); perform public.qorpera_agreements_pass(clock_timestamp());
+	v_told := (select notice.subject ->> 'why' from public.qorpera_member_notifications as notice where notice.kind = 'agreement' and notice.user_id = pg_temp.ag_ida() and notice.acknowledged_at is null);
+	perform pg_temp.base_assert(pg_temp.am_last() = 'The platform''s mail is not going out, so nobody reminds Ida of agreement 1, and it is only an offer until it does.' and pg_temp.am_said() = 1 and v_told = 'trouble', '13: one that stands is said once, to the thread and to Ida: '
+		|| coalesce(pg_temp.am_last(), 'nothing') || pg_temp.am_said() || coalesce(v_told, 'nothing'));
+	perform pg_temp.am_trouble(null);
+	perform public.qorpera_agreements_pass(clock_timestamp()); perform public.qorpera_agreements_pass(clock_timestamp());
+	perform pg_temp.base_assert(pg_temp.am_last() like 'Ida has taken agreement 1 and is reminded by mail now%' and pg_temp.am_said() = 2 and not exists (select 1 from public.qorpera_member_notifications where kind = 'agreement' and user_id = pg_temp.ag_ida() and acknowledged_at is null), '13: and its end as well, once, and the notice is put away');
+
+	perform pg_temp.am_on(false);
+	perform public.qorpera_agreements_pass(clock_timestamp() + interval '29 minutes');
+	perform pg_temp.base_assert(pg_temp.am_said() = 2, '14: switched off for some minutes wakes nobody');
+	perform public.qorpera_agreements_pass(clock_timestamp() + interval '31 minutes'); perform public.qorpera_agreements_pass(clock_timestamp() + interval '32 minutes');
+	perform pg_temp.base_assert(pg_temp.am_last() = 'The platform''s mail about agreements has been switched off, so nobody reminds Ida of agreement 1, and it is only an offer.' and pg_temp.am_said() = 3, '14: switched off on purpose is said in other words: ' || pg_temp.am_last() || pg_temp.am_said());
+	perform pg_temp.am_on();
+	perform public.qorpera_agreements_pass(clock_timestamp());
+	perform pg_temp.base_assert(pg_temp.am_last() like 'Ida has taken agreement 1 and is reminded by mail now%' and pg_temp.am_said() = 4, '14: and so is that it is on again');
+end $$;
+rollback to savepoint am_ready;
+
+do $$
+declare v_binding jsonb := pg_temp.tr_starts(); v_n integer;
+begin
+	perform pg_temp.am_on(); perform pg_temp.am_on(false);
+	perform pg_temp.ag_makes(v_binding, 'a');
+	perform pg_temp.ag_answers(pg_temp.ag_ida(), 'seen');
+	perform public.qorpera_agreements_pass(clock_timestamp() + interval '2 hours');
+	perform pg_temp.base_assert(pg_temp.am_said() = 0, '15: what was taken while the mail was off was never promised, and nobody hears that it is off');
+	perform pg_temp.am_on();
+	perform pg_temp.am_trouble('1 minute');
+	perform public.qorpera_agreements_pass(clock_timestamp());
+	perform pg_temp.am_trouble(null);
+	perform public.qorpera_agreements_pass(clock_timestamp());
+	perform pg_temp.base_assert(pg_temp.am_promises() and pg_temp.am_last() like 'Ida has taken agreement 1 and is reminded by mail now%', '15: what was taken before the mail worked may be promised from then on, and the thread hears it: ' || coalesce(pg_temp.am_last(), 'nothing'));
+	for v_n in 2 .. 12 loop
+		perform pg_temp.ag_makes(v_binding, 'n' || v_n, jsonb_build_object('what', 'Visit ' || v_n || '.'));
+		perform pg_temp.ag_answers(pg_temp.ag_ida(), 'seen', null, v_n);
+	end loop;
+	delete from public.qorpera_agreement_events where kind in ('unreached', 'reached');
+	perform pg_temp.am_trouble('1 hour');
+	perform public.qorpera_agreements_pass(clock_timestamp());
+	perform pg_temp.base_assert(pg_temp.am_said() = 10, '16: ten in a pass, and not everybody at once: ' || pg_temp.am_said());
+	perform public.qorpera_agreements_pass(clock_timestamp());
+	perform pg_temp.base_assert(pg_temp.am_said() = 12, '16: the others in the next: ' || pg_temp.am_said());
 end $$;
 rollback to savepoint am_ready;
 
