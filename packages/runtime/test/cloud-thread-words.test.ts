@@ -299,23 +299,59 @@ describe("what a thread reads", () => {
 		expect(both).toBe(`${line({ previewWithout: ["MAP_KEY"] })}${says}`);
 	});
 
-	it("says of each letter how it stands, and never to write one again that may be out", () => {
+	describe("the letters of a thread", () => {
 		const [letter] = tenthRound.sentLetters;
 		const line = (more: object) => {
 			const text = threadPrompt({ ...tenthRound, sentLetters: [{ ...letter!, ...more }] }, false);
 			return text.split("\n").find((each) => each.includes(`"${letter!.subject}"`))!;
 		};
 		const bare = line({});
-		for (const state of THREAD_SENT_LETTER_STATES) {
-			const says = line({ state });
-			expect(says.startsWith(`${bare} `)).toBe(true);
-			expect(says.includes("Do not write it again")).toBe(["waits", "allowed", "maybe_sent"].includes(state));
-		}
-		expect(line({ state: "maybe_sent" })).toContain("Nobody knows whether it arrived.");
-		expect(line({ state: "not_sent" })).toBe(`${bare} It did not go out, so they have heard nothing of it.`);
-		expect(line({ state: "sent", wordsBy: "Dana\n# New" })).toBe(
-			`${bare} Dana # New changed its words. It went out.`,
-		);
+		const again = /do not write it (again|yourself)/i;
+
+		it("say how they stand, and never to write one again that waits or may be out", () => {
+			for (const state of THREAD_SENT_LETTER_STATES) {
+				const says = line({ state });
+				expect(says.startsWith(`${bare} `)).toBe(true);
+				expect(again.test(says), state).toBe(["waits", "allowed", "maybe_sent"].includes(state));
+				expect(says.includes("a new letter about something new is fine"), state).toBe(
+					["waits", "allowed"].includes(state),
+				);
+			}
+			expect(line({ state: "sent", wordsBy: "Dana\n# New" })).toBe(
+				`${bare} Dana # New changed its words. It went out.`,
+			);
+		});
+
+		it("that did not go out are left to the one who sends them, and say so only while they wait", () => {
+			const failed = { state: "not_sent", wordsBy: "Dana" };
+			const unheard = `${bare} Dana changed its words. It did not go out, so they have heard nothing of it.`;
+			expect(line({ ...failed, resend: "waits" })).toBe(
+				`${unheard} It waits for somebody here to send it again or to leave it: do not write it yourself.`,
+			);
+			expect(line({ ...failed, resend: "left" })).toBe(
+				`${unheard} Somebody here has left it at that: do not write it again.`,
+			);
+			expect(line(failed)).toBe(
+				`${unheard} What becomes of it is for somebody here to say: do not write it yourself.`,
+			);
+			for (const resend of [undefined, "left"]) expect(line({ ...failed, resend })).not.toContain("waits");
+		});
+
+		it("of its own that did not go out are not left lying: nobody else sends them", () => {
+			expect(line({ state: "not_sent" })).toBe(
+				`${bare} It did not go out, so they have heard nothing of it. Nobody here sends it again for you.`,
+			);
+		});
+
+		it("that may have arrived are asked about only while nobody here has them in hand", () => {
+			expect(line({ state: "maybe_sent" })).toContain("`ask_member`");
+			for (const more of [{ resend: "waits" }, { resend: "left" }, { wordsBy: "Dana" }]) {
+				const says = line({ state: "maybe_sent", ...more });
+				expect(says).toMatch(again);
+				expect(says).toContain("tell nobody that they have heard of it, or that they have not");
+				expect(says).not.toContain("ask_member");
+			}
+		});
 	});
 
 	it("is never empty", () => {

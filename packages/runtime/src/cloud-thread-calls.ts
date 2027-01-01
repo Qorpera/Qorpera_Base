@@ -9,6 +9,7 @@ import {
 	type SurfaceSessionQuestion,
 	THREAD_GOAL_CALLS,
 	THREAD_HAND_IN_STATES,
+	THREAD_LETTER_RESENDS,
 	THREAD_LIMITS,
 	THREAD_MEMORY_KEY,
 	THREAD_REFUSALS,
@@ -240,6 +241,9 @@ export function parseThreadTurn(
 					? {}
 					: { state: oneOf(letter.state, THREAD_SENT_LETTER_STATES, `${label}.state`) }),
 				...(letter.wordsBy === undefined ? {} : { wordsBy: text(letter.wordsBy, `${label}.wordsBy`, 200) }),
+				...(letter.resend === undefined
+					? {}
+					: { resend: oneOf(letter.resend, THREAD_LETTER_RESENDS, `${label}.resend`) }),
 			};
 		}),
 		letters: list(turn.letters, "turn.letters", 50).map((item, at) => {
