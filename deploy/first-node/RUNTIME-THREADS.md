@@ -34,6 +34,7 @@ start where the company has a broker. The turn's context then carries `threadSec
 A secret that is taken away, released or changed counts for commands that start at most 30 seconds later, in a round that runs too.
 While the broker does not answer, its last answer counts for two minutes at most.
 
+
 ### On a real coding machine
 
 Two things, their hand-ins and their secrets on a throwaway node inside a test machine, as root. It needs 40 GB of disk, about 9 GB

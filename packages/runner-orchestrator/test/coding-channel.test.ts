@@ -8,6 +8,7 @@ import {
 	refusedSecretsWords,
 	withCommandWords,
 } from "../src/coding-channel-proxy.ts";
+import { CodingSessionRefused } from "../src/coding-command-secrets.ts";
 import {
 	CODING_MACHINE_CHANNEL,
 	codingMachineChannelCommand,
@@ -232,6 +233,10 @@ describe("what a turn hears when a repository's secrets are gone", () => {
 		const [program, ...args] = said.params.argv;
 		const ran = spawnSync(program as string, args, { encoding: "utf8" });
 		expect([ran.status, ran.stdout, ran.stderr]).toEqual([126, "", `${away}'$(id)'`]);
+
+		const over = commandWithoutSecretsWords(new CodingSessionRefused());
+		expect(over).toContain("refuses this turn its secrets");
+		expect(over).not.toContain("Nothing was refused");
 
 		const large = commandWithoutSecretsWords(new Error("CODING_ENVIRONMENT_TOO_LARGE"));
 		expect(large).toContain("(CODING_ENVIRONMENT_TOO_LARGE)");

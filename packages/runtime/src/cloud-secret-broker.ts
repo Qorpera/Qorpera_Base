@@ -262,17 +262,22 @@ export interface CodingEnvironment {
 	readonly notReleased?: Readonly<Record<string, string>>;
 }
 
-export type CodingRepositoryRefusal = "taken_off" | "not_granted";
+export type CodingRepositoryRefusal = "taken_off" | "not_granted" | "session";
 export interface CodingEnvironmentRefused {
 	readonly schema: "qorpera.coding-environment-refused/v1";
 	readonly repository: string;
 	readonly why: CodingRepositoryRefusal;
 }
-// WHY: the words of qorpera_authorize_coding_environment, which SQL test 1523 holds. Every other refusal is about the
-// session or the service, and a repository whose secrets merely could not be read must not look like one taken off.
+// WHY: the words of qorpera_authorize_coding_environment, which SQL test 1523 holds. Every other failure is the
+// service's own, and secrets that merely could not be read must not look like ones that were taken away.
 const REPOSITORY_REFUSALS: ReadonlyMap<string, CodingRepositoryRefusal> = new Map([
 	["coding repository is unavailable to this session", "taken_off"],
 	["coding repository grant is unavailable", "not_granted"],
+	["coding session is unavailable to this broker", "session"],
+	["coding session lease is unavailable", "session"],
+	["coding session member is unavailable", "session"],
+	["coding executor is unavailable", "session"],
+	["cloud secret broker authority is unavailable", "session"],
 ]);
 
 export interface CodingEnvironmentSecret {

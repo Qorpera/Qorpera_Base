@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	CloudSecretBroker,
@@ -39,6 +40,9 @@ type Answer = Record<string, unknown> & {
 };
 
 const signal = () => new AbortController().signal;
+const sources = ["20260928549440_coding_environment_secrets.sql", "20261001526000_thread_secrets.sql"].map((name) =>
+	readFileSync(new URL(`../../../supabase/migrations/${name}`, import.meta.url), "utf8"),
+);
 
 /** The custody methods these tests never reach. */
 function unusedAuthority(): CloudSecretBrokerAuthority {
@@ -154,9 +158,22 @@ describe("a coding session's environment through the company's secret broker", (
 			...refused,
 			why: "not_granted",
 		});
+		for (const words of [
+			"coding session is unavailable to this broker",
+			"coding session lease is unavailable",
+			"coding session member is unavailable",
+			"coding executor is unavailable",
+			"cloud secret broker authority is unavailable",
+		]) {
+			await expect(ask(says(words, "42501"))).resolves.toEqual({ ...refused, why: "session" });
+			await expectRefusal(ask(says(words, "42501"), false));
+			await expectRefusal(ask(says(words, "08006")));
+			const kernel = sources.filter((text) => text.includes(`raise exception '${words}' using errcode = '42501'`));
+			expect(kernel).not.toEqual([]);
+		}
 		await expectRefusal(ask(says(taken, "42501"), false));
 		await expectRefusal(ask(says(taken, "57014")));
-		await expectRefusal(ask(says("coding session is unavailable to this broker", "42501")));
+		await expectRefusal(ask(says("permission denied for function qorpera_authorize_coding_environment", "42501")));
 		await expectRefusal(ask(says("the database is away", "08006")));
 	});
 

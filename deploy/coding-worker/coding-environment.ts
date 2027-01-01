@@ -3,6 +3,7 @@ import { withTimeoutSignal } from "./timeout-signal.ts";
 import { CODING_GUEST } from "../../packages/contracts/src/cloud-coding-guest.ts";
 import {
 	CodingRepositoryRefused,
+	CodingSessionRefused,
 	type CodingEnvironmentAnswer,
 	type CodingEnvironmentScope,
 	type CodingEnvironmentSource,
@@ -141,10 +142,12 @@ export class BrokerCodingEnvironment implements CodingEnvironmentSource {
 				if (
 					scope.repository !== undefined &&
 					refused?.schema === "qorpera.coding-environment-refused/v1" &&
-					refused.repository === scope.repository &&
-					(refused.why === "taken_off" || refused.why === "not_granted")
-				)
-					throw new CodingRepositoryRefused(scope.repository, refused.why);
+					refused.repository === scope.repository
+				) {
+					if (refused.why === "session") throw new CodingSessionRefused();
+					if (refused.why === "taken_off" || refused.why === "not_granted")
+						throw new CodingRepositoryRefused(scope.repository, refused.why);
+				}
 				// A broker before 5j-4 answers no mask: then there is none.
 				if (
 					!value ||
@@ -205,7 +208,7 @@ export class BrokerCodingEnvironment implements CodingEnvironmentSource {
 				});
 			});
 		} catch (error) {
-			if (error instanceof CodingRepositoryRefused) throw error;
+			if (error instanceof CodingRepositoryRefused || error instanceof CodingSessionRefused) throw error;
 			throw new Error("CODING_ENVIRONMENT_UNAVAILABLE");
 		} finally {
 			bytes?.fill(0);

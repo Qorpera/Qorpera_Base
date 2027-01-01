@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BrokerCodingEnvironment } from "../../../deploy/coding-worker/coding-environment.ts";
-import { CodingRepositoryRefused } from "../../runner-orchestrator/src/coding-command-secrets.ts";
+import { CodingRepositoryRefused, CodingSessionRefused } from "../../runner-orchestrator/src/coding-command-secrets.ts";
 import {
 	CloudSecretBroker,
 	type CloudSecretBrokerAuthority,
@@ -171,6 +171,7 @@ describe("a coding session's environment through the executor's broker client", 
 			const error = await ask(refuses, repository).catch((failure: unknown) => failure);
 			expect(error).not.toBeInstanceOf(CodingRepositoryRefused);
 			expect((error as Error).message).toBe(UNAVAILABLE);
+			expect(error instanceof CodingSessionRefused).toBe(repository !== undefined);
 		}
 	});
 

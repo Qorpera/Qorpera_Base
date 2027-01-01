@@ -97,6 +97,12 @@ export interface CodingEnvironmentAnswer {
 	readonly notReleased?: Readonly<Record<string, string>>;
 }
 
+export class CodingSessionRefused extends Error {
+	constructor() {
+		super("CODING_ENVIRONMENT_UNAVAILABLE");
+	}
+}
+
 export class CodingRepositoryRefused extends Error {
 	readonly repository: string;
 	readonly why: "taken_off" | "not_granted";
@@ -319,6 +325,7 @@ export class CodingMachineCommandSecrets {
 				: { repository, answer: given };
 		});
 		const names = new Map<string, Map<string, string | undefined>>();
+		const held = new Set(things.flatMap(({ answer }) => Object.values(answer?.notReleased ?? {})));
 		const add = (name: string, secretId: string, value: string | undefined) => {
 			const ids = names.get(name) ?? new Map<string, string | undefined>();
 			names.set(name, ids.set(secretId, ids.get(secretId) ?? value));
@@ -344,8 +351,8 @@ export class CodingMachineCommandSecrets {
 		// WHY: a name that is another secret in two repositories is left out, as the database says it to the thread. A guess
 		// would run the tests of one against the data of the other.
 		for (const [name, ids] of names) {
-			const [only] = ids.values();
-			if (ids.size === 1 && only !== undefined) environment[name] = only;
+			const [[secretId, only]] = [...ids] as [[string, string | undefined]];
+			if (ids.size === 1 && only !== undefined && !held.has(secretId)) environment[name] = only;
 			else for (const one of ids.values()) if (one !== undefined) mask.add(one);
 		}
 		if (Buffer.byteLength(JSON.stringify(environment)) > CODING_GUEST.maxInputBytes)
@@ -384,7 +391,8 @@ export class CodingMachineCommandSecrets {
 			kept.set(key, { answer, at, askedAt: at });
 			return answer;
 		} catch (error) {
-			if (signal.aborted || !last) throw error;
+			if (error instanceof CodingSessionRefused) kept.clear();
+			if (signal.aborted || !last || error instanceof CodingSessionRefused) throw error;
 			last.askedAt = counts ? at : this.#now();
 			if (!counts) throw error;
 			return last.answer;

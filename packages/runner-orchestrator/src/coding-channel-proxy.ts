@@ -1,7 +1,12 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { CLOUD_MACHINE_HOME, CODING_GUEST, isRecord, UUID_PATTERN } from "@qorpera/contracts";
 import { withTimeoutScope } from "./abort-scope.ts";
-import type { CodingCommandSecretMask, CodingCommandSecrets, CodingResolvedSecrets } from "./coding-command-secrets.ts";
+import {
+	type CodingCommandSecretMask,
+	type CodingCommandSecrets,
+	type CodingResolvedSecrets,
+	CodingSessionRefused,
+} from "./coding-command-secrets.ts";
 import type { CodingFolderControl } from "./coding-folder-control.ts";
 import { type CodingHostPrepared, codingFolderGitEnvironment, validGuestUid } from "./coding-host-utils.ts";
 import { type LxdCodingMachineBinding, lxdCodingMachineName } from "./coding-machine.ts";
@@ -246,6 +251,8 @@ export async function* withCommandWords(
 }
 
 export function commandWithoutSecretsWords(error: unknown): string {
+	if (error instanceof CodingSessionRefused)
+		return "Qorpera: this command was not started. The company's vault refuses this turn its secrets, because the turn has ended or this agent may no longer use them. Trying again does not help.\n";
 	const code = error instanceof Error && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.message) ? error.message : undefined;
 	return code === "CODING_ENVIRONMENT_UNAVAILABLE"
 		? "Qorpera: this command was not started. The vault with the company's secrets does not answer, and its last answer is more than two minutes old. Nothing was refused or taken away. Try the command again in a minute.\n"

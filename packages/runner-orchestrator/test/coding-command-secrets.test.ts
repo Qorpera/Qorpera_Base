@@ -9,6 +9,7 @@ import {
 	type CodingEnvironmentSource,
 	CodingMachineCommandSecrets,
 	CodingRepositoryRefused,
+	CodingSessionRefused,
 	filterScopedSecrets,
 	THREAD_SECRETS_FRESH_MS,
 	THREAD_SECRETS_KEPT_MS,
@@ -629,12 +630,14 @@ describe("the secrets of a thread, which works in several repositories", () => {
 		const refused = new Map<string, "taken_off" | "not_granted">();
 		const ids = new Map<string, string>();
 		const away = new Set<string>();
+		const over = new Set<string>();
 		const unreleased = new Map<string, Readonly<Record<string, string>>>();
 		let now = 1_000;
 		const pass = (ms: number) => {
 			now += ms;
 		};
 		const environment = vi.fn<CodingEnvironmentSource["environment"]>(async ({ repository }) => {
+			if (over.has(repository ?? "home")) throw new CodingSessionRefused();
 			if (away.has(repository ?? "home")) throw new Error("CODING_ENVIRONMENT_UNAVAILABLE");
 			const found = served[repository ?? "home"];
 			if (!found) throw new Error("CODING_ENVIRONMENT_UNAVAILABLE");
@@ -658,7 +661,7 @@ describe("the secrets of a thread, which works in several repositories", () => {
 			...(vaultEnvVersion ? { vaultEnvVersion } : {}),
 		});
 		const asked = () => environment.mock.calls.map(([{ repository }]) => repository ?? "home").sort();
-		return { environment, secrets, scope, request, asked, refused, ids, away, unreleased, pass };
+		return { environment, secrets, scope, request, asked, refused, ids, away, over, unreleased, pass };
 	}
 
 	it("gives a turn those of all its things, and leaves out a name that differs between two", async () => {
@@ -745,6 +748,29 @@ describe("the secrets of a thread, which works in several repositories", () => {
 		expect(after.refused?.of).toEqual([{ repository: "surfaces/portal", why: "taken_off", hadSecrets: true }]);
 	});
 
+	it("takes back a value that is not released any more, and starts nothing once the whole session is refused", async () => {
+		const f = thread();
+		served["surfaces/shop"] = { SHOP_KEY: PORTAL_ONLY };
+		const turn = f.secrets.session("machine-1", f.scope, { things: ["surfaces/shop"], home: true });
+		const resolve = async () => (await turn.resolve(f.request(), signal())).environment;
+		expect(await resolve()).toEqual({ NOTES_KEY: NOTES, PAY_KEY: HOME_PAY, SHOP_KEY: PORTAL_ONLY });
+		served["surfaces/shop"] = {};
+		f.unreleased.set("surfaces/shop", { SHOP_KEY: `id of ${PORTAL_ONLY}` });
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		expect(await resolve()).toEqual({ NOTES_KEY: NOTES, PAY_KEY: HOME_PAY });
+
+		f.over.add("surfaces/shop");
+		f.away.add("home");
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		await expect(resolve()).rejects.toBeInstanceOf(CodingSessionRefused);
+		f.over.clear();
+		f.away.add("surfaces/shop");
+		await expect(resolve()).rejects.toThrow("CODING_ENVIRONMENT_UNAVAILABLE");
+		f.away.clear();
+		f.pass(THREAD_SECRETS_FRESH_MS);
+		expect(await resolve()).toEqual({ NOTES_KEY: NOTES, PAY_KEY: HOME_PAY });
+	});
+
 	it("waits three seconds for a vault that hangs, and no longer, while the last answer counts", async () => {
 		vi.useFakeTimers();
 		try {
@@ -785,9 +811,13 @@ describe("the secrets of a thread, which works in several repositories", () => {
 
 		f.ids.set("surfaces/shop DATABASE_URL", portal);
 		f.pass(THREAD_SECRETS_FRESH_MS);
+		expect((await turn.resolve(f.request(), signal())).environment).toEqual({ PAY_KEY: PAY });
+		f.unreleased.clear();
+		f.pass(THREAD_SECRETS_FRESH_MS);
 		expect((await turn.resolve(f.request(), signal())).environment).toEqual({
 			PAY_KEY: PAY,
 			DATABASE_URL: SHOP_DATABASE,
+			NOTES_KEY: NOTES,
 		});
 	});
 
