@@ -23,7 +23,12 @@ afterEach(() => {
 });
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-async function opened(surface = summary(), manage = true, space = workspace([], { surface })) {
+async function opened(
+	surface = summary(),
+	manage = true,
+	space = workspace([], { surface }),
+	files: readonly string[] = ["CLAUDE.md"],
+) {
 	const { api } = fixture();
 	const company = new CompanyController(api, profileA, userA.id);
 	company.store.set({ loading: false, team });
@@ -49,7 +54,12 @@ async function opened(surface = summary(), manage = true, space = workspace([], 
 				title: "A booking button",
 				liveAt: "2027-01-04T10:50:00.000Z",
 				gone: { at: "2027-01-04T11:00:00.000Z", byUserId: userA.id },
-				decided: { how: "yes" as const, byUserId: userA.id, at: "2027-01-04T10:49:00.000Z" },
+				decided: {
+					how: "yes" as const,
+					byUserId: userA.id,
+					at: "2027-01-04T10:49:00.000Z",
+					takenBack: { byUserId: userA.id, at: "2027-01-04T10:58:00.000Z" },
+				},
 			},
 			{
 				changeId: HOSTED_SITE,
@@ -61,7 +71,24 @@ async function opened(surface = summary(), manage = true, space = workspace([], 
 			},
 		],
 	}));
+	const ownInstructions = {
+		read: vi.fn(async (surfaceId: string) => ({
+			surfaceId,
+			rule: "follows" as const,
+			files,
+			seenAt: null,
+			fromGitHub: false,
+			sharedWith: [],
+			changedAt: null,
+			changedBy: null,
+		})),
+		follow: vi.fn(),
+		mayWrite: () => true,
+		mayManage: () => manage,
+		own: () => false,
+	};
 	const page = new ThingPage(company, surface.slug, {
+		ownInstructions,
 		store,
 		mount: () => undefined,
 		address: () => undefined,
@@ -84,6 +111,34 @@ async function opened(surface = summary(), manage = true, space = workspace([], 
 }
 
 describe("the page of a thing", () => {
+	it("says beside the agents that work on it what they follow of its own code, also before it has an address", async () => {
+		const { page } = await opened(summary({ sourceKind: "code_repo", liveUrl: null }));
+		const side = page.el.querySelector(".thing-page-side")!;
+		expect(side.querySelector(".own-instructions button")?.textContent).toBe(
+			"Agents also follow instructions in the code",
+		);
+		const plain = await opened(summary({ sourceKind: "folder" }));
+		expect(plain.page.el.querySelector<HTMLElement>(".own-instructions")?.hidden).toBe(true);
+	});
+
+	it("keeps the switch in the settings as long as no file was read, and never in both places", async () => {
+		const stands = (page: ThingPage) =>
+			[".thing-page-side", ".surface-address-sheet"].map((place) => {
+				const row = page.el.querySelector<HTMLElement>(`${place} .own-instructions`);
+				return row !== null && !row.hidden;
+			});
+		for (const [files, places] of [
+			[[], [false, true]],
+			[["CLAUDE.md"], [true, false]],
+		] as const) {
+			const surface = summary({ sourceKind: "code_repo" });
+			const { page, press } = await opened(surface, true, workspace([], { surface }), files);
+			press()!.click();
+			await settle();
+			expect(stands(page)).toEqual(places);
+		}
+	});
+
 	it("opens its address where it stands, and leads nowhere else for it", async () => {
 		const { page, press, sheet } = await opened();
 		expect([sheet().hidden, press()!.textContent]).toEqual([true, "Address and settings"]);
@@ -136,6 +191,7 @@ describe("the page of a thing", () => {
 		expect(lines.map(([title]) => title)).toEqual(["A booking button", "Prices"]);
 		expect(lines[0]![2]).toMatch(/^You said yes .+\.$/);
 		expect(lines[0]![3]).toMatch(/^You took it back .+\.$/);
+		expect(lines[0]![3]).toContain(":58");
 		expect(lines[1]![2]).toBe("Nobody said yes: it went live by itself.");
 		expect(lines[1]![1]).not.toBe(lines[0]![1]);
 	});

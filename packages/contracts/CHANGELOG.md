@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- `OwnInstructions` and `parseOwnInstructions`.
 - `ThreadHandInAnswered` has `takenBack`, and its `at` can be null.
 - `ThreadSummary.nameFrom`: who gave an agent its name.
 - `SurfaceSummary.yesPutsLive`: a yes alone can put a change of this page live.

@@ -1,5 +1,6 @@
 import type { SurfaceSession, SurfaceSummary } from "@qorpera/contracts";
 import { CloudRpcError } from "../../cloud/client.ts";
+import type { Decided, TakenBack } from "../../cloud/decided.ts";
 import type { ThingHistory } from "../../cloud/thing-history.ts";
 import { button, h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
@@ -12,6 +13,7 @@ import { formatTrackTitle, isOpenChange, isRunningSession, type SurfacesStore, s
 import { nowTone, threadLine } from "../thread-words.ts";
 import { type Threads, threadsOf } from "../threads.ts";
 import { fitPage } from "./fit-page.ts";
+import { type OwnInstructionsHost, OwnInstructionsRow } from "./own-instructions.ts";
 import { companyNames, sessionFigure } from "./session-list.ts";
 import { SurfaceAddress, type SurfaceSiteHosting, surfaceAddressBindings } from "./surface-address-sheet.ts";
 import { SurfaceDoorStage } from "./surface-door.ts";
@@ -26,6 +28,7 @@ export interface ThingPageHost extends SurfaceContentHost {
 	managesSites(): boolean;
 	putLive?(surface: SurfaceSummary): Promise<string | undefined>;
 	history?(surfaceId: string, signal: AbortSignal): Promise<ThingHistory>;
+	readonly ownInstructions?: OwnInstructionsHost;
 	readonly navigation?: { readonly open: () => boolean; readonly toggle: () => void };
 }
 
@@ -36,6 +39,7 @@ export class ThingPage {
 	readonly #abort = new AbortController();
 	readonly #door: SurfaceDoorStage;
 	readonly #address: SurfaceAddress;
+	readonly #own: OwnInstructionsRow | undefined;
 	readonly #head = h("header", { class: "thread-page-head thing-page-head" });
 	readonly #view = h("div", { class: "thing-page-view" });
 	readonly #caption = h("p", { class: "thing-page-caption", role: "status" });
@@ -74,6 +78,7 @@ export class ThingPage {
 			onNeedFreshPass: (previewId, stalePass) =>
 				this.#surface ? store.remintPreviewPass(this.#surface.id, previewId, stalePass) : Promise.resolve(false),
 		});
+		this.#own = host.ownInstructions && new OwnInstructionsRow(host.ownInstructions, signal, "where a file was read");
 		this.#address = new SurfaceAddress({
 			container: this.el,
 			canManage: () => host.managesSites(),
@@ -86,7 +91,16 @@ export class ThingPage {
 			slugChanged: ({ slug: name, url }) => {
 				if (this.#surface) store.noteSiteSlug(this.#surface.id, name, url);
 			},
-			...surfaceAddressBindings({ store, plain: () => true }, () => this.#surface),
+			...surfaceAddressBindings(
+				{
+					store,
+					plain: () => true,
+					...(host.ownInstructions
+						? { ownInstructions: host.ownInstructions, ownInstructionsWhere: "where none was" }
+						: {}),
+				},
+				() => this.#surface,
+			),
 			signal,
 		});
 		signal.addEventListener(
@@ -196,6 +210,12 @@ export class ThingPage {
 		const pieces = this.#history?.pieces ?? [];
 		if (!pieces.length) return null;
 		const names = companyNames(this.#company);
+		// WHY: gone has the minute the piece was out, and the yes beside it the minute of the press, which is what every other page says.
+		const back = (gone: TakenBack | null, decided: Decided | null) => {
+			const taken = decided?.takenBack ?? gone;
+			if (!taken) return null;
+			return h("span", null, taken.byUserId || taken.at ? tookBackWords(taken, names, now) : t("No longer live."));
+		};
 		return h(
 			"section",
 			{ class: "thing-page-pieces" },
@@ -210,13 +230,7 @@ export class ThingPage {
 						h("strong", null, title),
 						h("span", null, t("Live since {time}", { time: clockWords(liveAt, now) })),
 						h("span", null, decidedWords(decided, names, now)),
-						gone
-							? h(
-									"span",
-									null,
-									gone.byUserId || gone.at ? tookBackWords(gone, names, now) : t("No longer live."),
-								)
-							: null,
+						back(gone, decided),
 					),
 				),
 			),
@@ -388,6 +402,7 @@ export class ThingPage {
 		history: readonly SurfaceSession[],
 	): void {
 		const now = Date.now();
+		this.#own?.show(surface);
 		const website = surface?.archetype === "live_build";
 		const version = (id: string | undefined, name: string, line: string) =>
 			h(
@@ -505,6 +520,7 @@ export class ThingPage {
 						? h("p", { class: "thread-page-nothing" }, t("None yet."))
 						: null,
 				),
+				this.#own?.el ?? null,
 			],
 		);
 	}

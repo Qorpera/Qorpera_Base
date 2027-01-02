@@ -13,7 +13,7 @@ import { APPROVE_ARM_MS } from "../src/app/views/surface-session-drawer.ts";
 import { CloudRpcError } from "../src/cloud/client.ts";
 import { h } from "../src/ui/dom.ts";
 import { settle } from "./fixtures.ts";
-import { fakeSiteHosting, HOSTED_SITE, type HostingWorld, siteDomain } from "./surface-fixtures.ts";
+import { fakeSiteHosting, HOSTED_SITE, type HostingWorld, siteDomain, summary } from "./surface-fixtures.ts";
 
 const LIVE_URL = "https://thetaband.qorpera.com/";
 
@@ -29,7 +29,13 @@ function mount(
 	manage = true,
 	hooks: Pick<
 		SurfaceAddressSetup,
-		"beforePublic" | "publicChanged" | "slugChanged" | "codeSource" | "runtimeConfig" | "autoPublish"
+		| "beforePublic"
+		| "publicChanged"
+		| "slugChanged"
+		| "codeSource"
+		| "runtimeConfig"
+		| "autoPublish"
+		| "ownInstructions"
 	> = {},
 	liveUrl = LIVE_URL,
 ) {
@@ -104,7 +110,7 @@ const saveSlugButton = () => sheet().querySelector<HTMLButtonElement>("[data-key
 async function opened(
 	world: Partial<HostingWorld> = {},
 	manage = true,
-	hooks: Pick<SurfaceAddressSetup, "beforePublic" | "publicChanged" | "slugChanged"> = {},
+	hooks: Pick<SurfaceAddressSetup, "beforePublic" | "publicChanged" | "slugChanged" | "ownInstructions"> = {},
 	liveUrl = LIVE_URL,
 ) {
 	const mounted = mount(world, manage, hooks, liveUrl);
@@ -121,6 +127,29 @@ async function goLive() {
 }
 
 describe("the address card before the site is public", () => {
+	it("says under the settings what agents follow of its own code", async () => {
+		const surface = summary({ sourceKind: "code_repo" });
+		const read = vi.fn(async (surfaceId: string) => ({
+			surfaceId,
+			rule: "follows" as const,
+			files: ["CLAUDE.md"],
+			seenAt: null,
+			fromGitHub: false,
+			sharedWith: [],
+			changedAt: null,
+			changedBy: null,
+		}));
+		const host = { read, follow: vi.fn(), mayWrite: () => true, mayManage: () => true, own: () => false };
+		const { address } = await opened({}, true, { ownInstructions: { host, surface: () => surface } });
+		expect(sheet().querySelector(".own-instructions button")?.textContent).toBe(
+			"Agents also follow instructions in the code",
+		);
+		address.close();
+		address.open();
+		await settle();
+		expect([sheet().querySelectorAll(".own-instructions").length, read.mock.calls.length]).toEqual([1, 1]);
+	});
+
 	it("is only the address, Go live and Use your own domain", async () => {
 		const { address } = await opened();
 		expect(address.mark()).toBe<AddressMark>("private");

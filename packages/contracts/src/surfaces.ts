@@ -1049,6 +1049,41 @@ export function isSurfaceExternalHostUrl(value: unknown): value is string {
 	);
 }
 
+export const OWN_INSTRUCTIONS_RULES = ["follows", "switched_off", "nobody_said_yes", "no_page"] as const;
+
+export interface OwnInstructions {
+	readonly surfaceId: string;
+	readonly rule: (typeof OWN_INSTRUCTIONS_RULES)[number];
+	readonly files: readonly string[];
+	readonly seenAt: string | null;
+	readonly fromGitHub: boolean;
+	readonly sharedWith: readonly string[];
+	readonly changedAt: string | null;
+	readonly changedBy: string | null;
+}
+
+export function parseOwnInstructions(value: unknown, label = "ownInstructions"): OwnInstructions {
+	const raw = parseRecord(value, label);
+	const rule = OWN_INSTRUCTIONS_RULES.find((known) => known === raw.rule);
+	const titles = (list: unknown): readonly string[] => {
+		if (!Array.isArray(list) || !list.every((item): item is string => typeof item === "string"))
+			throw new WireValueError(label);
+		return list;
+	};
+	if (raw.schema !== "qorpera.own-instructions/v1" || !rule || typeof raw.fromGitHub !== "boolean")
+		throw new WireValueError(label);
+	return {
+		surfaceId: parseUuid(raw.surfaceId, `${label}.surfaceId`),
+		rule,
+		files: titles(raw.files),
+		seenAt: parseOptionalText(raw.seenAt, `${label}.seenAt`, 64),
+		fromGitHub: raw.fromGitHub,
+		sharedWith: titles(raw.sharedWith),
+		changedAt: parseOptionalText(raw.changedAt, `${label}.changedAt`, 64),
+		changedBy: parseOptionalText(raw.changedBy, `${label}.changedBy`, 200),
+	};
+}
+
 export interface GoesLive {
 	readonly surfaceId: string;
 	readonly public: boolean;
