@@ -537,7 +537,7 @@ export interface SurfaceSession {
 	readonly notifyOnReady?: boolean;
 	readonly reviewPolicy?: SurfaceReviewPolicy;
 	readonly missionId?: string | null;
-	readonly approvalBlock?: "mission" | "verification" | "cannot_open" | null;
+	readonly approvalBlock?: "mission" | "verification" | "cannot_open" | "other" | null;
 	readonly pendingSteer?: boolean;
 	readonly discardCategory?: SurfaceDiscardCategory | null;
 	readonly discardReason?: string | null;
@@ -1498,6 +1498,9 @@ export function parseSurfaceCombineTracksResult(value: unknown, label = "combine
 	};
 }
 
+// WHY: one word this page does not know yet must not keep a whole app from being read, so it only means that there is no yes just now.
+const APPROVAL_BLOCKS = ["mission", "verification", "cannot_open"] as const;
+
 export function parseSurfaceSession(value: unknown, label = "session"): SurfaceSession {
 	const raw = parseRecord(value, label);
 	if (typeof raw.hasActiveChat !== "boolean") throw new WireValueError(`${label}.hasActiveChat`);
@@ -1548,7 +1551,9 @@ export function parseSurfaceSession(value: unknown, label = "session"): SurfaceS
 	const approvalBlock =
 		raw.approvalBlock === null || raw.approvalBlock === undefined
 			? raw.approvalBlock
-			: parseEnum(raw.approvalBlock, ["mission", "verification", "cannot_open"] as const, `${label}.approvalBlock`);
+			: (APPROVAL_BLOCKS.find(
+					(block) => block === parseBoundedText(raw.approvalBlock, `${label}.approvalBlock`, 80),
+				) ?? "other");
 	const pendingSteer =
 		raw.pendingSteer === undefined
 			? undefined

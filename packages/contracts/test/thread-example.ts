@@ -209,6 +209,7 @@ const summary: ThreadSummary = {
 	whyCode: null,
 	whyOwn: null,
 	waits: [],
+	asks: { askId: id(16), says: "Which hours are right?", at: at(8) },
 	doing: "Trying the booking page on a phone",
 	round: 4,
 	carries: "piece",

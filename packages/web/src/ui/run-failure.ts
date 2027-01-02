@@ -752,6 +752,10 @@ export function codingFailureReason(reason: string | undefined, limit: CodingUsa
 	const byCode =
 		code !== undefined && /^[A-Z0-9_]{1,42}(?::[A-Z0-9_]{1,42})?$/.test(code) && !reason?.includes("[code=");
 	if (byCode) reason = ` [code=${code}]`;
+	if (reason === "company-works-in-threads")
+		return t(
+			"This company works in threads now, so this session does not go on. Tell the thread the work belongs to. What was made here is kept.",
+		);
 	if (reason === "executor-lease-expired") return t(CODING_REASONS.lost);
 	if (reason === CODING_TURN_ENDED || reason?.includes("[code=CODING_TURN_ENDED_WITHOUT_SUBMISSION]"))
 		return t(CODING_REASONS.no_submission);

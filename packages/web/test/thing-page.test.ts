@@ -4,7 +4,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CompanyController } from "../src/app/company.ts";
 import { ThingPage } from "../src/app/views/thing-page.ts";
 import { fixture, profileA, team, userA } from "./fixtures.ts";
-import { fakeClient, fakeSiteHosting, HOSTED_SITE, storeWith, summary, workspace } from "./surface-fixtures.ts";
+import {
+	CHANGES,
+	fakeClient,
+	fakeSiteHosting,
+	HOSTED_SITE,
+	previewFrame,
+	session,
+	storeWith,
+	summary,
+	workspace,
+} from "./surface-fixtures.ts";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -13,7 +23,7 @@ afterEach(() => {
 });
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-async function opened(surface = summary(), manage = true) {
+async function opened(surface = summary(), manage = true, space = workspace([], { surface })) {
 	const { api } = fixture();
 	const company = new CompanyController(api, profileA, userA.id);
 	company.store.set({ loading: false, team });
@@ -21,7 +31,8 @@ async function opened(surface = summary(), manage = true) {
 	const store = storeWith(
 		fakeClient({
 			listSurfaces: vi.fn(async () => [surface]),
-			getSurfaceWorkspace: vi.fn(async () => workspace([], { surface })),
+			getSurfaceWorkspace: vi.fn(async () => space),
+			setPreviewSelection: vi.fn(async () => space.previewState),
 			setSurfaceAutoPublish: setAutoPublish,
 		}),
 		{ signal: company.signal },
@@ -127,6 +138,32 @@ describe("the page of a thing", () => {
 		expect(lines[0]![3]).toMatch(/^You took it back .+\.$/);
 		expect(lines[1]![2]).toBe("Nobody said yes: it went live by itself.");
 		expect(lines[1]![1]).not.toBe(lines[0]![1]);
+	});
+
+	it("shows a change that waits only alone, and never in a mix with others", async () => {
+		vi.stubGlobal(
+			"ResizeObserver",
+			class {
+				observe() {}
+				disconnect() {}
+			},
+		);
+		cleanup.push(() => vi.unstubAllGlobals());
+		const shows = async (toggledChangeIds: readonly string[]) => {
+			const surface = summary();
+			const space = workspace([session(["staged"], { state: "ready" })], { surface });
+			const { page } = await opened(surface, true, {
+				...space,
+				previewState: { ...space.previewState, primary: previewFrame({ toggledChangeIds }) },
+			});
+			await settle();
+			page.update();
+			const words = page.el.textContent ?? "";
+			page.el.remove();
+			return [words.includes("How it will look"), words.includes("Being built, it takes a few minutes.")];
+		};
+		expect(await shows([CHANGES[0]])).toEqual([true, false]);
+		expect(await shows([CHANGES[0], CHANGES[1]])).toEqual([false, true]);
 	});
 
 	it("offers no address where there is none", async () => {

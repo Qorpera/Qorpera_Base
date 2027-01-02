@@ -22,6 +22,7 @@ import { claudeSessionText, closedByClaude } from "../surface-claude.ts";
 import { surfaceMessageLength } from "../surface-message-length.ts";
 import { waitLine, waitsToRun } from "../surface-usage.ts";
 import {
+	approvalBlockOf,
 	formatTrackTitle,
 	groupSessionChanges,
 	isOpenChange,
@@ -185,7 +186,7 @@ function formatDurationMs(durationMs: number | null | undefined): string {
 }
 
 function canApproveSession(session: SurfaceSession): boolean {
-	if (isRunningSession(session) || isClosedSession(session) || session.approvalBlock) return false;
+	if (isRunningSession(session) || isClosedSession(session) || approvalBlockOf(session)) return false;
 	const open = session.changes.filter(isOpenChange);
 	if (open.length === 0) return false;
 	const optionGroups = new Map<string, number>();

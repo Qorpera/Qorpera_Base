@@ -77,6 +77,8 @@ export interface AskedYes {
 		readonly returns?: string;
 	}[];
 	readonly tried?: { readonly result: string; readonly saw: readonly string[] };
+	readonly previewWithout?: string;
+	readonly keys?: { readonly says: string; readonly each: readonly string[] };
 	readonly covers?: string;
 	readonly picture?: CardPicture;
 	readonly busy: boolean;
@@ -96,6 +98,9 @@ export interface AskedYes {
 	readonly behind?: string;
 	readonly stillOpen?: readonly string[];
 	readonly hold?: string;
+	readonly along?: string;
+	readonly nothing?: string;
+	readonly cannotOpen?: { readonly says: string; readonly again?: PressThing };
 	askForChange?(says: string): Promise<boolean>;
 	readonly version?: string;
 	readonly newer?: string;

@@ -9,6 +9,7 @@ import { Store } from "./state.ts";
 import { SteadyRead } from "./steady-read.ts";
 import { isOpenChange } from "./surfaces-store.ts";
 import { takeBackRefused } from "./take-back.ts";
+import { type Looked, mainOf } from "./thread-preview.ts";
 
 const PAGE = 100;
 const CATCH_UP_PAGES = 20;
@@ -373,21 +374,23 @@ export class ThreadRoom {
 	async decide(
 		handIn: ThreadHandIn,
 		yes: boolean,
-		shownHead?: string | null,
+		looked?: Looked,
 		no?: { readonly why?: string; readonly mayReturn: readonly string[] },
 	): Promise<string | undefined> {
 		const { sessionId, changeId } = handIn;
 		if (!sessionId || !changeId) return t("This can not be answered yet.");
 		try {
-			const { activeSessions } = await this.#surfaces.getSurfaceWorkspace(handIn.thing.surfaceId, this.#signal);
-			const open = activeSessions.find((session) => session.id === sessionId)?.changes.filter(isOpenChange) ?? [];
+			const workspace = await this.#surfaces.getSurfaceWorkspace(handIn.thing.surfaceId, this.#signal);
+			const open =
+				workspace.activeSessions.find((session) => session.id === sessionId)?.changes.filter(isOpenChange) ?? [];
 			const [change] = open;
 			const changed = await this.#asShown(handIn);
 			if (changed) return changed;
 			if (
 				open.length !== 1 ||
 				change?.id !== changeId ||
-				(shownHead !== undefined && change.headSha !== shownHead)
+				(looked?.head !== undefined && change.headSha !== looked.head) ||
+				(yes && looked?.main && mainOf(workspace) !== looked.main)
 			) {
 				await this.refresh();
 				return changedWords();

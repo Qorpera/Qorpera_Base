@@ -275,11 +275,31 @@ export class YesCard {
 	}
 
 	#drawRest(ask: AskedYes): void {
-		const { tried, receipt, may, problem, way, changes, asked, since, wishes, behind, stillOpen, hold, seeNewer } =
-			ask;
+		const {
+			previewWithout,
+			keys,
+			tried,
+			receipt,
+			may,
+			problem,
+			way,
+			changes,
+			asked,
+			since,
+			wishes,
+			behind,
+			stillOpen,
+			hold,
+			along,
+			nothing,
+			cannotOpen,
+			seeNewer,
+		} = ask;
 		const busy = ask.busy || seeNewer !== undefined;
 		const without = this.#picks(ask) ? changes.filter((change) => this.#notGood.has(change.title)) : [];
 		const key = [
+			previewWithout,
+			keys,
 			tried,
 			receipt,
 			may,
@@ -296,6 +316,9 @@ export class YesCard {
 			behind,
 			stillOpen,
 			hold,
+			along,
+			nothing,
+			cannotOpen,
 			changes,
 		];
 		this.#draw(this.#rest, [...key, Boolean(ask.askForChange), Boolean(seeNewer), ask.newer], () => [
@@ -307,6 +330,7 @@ export class YesCard {
 						button(t("See it"), seeNewer, { primary: true, small: true }),
 					)
 				: null,
+			previewWithout && !receipt ? h("p", { class: "thread-yes-may" }, previewWithout) : null,
 			since && !receipt ? h("p", { class: "thread-yes-note", role: "status" }, since) : null,
 			wishes?.length && !receipt
 				? h(
@@ -324,12 +348,23 @@ export class YesCard {
 					)
 				: null,
 			behind && !receipt ? h("p", { class: "thread-yes-may" }, behind) : null,
+			along && !receipt ? h("p", { class: "thread-yes-may" }, along) : null,
+			nothing && !receipt ? h("p", { class: "thread-yes-may" }, nothing) : null,
+			cannotOpen && !receipt ? h("p", { class: "thread-yes-note", role: "status" }, cannotOpen.says) : null,
 			tried
 				? h(
 						"div",
 						{ class: "thread-yes-seen" },
 						h("strong", null, tried.result),
 						...tried.saw.map((saw) => h("p", null, saw)),
+					)
+				: null,
+			keys && !receipt
+				? h(
+						"div",
+						{ class: "thread-yes-keys" },
+						keys.each.length ? h("strong", null, keys.says) : h("p", null, keys.says),
+						keys.each.length ? h("ul", null, ...keys.each.map((one) => h("li", null, one))) : null,
 					)
 				: null,
 			asked && !receipt
@@ -368,13 +403,24 @@ export class YesCard {
 				{ type: "button", class: "btn", disabled: busy, "data-opens": what, onclick: () => this.#write(what) },
 				label,
 			);
+		if (ask.cannotOpen)
+			return h(
+				"div",
+				{ class: "thread-yes-acts" },
+				ask.cannotOpen.again
+					? surePress({ ...ask.cannotOpen.again, busy: ask.cannotOpen.again.busy || busy })
+					: null,
+				ask.askForChange ? opens("change", t("Ask for a change")) : null,
+				opens("no", t("No")),
+			);
 		if (asked)
 			return h(
 				"div",
 				{ class: "thread-yes-acts is-small" },
+				hold ? h("p", { class: "thread-yes-may", role: "status" }, hold) : null,
 				ask.askForChange ? opens("change", t("Ask for something more")) : null,
 				opens("no", t("No")),
-				old
+				old && !hold
 					? surePress(
 							{
 								label: old,
