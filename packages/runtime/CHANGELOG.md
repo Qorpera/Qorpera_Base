@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- A coding session reads the repository's own `CLAUDE.md` or `AGENTS.md` at the end of its prompt, from the commit its work began from and never from the files in the folder, with the files they name after an `@`, at most 24,000 characters (`cloud-app-instructions.ts`, `cloud-native-coding-runtime.ts`).
 - What a message says reaches the model as it was written. Claude Code no longer reads a file because a message names it after an `@` (`CLAUDE_CODE_DISABLE_FILE_MENTIONS`), and never runs one that begins with a slash as a command of its own (`claudeMessage`; `cloud-claude-box.ts`, `instructions-proof.sh`).
 - Claude Code takes its instructions from Qorpera alone, by name and no longer only by its start options (`CLAUDE_CODE_DISABLE_CLAUDE_MDS`; `cloud-claude-box.ts`). A `CLAUDE.md` or `AGENTS.md` in a folder was not read before either. `deploy/claude-box/test/instructions-proof.sh` shows it with the pinned Claude Code, and the node checks run it whenever the pin or the box changes (`claude-instructions-proof`).
 - A member's Claude login can be a key that lasts a year, made by Claude Code's own `setup-token`, so nothing has to be renewed (migration `20261001514000_a_claude_login_for_a_year.sql`, SQL tests `1499` and `1500`; `cloud-claude-year-key.ts`, `cloud-claude-login-reader.ts`, `cloud-claude-login-vault.ts`, `cloud-model-login-sign-in.ts`, `cloud-model-login-vault-sign-in.ts`, `cloud-model-login-vault-usage.ts`, `cloud-claude-box.ts`). Built switched off: `RUNTIME-LOGIN-VAULT.md`, "Claude logins that last a year".

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import type { JsonValue } from "@qorpera/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readAppInstructions } from "../src/cloud-app-instructions.ts";
 import {
 	CLAUDE_BOX_CODING_FOLDERS,
 	CLAUDE_BOX_TOOLS,
@@ -65,6 +66,17 @@ afterEach(() => {
 });
 
 const subagentTools = ["subagent_spawn", "subagent_wait", "subagent_status", "subagent_cancel"];
+
+vi.mock("../src/cloud-app-instructions.ts", async (original) => ({
+	...(await original<typeof import("../src/cloud-app-instructions.ts")>()),
+	readAppInstructions: vi.fn(async ({ commit }: { commit: string }) => ({
+		commit,
+		files: [],
+		unread: [],
+		omitted: 0,
+		furtherIn: 0,
+	})),
+}));
 
 function fixture() {
 	const { binding, authority: base } = nativeToolAuthorityFixture();
@@ -5530,5 +5542,129 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		} finally {
 			await rm(identityRoot, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("the repository's own instructions", () => {
+	const git = (root: string, ...args: string[]): string =>
+		spawnSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args], {
+			cwd: root,
+			encoding: "utf8",
+		}).stdout.trim();
+	const played = async (
+		prepare: (f: ReturnType<typeof fixture>, root: string) => void = () => undefined,
+	): Promise<{ prompt: string; f: ReturnType<typeof fixture>; keys: string[] }> => {
+		const real = await vi.importActual<typeof import("../src/cloud-app-instructions.ts")>(
+			"../src/cloud-app-instructions.ts",
+		);
+		vi.mocked(readAppInstructions).mockImplementationOnce(real.readAppInstructions);
+		const root = await mkdtemp(join(tmpdir(), "own-instructions-"));
+		try {
+			const f = fixture();
+			git(root, "init", "-q", "-b", "main");
+			writeFileSync(join(root, "AGENTS.md"), "Use tabs. @rules.md\n");
+			writeFileSync(join(root, "CLAUDE.md"), "For Claude.\n");
+			writeFileSync(join(root, "rules.md"), "Short lines.\n");
+			git(root, "add", "-A");
+			git(root, "commit", "-q", "-m", "First");
+			f.coding.baseSha = git(root, "rev-parse", "HEAD");
+			writeFileSync(join(root, "AGENTS.md"), "Planted on the machine.\n");
+			const keys: string[] = [];
+			f.control.beginToolOperation.mockImplementation(async (b, input) => {
+				keys.push(input.logicalOperationKey);
+				return {
+					run_id: b.runId,
+					receipt_id: input.receiptId,
+					state: "executing",
+					result: null,
+					output_snapshot_id: null,
+					proposal_id: null,
+					folder_commit_id: null,
+				};
+			});
+			f.control.completeToolOperation.mockImplementation(async (b, input) => ({
+				run_id: b.runId,
+				receipt_id: input.receiptId,
+				state: "completed",
+				result: input.result,
+			}));
+			vi.mocked(f.gateway.start).mockImplementation(async (scope, req) => {
+				const output = spawnSync("bash", ["-c", req.command], { cwd: root, encoding: "utf8" }).stdout;
+				const bytes = Buffer.byteLength(output);
+				return {
+					schema: "qorpera.coding-command-result/v2",
+					workerId: scope.workerId,
+					commandId: req.commandId,
+					inputSha256: req.inputSha256,
+					state: "succeeded",
+					exitCode: 0,
+					output,
+					truncated: false,
+					log: { offset: 0, nextOffset: bytes, totalBytes: bytes, limitBytes: 67108864, limitReached: false },
+				};
+			});
+			prepare(f, root);
+			let prompt = "";
+			vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+				prompt = options.prompt ?? "";
+				throw new Error("stop after composing");
+			});
+			await expect(f.runtime.execute(f.request, "/private", f.context.signal, f.turn)).rejects.toThrow(
+				"stop after composing",
+			);
+			return { prompt, f, keys };
+		} finally {
+			vi.mocked(readAppInstructions).mockClear();
+			await rm(root, { recursive: true, force: true });
+		}
+	};
+
+	it("stand at the end of the prompt, as they are in the commit the work began from", async () => {
+		const { prompt, keys } = await played();
+		expect(prompt).toContain("# This repository's own instructions\nThey stand in the commit this work began from");
+		expect(prompt).toContain(
+			"## AGENTS.md\n> Use tabs. @rules.md\n\n## rules.md, named in AGENTS.md\n> Short lines.",
+		);
+		expect(prompt).not.toMatch(/Planted|For Claude/);
+		expect(keys).toHaveLength(2);
+		for (const key of keys)
+			expect(key).toMatch(/^coding_run_command:studio-inspect:app-instructions:[0-9a-f]{12}:[12]$/);
+	});
+
+	it("keep their place when what came before is long", async () => {
+		const { prompt } = await played((f) => {
+			Object.assign(f.coding, { sequence: 32 });
+			(f.turn.wake.payload as Record<string, unknown>).sequence = 32;
+			f.turnContext.omittedEarlierTurns = 1;
+			f.turnContext.input = { from: "member", text: "Go on", answers: null };
+			f.turnContext.earlierTurns = Array.from({ length: 30 }, (_, at) => ({
+				sequence: at + 2,
+				input: { from: "member", text: "x".repeat(3_900) },
+				submitted: null,
+				outcome: null,
+			}));
+		});
+		expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(64 * 1024);
+		expect(prompt).toContain("> Short lines.");
+		const context = JSON.parse(prompt.split("\n\n# This repository")[0]!) as { earlierTurns: { sequence: number }[] };
+		expect(context.earlierTurns.at(-1)?.sequence).toBe(31);
+		expect(context.earlierTurns.length).toBeLessThan(30);
+	});
+
+	it("say that they could not be read when the look fails, and the turn goes on", async () => {
+		const { prompt } = await played((f) => {
+			vi.mocked(f.gateway.start).mockRejectedValue(new Error("The machine does not answer"));
+		});
+		expect(prompt).toContain("Whether it has any could not be read this time.");
+		expect(prompt).not.toContain("Use tabs.");
+	});
+
+	it("are not looked for before there is a commit", async () => {
+		const f = fixture();
+		Object.assign(f.coding, { baseSha: null });
+		vi.mocked(readAppInstructions).mockClear();
+		vi.mocked(runCloudNativeRunToolSession).mockRejectedValueOnce(new Error("stop after composing"));
+		await expect(f.runtime.execute(f.request, "/private", f.context.signal, f.turn)).rejects.toThrow();
+		expect(readAppInstructions).not.toHaveBeenCalled();
 	});
 });
