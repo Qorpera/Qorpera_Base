@@ -82,6 +82,7 @@ import {
 	type ThreadTurnRead,
 	type ThreadVision,
 } from "./cloud-thread-calls.ts";
+import { CloudThreadHeard, ThreadOutsideWords, threadToolHeard } from "./cloud-thread-heard.ts";
 import { CloudThreadTalk, threadDoing, threadSaid } from "./cloud-thread-talk.ts";
 import { createThreadTools, type ThreadGoalWords, threadWritesOutside } from "./cloud-thread-tools.ts";
 import { threadLeft, threadPrompt, threadSystemNote, threadWordsSaid } from "./cloud-thread-words.ts";
@@ -96,6 +97,7 @@ const USAGE_MS = 10_000;
 const LAST_LINES_MS = 15_000;
 const LEAVING_MS = 60_000;
 const FINISH_TRIES = 3;
+const HEARD_MS = 2_000;
 
 async function within(
 	ms: number,
@@ -198,6 +200,7 @@ export interface CloudThreadHost {
 	) => Promise<void>;
 	readonly wordsEveryMs?: number;
 	readonly leavingMs?: number;
+	readonly heardMs?: number;
 	readonly stopMs?: number;
 	readonly refreshMs?: number;
 	readonly busyRetryMs?: number;
@@ -399,7 +402,13 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 				const goal: ThreadGoalWords = { sign: null, called: null, calledWhy: null };
 				const memberWords = [...turn.lately, ...turn.words].filter((word) => word.from.kind === "member");
 				const reviewer = new CloudActionReviewChannel();
-				const tools = this.#tools(turn, calls, goal, context, { scope, identity, operations, gateway });
+				const heard = new CloudThreadHeard((what) =>
+					within(this.#host.heardMs ?? HEARD_MS, turnSignal, (checked) => calls.heard(what, checked)),
+				);
+				if (turn.letters.some(({ from, subject }) => from || subject)) heard.hears(["letters"]);
+				const tools = this.#tools(turn, calls, goal, context, { scope, identity, operations, gateway }).map(
+					(tool) => threadToolHeard(tool, heard),
+				);
 				const boundary = new CloudNativeToolBoundary({
 					companyId: identity.companyId,
 					runId: binding.runId,
@@ -447,13 +456,14 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 					scope,
 					prompt,
 					memberWords,
+					heard,
 					isSubmitted: () => submitted,
 					leave: async ({ left, conversationId, began, heardTo, stopped }, { resumed, saved }, by) => {
 						await codingTurnRead(
 							(checked) =>
 								calls.leaves(
 									heardTo,
-									{ conversationId, began, resumed, left, ...goal, stopped, saved },
+									{ conversationId, began, resumed, left, ...goal, stopped, saved, heard: heard.kinds },
 									checked,
 								),
 							by,
@@ -525,6 +535,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 		readonly whenForgotten: string;
 		readonly memoryKey: string;
 		readonly memberWords: ThreadWord[];
+		readonly heard: CloudThreadHeard;
 		readonly isSubmitted: () => boolean;
 		readonly leave: (
 			ran: ThreadRan,
@@ -755,6 +766,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 		readonly box: ClaudeCodeBox & { readonly talk: ThreadBoxTalk };
 		readonly ears: ThreadEars;
 		readonly talk: CloudThreadTalk;
+		readonly heard: CloudThreadHeard;
 		readonly declared: readonly string[];
 		readonly every: (ms: number, step: () => Promise<void>) => void;
 		readonly sendUsage: () => Promise<void>;
@@ -762,6 +774,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 	}): Promise<ThreadRan> {
 		const { turnSignal, context, claude, turn, box, ears, talk } = input;
 		const leavingMs = this.#host.leavingMs ?? LEAVING_MS;
+		const outside = new ThreadOutsideWords();
 		let stream = new ClaudeWorkerStream(undefined, undefined, claude.model);
 		let idleSince: number | null = null;
 		let conversationId = "";
@@ -779,6 +792,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 		turnSignal.addEventListener("abort", close, { once: true });
 		try {
 			for await (const line of box.lines) {
+				input.heard.hears(outside.in(line));
 				if (stream.result && /"subtype"\s*:\s*"init"/.test(line.slice(0, 200))) {
 					stream = new ClaudeWorkerStream(undefined, undefined, claude.model);
 					idleSince = null;

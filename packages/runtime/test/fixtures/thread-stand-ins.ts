@@ -292,6 +292,7 @@ export class StandInDatabase {
 	readonly answers: Partial<Record<string, unknown[]>> = {};
 	left: (ThreadLeaves & { readonly heardTo: number }) | undefined;
 	broken: ((method: string, times: number) => boolean) | undefined;
+	hangs: ((method: string) => boolean) | undefined;
 
 	constructor(turn: ThreadTurn) {
 		this.turn = turn;
@@ -311,6 +312,7 @@ export class StandInDatabase {
 		this.given[method] = times;
 		if (method !== "qorpera_thread_words" && method !== "qorpera_thread_says") this.order.push(method);
 		if (this.broken?.(method, times.length)) throw new Error("THE_DATABASE_DID_NOT_ANSWER");
+		if (this.hangs?.(method)) return await new Promise<never>(() => undefined);
 		const planned = this.answers[method]?.shift();
 		if (planned !== undefined) return planned;
 		switch (method) {
@@ -332,6 +334,7 @@ export class StandInDatabase {
 			case "qorpera_thread_asks":
 			case "qorpera_thread_tells":
 			case "qorpera_thread_found_false":
+			case "qorpera_thread_heard":
 			case "qorpera_thread_agrees":
 				return threadExample[method].answer;
 			case "qorpera_thread_letter_asks":
@@ -350,6 +353,7 @@ export function standInHost(options: {
 	readonly remembers?: boolean;
 	readonly open?: ClaudeWorkerLogins["open"];
 	readonly leavingMs?: number;
+	readonly heardMs?: number;
 	readonly stopMs?: number;
 	readonly refreshMs?: number;
 	readonly starts?: () => Promise<void>;
@@ -390,6 +394,7 @@ export function standInHost(options: {
 		refreshMs: options.refreshMs ?? 10_000,
 		busyRetryMs: 1,
 		leavingMs: options.leavingMs ?? 2_000,
+		...(options.heardMs ? { heardMs: options.heardMs } : {}),
 		...(options.stopMs ? { stopMs: options.stopMs } : {}),
 	};
 }
@@ -407,6 +412,8 @@ export async function threadTurnFixture(
 		readonly round?: number;
 		readonly context?: Record<string, unknown>;
 		readonly mailTool?: CloudNativeTool;
+		readonly searchTool?: CloudNativeTool;
+		readonly heardMs?: number;
 		readonly vision?: CloudThreadTurnContext["vision"];
 		readonly review?: CloudThreadTurnContext["review"];
 		readonly leavingMs?: number;
@@ -523,6 +530,7 @@ export async function threadTurnFixture(
 		wake,
 		onClaudeLimit: (at) => limits.push(at),
 		...(options.mailTool ? { mailTool: options.mailTool } : {}),
+		...(options.searchTool ? { searchTool: options.searchTool } : {}),
 		...(options.vision ? { vision: options.vision } : {}),
 		...(options.review ? { review: options.review } : {}),
 	};

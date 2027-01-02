@@ -451,6 +451,7 @@ export const threadExample = {
 				called: null,
 				calledWhy: null,
 				stopped: false,
+				heard: ["web"],
 			},
 		},
 		answer: { recorded: true },

@@ -24,6 +24,7 @@ import {
 	type ThreadCalls,
 	type ThreadFoundFalse,
 	type ThreadHandInAsk,
+	type ThreadHeardOutside,
 	type ThreadLeaves,
 	type ThreadLetter,
 	type ThreadLetterHeld,
@@ -380,6 +381,7 @@ export interface CloudThreadCalls {
 	foundFalse(found: ThreadFoundFalse, signal: AbortSignal): AnswerOf<"qorpera_thread_found_false">;
 	agrees(agreement: ThreadAgreementAsk, signal: AbortSignal): Promise<ThreadAgreementAnswer | ThreadRefused>;
 	asksOfLetter(request: JsonValue, signal: AbortSignal): Promise<ThreadLetterHeld>;
+	heard(what: ThreadHeardOutside, signal: AbortSignal): Promise<void>;
 	leaves(heardTo: number, leaves: ThreadLeaves, signal: AbortSignal): Promise<void>;
 }
 
@@ -484,6 +486,9 @@ export function cloudThreadCalls(
 					};
 				}),
 			};
+		},
+		heard: async (what, signal) => {
+			recorded(await call("qorpera_thread_heard", { p_what: what }, signal), "heard");
 		},
 		leaves: async (heardTo, leaves, signal) => {
 			recorded(await call("qorpera_thread_leaves", { p_heard_to: heardTo, p_leaves: leaves }, signal), "leaves");
