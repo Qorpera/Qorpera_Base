@@ -69,6 +69,11 @@ const companyCalls = mode === "company-office"
 			{ tool: "more_tools", arguments: { action: "describe", names: ["organize_sidebar", "hire_agent", "create_group_chat", "manage_routine"] } },
 			{ tool: "send_message", arguments: { idempotencyKey: "final", text: "The company note has been checked.", phase: "final" } },
 		]
+	: mode === "company-describe-mail"
+	? [
+			{ tool: "more_tools", arguments: { action: "describe", names: ["send_mail"] } },
+			{ tool: "send_message", arguments: { idempotencyKey: "final", text: "The company note has been checked.", phase: "final" } },
+		]
 	: mode === "company-limit-after-answer"
 	? [{ tool: "send_message", arguments: { idempotencyKey: "final", text: "The company note has been checked.", phase: "final" } }]
 	: mode === "company-cards-unavailable"

@@ -8,6 +8,7 @@ import {
 	CLOUD_DATA_DESTROY_REASON,
 	CLOUD_MACHINE_SCREEN_WORK_REASON,
 	CLOUD_MACHINE_WORK_REASON,
+	CLOUD_MAIL_FILES_REASON,
 	CLOUD_REVIEW_UNAVAILABLE,
 	CLOUD_WORKER_WORK_REASON,
 	type CloudActionGuards,
@@ -23,6 +24,7 @@ import {
 	dataDestroyCheck,
 	describeCloudAction,
 	machineWorkCheck,
+	mailFilesCheck,
 	parseCloudActionVerdict,
 	repositoryAccessCheck,
 	siteAccessCheck,
@@ -665,16 +667,6 @@ describe("what the card shows", () => {
 				text: "Hi",
 			}).details,
 		).toEqual({ from: "support@mail.example.test", subject: "Hello", text: "Hi" });
-		// The company files that leave with it.
-		expect(
-			describeCloudAction(tool("send_mail"), {
-				from: "support@mail.example.test",
-				to: ["bob@acme.test"],
-				subject: "Invoice",
-				text: "Attached.",
-				attachments: ["finance/invoice-42.pdf", "finance/totals.csv"],
-			}).details.attachments,
-		).toBe("finance/invoice-42.pdf, finance/totals.csv");
 		const many = Array.from({ length: 10 }, (_, i) => `recipient-number-${i}-${"x".repeat(40)}@acme.test`);
 		const target = describeCloudAction(tool("send_mail"), {
 			from: "support@mail.example.test",
@@ -4698,6 +4690,34 @@ describe("normal work on a company machine (4 November 2026)", () => {
 			expect(Buffer.byteLength(CLOUD_ACTION_REVIEW_INSTRUCTIONS)).toBe(INSTRUCTION_BYTES);
 		});
 	});
+});
+
+it("always asks a member about an email with files, whatever the reviewer or a rule says, and offers no Always allow", () => {
+	const ALLOW_RULE = "81000000-0000-4000-8000-000000000001";
+	const ASK_RULE = "81000000-0000-4000-8000-000000000002";
+	const mail = { to: ["bob@acme.test"], attachments: ["sales/offer.pdf"] };
+	const call = (parsed: JsonValue = mail, name = "send_mail") => ({
+		tool: { name, source: "runtime" as const },
+		parsed,
+	});
+	const verdict = (decision: "allow" | "ask" | "deny") =>
+		parseCloudActionVerdict({
+			decision,
+			ruleIds: [ALLOW_RULE, ASK_RULE],
+			builtIn: "none",
+			reason: "An ordinary offer.",
+			proposedRule: "sending offers",
+		});
+	for (const decision of ["allow", "ask"] as const)
+		expect(mailFilesCheck(call(), verdict(decision), new Set([ASK_RULE]))).toMatchObject({
+			decision: "ask",
+			ruleIds: [ASK_RULE],
+			proposedRule: null,
+			reason: `${CLOUD_MAIL_FILES_REASON} An ordinary offer.`,
+		});
+	expect(mailFilesCheck(call(), verdict("deny"), new Set())).toEqual(verdict("deny"));
+	expect(mailFilesCheck(call({ to: ["bob@acme.test"] }), verdict("allow"), new Set())).toEqual(verdict("allow"));
+	expect(mailFilesCheck(call(mail, "company_write"), verdict("allow"), new Set())).toEqual(verdict("allow"));
 });
 
 describe("a database step that destroys data (company databases, slice 7)", () => {

@@ -179,6 +179,7 @@ span.mailbox-open { cursor: default; }
 	line-height: 1.5;
 }
 .mailbox-state.is-new { background: var(--mailbox-tint); color: var(--mailbox-accent-text); }
+.mailbox-state.is-files { background: var(--hover); color: var(--text); }
 .mailbox-state.is-legal, .mailbox-state.is-unchecked { background: color-mix(in srgb, var(--mailbox-waiting) 12%, var(--bg)); color: var(--mailbox-waiting); }
 /* Its section's title already says it, and the dot marks it: the words stay for a screen reader. */
 .mailbox-state.is-waiting {

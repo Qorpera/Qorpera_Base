@@ -521,7 +521,7 @@ export function mountApplication(
 		if (restoreFocus) frame.querySelector<HTMLElement>(".account-trigger")?.focus();
 	}
 	let filesShown: { owner: CompanyController; browser: CompanyFolderBrowser } | undefined;
-	let filesPending: { owner: CompanyController; path: string } | undefined;
+	let filesPending: { owner: CompanyController; path: string; emailed?: string } | undefined;
 	function filesSlug(controller: CompanyController): string {
 		return (
 			surfacesOf(controller)?.state.surfaces.find(
@@ -529,13 +529,13 @@ export function mountApplication(
 			)?.slug ?? "files"
 		);
 	}
-	function openInFiles(path: string): void {
+	function openInFiles(path: string, emailed?: string): void {
 		const controller = company;
 		if (!controller) return;
 		if (settings) closeSettings(false);
 		const shown = filesShown?.owner === controller ? filesShown.browser : undefined;
-		shown?.reveal(path);
-		filesPending = shown?.opened || surfacesDisabledOf(controller) ? undefined : { owner: controller, path };
+		shown?.reveal(path, emailed);
+		filesPending = shown?.opened || surfacesDisabledOf(controller) ? undefined : { owner: controller, path, emailed };
 		navigate({
 			name: "company",
 			profileId: controller.profile.profileId,
@@ -659,6 +659,11 @@ export function mountApplication(
 		const path = link?.dataset.folderPath;
 		if (path === undefined || event.defaultPrevented) return;
 		event.preventDefault();
+		const emailed = link?.dataset.folderVersion;
+		if (emailed !== undefined) {
+			openInFiles(path, emailed);
+			return;
+		}
 		const fromConversation = conversation !== undefined && main.contains(link);
 		if (fromConversation && conversation?.el.isConnected && sidePanel && /\.html?$/i.test(path)) {
 			openSide({ kind: "page", path });
@@ -3370,7 +3375,7 @@ export function mountApplication(
 						: "";
 				if (shown?.authority === authority) {
 					if (filesPending?.owner === controller) {
-						shown.browser.reveal(filesPending.path);
+						shown.browser.reveal(filesPending.path, filesPending.emailed);
 						filesPending = undefined;
 					}
 					return;
@@ -3414,7 +3419,7 @@ export function mountApplication(
 				);
 				shown = { browser, stop, authority };
 				filesShown = { owner: controller, browser };
-				if (filesPending?.owner === controller) browser.reveal(filesPending.path);
+				if (filesPending?.owner === controller) browser.reveal(filesPending.path, filesPending.emailed);
 				void browser.open().then(
 					() => {
 						if (filesPending?.owner === controller) filesPending = undefined;

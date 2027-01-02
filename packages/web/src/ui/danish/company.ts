@@ -7,6 +7,9 @@ export const COMPANY: Record<string, string> = {
 	// Company File on folder-v2: the read-only file browser and its history (app/views/company-folder.ts)
 	"A member": "Et medlem",
 	"An earlier version, from {when}.": "En tidligere version fra {when}.",
+	"The version in the email, from {when}.": "Versionen i mailen, fra {when}.",
+	"The version of {name} in the email is no longer in the company folder.":
+		"Versionen af {name} i mailen er ikke længere i virksomhedens mappe.",
 	Changed: "Ændret",
 	"Copied here": "Kopieret hertil",
 	Created: "Oprettet",

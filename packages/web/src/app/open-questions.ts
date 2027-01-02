@@ -207,9 +207,14 @@ export class OpenQuestions {
 		this.#answered.add(question.interactionId);
 	}
 
-	async answerApproval(approval: OpenApproval, answer: ActionReviewAnswer, ruleText?: string): Promise<void> {
+	async answerApproval(
+		approval: OpenApproval,
+		answer: ActionReviewAnswer,
+		ruleText?: string,
+		filesShown?: readonly string[],
+	): Promise<void> {
 		await chooseThreadAccount(this.#company, this.#accounts, approval.sessionId);
-		await this.#company.answerActionReview(approval.sessionId, approval.interactionId, answer, ruleText);
+		await this.#company.answerActionReview(approval.sessionId, approval.interactionId, answer, ruleText, filesShown);
 		this.#answered.add(approval.interactionId);
 	}
 

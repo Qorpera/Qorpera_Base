@@ -637,19 +637,25 @@ and receive files by mail, and a received attachment is fetched when an agent sa
   - Limits: 40 MiB an attachment, while the email's text is kept (7 days). Nothing is stored that no agent saved.
   - Reading: `company_read` reads text files. A PDF, an image or an office file opens on a computer
     (`computer_transfer`).
-- **Sent, only by a company without a folder** (none is left, see folder-v2 below). `send_mail` took `attachments`: up
-  to 10 company file paths the agent may read, at most 28 MiB in all (40 MB once encoded, the provider's limit). The database checks each through the Company File authority every file
-  tool uses (`qorpera_company_path_actor`, `qorpera_company_path_remember_read`), records each as it is when queued
-  (path, version, manifest, digest, size) and lists them on the receipt and the review card. A file name over 255
-  characters is refused. `mail-outbox` reads each
-  file's manifest and chunks from the company's objects in Storage, where the object gateway copies every object,
-  checks them against their digests, and sends them as the email's attachments. A file not in Storage yet is tried
-  again later. A claim takes due emails in order while their attachments come to 28 MiB, one email's worth, and the
-  sender turns each file into base64 as it reads it, so one call stays within an Edge Function's memory (256 MB) and
-  time.
-- **folder-v2.** Refused both ways (`0A000`) until the folder-v2 core adds mail attachments as a GC root (C1d). Every
-  company has a folder since 3 October 2026, so no email carries files, and since 20261001511000 `send_mail` no longer
-  offers them.
+- **Sent, on a member's yes** (`20261001512000_an_email_can_carry_files`). An agent's email to one recipient, without cc
+  and not from a Google address, takes `attachments`: 1 to 10 paths in the company folder, 10 MB (10485760 bytes)
+  together.
+  - What can go: a file the agent may read and the whole company sees (`company_shared`), never a link, a folder, the
+    vault or an agent's own instructions. Name and size are the stored version's, never the agent's words.
+  - The yes: `qorpera_prepare_mail_files` looks the versions up before a card is made, `qorpera_record_action_review`
+    looks them up again and stores them on the card, and always asks, whatever a rule or the reviewer says. No Always
+    allow is offered. `qorpera_answer_action_review` takes the yes only with `p_files_shown`, the versions the page drew,
+    in the card's order and equal to the stored ones; from a page that did not show them it is refused (55000), the
+    card stays open and the member is told to reload. The card's plain `details` name the files too. `qorpera_send_agent_mail` queues the email only with the id of that review, once, for the same
+    email and the same versions (42501, or 55000 when a file changed). A check on the outbox holds the same rule.
+  - The sender: `mail-outbox` reads each file by its version from the object gateway and checks every piece. Its token
+    opens `/v1/mail-objects/<company>/<sha256>` alone, and the gateway asks the database for each object
+    (`qorpera_mail_delivers_object`): only a file, or a piece of one, of an email that is being delivered at that moment
+    is given out. A file
+    erased before the email leaves fails the email with that reason (`qorpera_claim_company_mail`).
+  - Offered only while it can work: `mail-outbox` asks the gateway each minute whether it accepts its token and records
+    that (`qorpera_mail_file_sender`). When it has not for ten minutes, or sending is off, `send_mail` has no
+    `attachments` and the database refuses them (`0A000`). "Deploy (an email carries files)" below has the order.
 - **Saving went with snapshot-v1.** C-P4 removed `save_attachment` from the runtime. Legacy sweep D4
   (`20260930333000`) dropped its request (`qorpera_native_mail_attachment`, with its row in the native host's call
   list), the request's immediate call to the worker (`qorpera_mail_attachments_kick`) and its receipt. Legacy sweep D7
@@ -697,9 +703,10 @@ Interfaces session on 2 October for the Mailbox, `RUNTIME-INTERFACES.md` §4, so
     sender, `to`, `cc`, subject, text (cut to 16,000 characters while kept, `textCleared` after), the SPF, DKIM and
     DMARC results, `automated` and the attachments' descriptions. Sent ones have the agent (`staffAgent`) or, for an
     email a member sent themself, the member (`member`: `{userId, name?}`, the name theirs in the company now and
-    absent once they have left; 20260930716000), status, text while kept and the attached files. `waiting` lists the open send_mail cards that answer the thread, with their arguments;
+    absent once they have left; 20260930716000), status, text while kept and the attached files. `waiting` lists the open send_mail cards that answer the thread, with their arguments, and `attachments` as the card has them (`filename`, `path`, `size`, `version`; 20261001512000);
     the Mailbox's Send answers the card through the existing review answer.
-  - `qorpera_member_mail_waiting(environment)`: every open send_mail card, a new email without a thread too.
+  - `qorpera_member_mail_waiting(environment)`: every open send_mail card, a new email without a thread too. `files` is
+    how many files it carries (20261001512000): the Mailbox then offers no Send on the line, only where they are shown.
   - In both, a card the member may answer carries `sessionId` (20260930002660): its conversation
     (`qorpera_action_reviews.card_session_id`), where `qorpera_answer_action_review` answers it. It is given only when
     that call's checks of the member pass: the card waits for this member, or for owners and admins and the member is
@@ -821,6 +828,31 @@ role scheduled it. A job another role scheduled stays, as does the job when the 
 also drops the fetch table and the worker's functions. Then delete the function with
 `supabase functions delete mail-attachments`. Until then a call finds no claim to run and fails; nothing calls it once
 the job is gone.
+
+## Deploy (an email carries files)
+
+By name and in this order. Until the last step nothing changes for anybody: no agent is offered `attachments`.
+
+1. The web app that draws the files on the card is live. A page opened before that can say no to such an email, never yes.
+2. Apply `20261001512000_an_email_can_carry_files`. The live runtime and the live `mail-outbox` work with it unchanged.
+3. Release the runtime that asks `qorpera_mail_file_offer`.
+4. Deploy the Edge Function `mail-outbox` (`verify_jwt = false`, as before) and release the object gateway with
+   `/v1/mail-objects`. The sender takes no other gateway for one that gives files.
+5. Make one new token of 43 base64url characters, shared by the gateway and the sender and used nowhere else. The object
+   gateway takes it as `QORPERA_OBJECT_GATEWAY_INTERNAL_TOKEN` and refuses to start when it equals another of its
+   tokens. Restart the gateway.
+6. Give the Edge Functions `QORPERA_OBJECT_GATEWAY_URL`, the gateway's address as they reach it (https, or http on
+   loopback only), and then `QORPERA_OBJECT_GATEWAY_INTERNAL_TOKEN`, the same token. Both or neither: with a token and
+   no address, or with a token of another shape, `mail-outbox` does not start and no email leaves.
+7. Within two minutes `select seen_at from public.qorpera_mail_file_sender` is recent. When it stays empty, the sender
+   does not reach the gateway, the tokens differ, or the gateway does not reach the database; email without files is not touched by that.
+8. Acceptance: an agent in a test company sends a file to an address outside. The card shows its name, size and folder and
+   opens it; after the yes it arrives with the same digest. Then change the file between the yes and the send, and erase a
+   file before a queued email leaves: neither email goes out, and each says why.
+
+To stop it, take `QORPERA_OBJECT_GATEWAY_INTERNAL_TOKEN` from the Edge Functions. Ten minutes later no run is offered
+files. An email with files that is queued then leaves if the sender still finds them in Storage, and fails within a day
+if not; none goes out without its files.
 
 ## Deploy (I5a)
 

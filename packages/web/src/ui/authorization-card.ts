@@ -3,6 +3,7 @@ import type { JsonValue } from "../cloud/types.ts";
 import { foldLong } from "./card-fold.ts";
 import { stoppedCardNote } from "./card-notes.ts";
 import { badge, fmtTime, h, icon } from "./dom.ts";
+import { mailFileList } from "./mail-files.ts";
 import { renderPhoneCallReviewCard } from "./phone-call-cards.ts";
 import { phrase, t } from "./preferences.ts";
 
@@ -181,11 +182,13 @@ const EMAIL_TOOLS = new Set(["gmail_send_message", "gmail_send_draft"]);
  * every recipient and the whole text. The card's short facts (shortened to one line,
  * without Cc) are only the fallback when the call cannot be read. */
 function emailFields(card: ActionReviewCard): {
+	from?: string;
 	to: string;
 	cc: string;
 	bcc: string;
 	subject?: string;
 	body?: string;
+	reply: boolean;
 } {
 	let input: Record<string, unknown> = {};
 	try {
@@ -204,11 +207,13 @@ function emailFields(card: ActionReviewCard): {
 				: "";
 	const detail = (...keys: string[]) => card.details.find(([key]) => keys.includes(key))?.[1];
 	return {
+		...(typeof input.from === "string" ? { from: input.from } : {}),
 		to: list(input.to) || card.target || "",
 		cc: list(input.cc),
 		bcc: list(input.bcc),
 		subject: typeof input.subject === "string" ? input.subject : detail("subject"),
-		body: typeof input.body === "string" ? input.body : detail("body", "text"),
+		body: [input.body, input.text].find((text) => typeof text === "string") ?? detail("body", "text"),
+		reply: typeof input.inReplyTo === "string",
 	};
 }
 
@@ -278,7 +283,7 @@ export function renderActionReviewCard(
 	resolution: JsonValue | undefined,
 	options: {
 		/** Present only while this member may answer the card. */
-		answer?: (answer: ActionReviewAnswer, ruleText?: string) => void;
+		answer?: (answer: ActionReviewAnswer, ruleText?: string, filesShown?: readonly string[]) => void;
 		memberName: (userId: string) => string;
 		agentName?: string;
 		/** An earlier answer never reached the agent: the card is open again. */
@@ -426,10 +431,25 @@ export function renderActionReviewCard(
 	const deny = (label: string) =>
 		h("button", { type: "button", class: "btn", onclick: () => options.answer?.("deny") }, label);
 	const allow = (label: string, className: string) =>
-		h("button", { type: "button", class: className, onclick: () => options.answer?.("allow_once") }, label);
+		h(
+			"button",
+			{
+				type: "button",
+				class: className,
+				onclick: () =>
+					card.files
+						? options.answer?.(
+								"allow_once",
+								undefined,
+								card.files.map((file) => file.version),
+							)
+						: options.answer?.("allow_once"),
+			},
+			label,
+		);
 	// An email the agent wants to send is shown as the email card the thread already has for
 	// drafts, read-only: sending it is allowing it.
-	if (EMAIL_TOOLS.has(card.tool ?? "")) {
+	if (EMAIL_TOOLS.has(card.tool ?? "") || card.files) {
 		const email = emailFields(card);
 		const row = (label: string, value: string) =>
 			h(
@@ -457,10 +477,13 @@ export function renderActionReviewCard(
 			h(
 				"div",
 				{ class: "email-draft-panel" },
+				email.from ? row(t("From"), email.from) : null,
 				email.to ? row(t("To"), email.to) : null,
 				email.cc ? row(t("Cc"), email.cc) : null,
 				email.bcc ? row(t("Bcc"), email.bcc) : null,
 				email.subject ? row(t("Subject"), email.subject) : null,
+				email.reply ? h("p", { class: "review-email-reply" }, t("A reply to an email the company received")) : null,
+				card.files ? mailFileList(card.files) : null,
 				email.body ? h("div", { class: "review-email-body" }, email.body) : null,
 			),
 			reasons,

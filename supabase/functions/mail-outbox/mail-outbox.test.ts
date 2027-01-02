@@ -381,7 +381,7 @@ function companyFile(store: Map<string, Uint8Array>, bytes: Uint8Array, filename
 	}
 	const manifest = new TextEncoder().encode(
 		JSON.stringify({
-			schema: "qorpera.cloud-file-manifest/v1",
+			schema: "qorpera.cloud-file-manifest/v2",
 			fileSha256: sha(bytes),
 			bytes: bytes.length,
 			mediaType: "application/octet-stream",
@@ -448,7 +448,7 @@ describe("mail outbox attachments", () => {
 		badLenStore.set(sha(rawChunk), rawChunk);
 		const badLenManifest = new TextEncoder().encode(
 			JSON.stringify({
-				schema: "qorpera.cloud-file-manifest/v1",
+				schema: "qorpera.cloud-file-manifest/v2",
 				fileSha256: sha(rawChunk),
 				bytes: 9,
 				mediaType: "application/octet-stream",
@@ -469,7 +469,7 @@ describe("mail outbox attachments", () => {
 		wrongWholeStore.set(sha(rawChunk), rawChunk);
 		const wrongWholeManifest = new TextEncoder().encode(
 			JSON.stringify({
-				schema: "qorpera.cloud-file-manifest/v1",
+				schema: "qorpera.cloud-file-manifest/v2",
 				fileSha256: wrongWholeSha,
 				bytes: rawChunk.length,
 				mediaType: "application/octet-stream",
@@ -602,13 +602,13 @@ describe("mail outbox attachments", () => {
 			gatewayReader.get(COMPANY, digest),
 			(error: unknown) => error instanceof MailSendError && error.retryable && /connection reset/.test(error.message),
 		);
-		assert.equal(requests[0][0], `https://objects.internal.example/v1/internal-objects/${COMPANY}/${digest}`);
+		assert.equal(requests[0][0], `https://objects.internal.example/v1/mail-objects/${COMPANY}/${digest}`);
 		assert.deepEqual(requests[0][1].headers, { authorization: `Bearer ${validToken}` });
 		assert.equal(requests[0][1].redirect, "error");
 		assert.doesNotThrow(() => new ObjectGatewayReader("http://127.0.0.1:8080", validToken, fetcher));
 		assert.throws(() => new ObjectGatewayReader("http://objects.internal.example", validToken), /clean https origin/);
 		assert.throws(
-			() => new ObjectGatewayReader("https://objects.internal.example/v1/internal-objects", validToken),
+			() => new ObjectGatewayReader("https://objects.internal.example/v1/mail-objects", validToken),
 			/clean https origin/,
 		);
 		assert.throws(() => new ObjectGatewayReader("https://user:pass@objects.internal.example", validToken), /clean https origin/);
@@ -658,6 +658,94 @@ describe("mail outbox attachments", () => {
 			messageIds: 0,
 		});
 		assert.equal(sent.length, 1);
+	});
+
+	it("sends a file of the company folder, whatever its pieces measure, byte for byte", async () => {
+		const pieces = [new Uint8Array([1, 2, 3, 4, 5]), new Uint8Array([6, 7]), new Uint8Array([8, 9, 10, 11])];
+		const whole = Buffer.concat(pieces);
+		const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+		const manifest = (schema: string, extra: object = {}) =>
+			Buffer.from(
+				JSON.stringify({
+					schema,
+					fileSha256: sha(whole),
+					bytes: whole.length,
+					mediaType: "application/pdf",
+					executable: false,
+					chunks: pieces.map((piece) => ({ sha256: sha(piece), bytes: piece.length })),
+					...extra,
+				}),
+			);
+		const folder = manifest("qorpera.cloud-file-manifest/v2");
+		const old = manifest("qorpera.cloud-file-manifest/v1");
+		const other = manifest("qorpera.cloud-file-manifest/v2", { bytes: 12 });
+		const stored = new Map([folder, old, other, ...pieces].map((bytes) => [sha(bytes), new Uint8Array(bytes)]));
+		const objects: ObjectReader = { get: async (_company, sha256) => stored.get(sha256) ?? null };
+		const file = (bytes: Uint8Array) => ({
+			filename: "offer.pdf",
+			manifestSha256: sha(bytes),
+			fileSha256: sha(whole),
+			bytes: whole.length,
+		});
+		const { sent, sender } = recording();
+		const f = outbox(
+			[folder, old, other].map((bytes, n) => job(n + 1, { companyId: COMPANY, attachments: [file(bytes)] })),
+			sender,
+			objects,
+		);
+		assert.equal((await f.handle(post())).status, 200);
+		assert.equal(sent.length, 1);
+		const attachment = sent[0]![0].attachments![0]!;
+		assert.equal(attachment.filename, "offer.pdf");
+		assert.deepEqual(Buffer.from([attachment.content].flat().join(""), "base64"), whole);
+		assert.deepEqual(
+			f.calls.fail.map(([, , message, retryable]) => [message, retryable]),
+			[
+				["The attachment offer.pdf has an invalid manifest", false],
+				["The attachment offer.pdf has an invalid manifest", false],
+			],
+		);
+		stored.delete(sha(pieces[1]!));
+		const gone = outbox([job(4, { companyId: COMPANY, attachments: [file(folder)] })], sender, objects);
+		await gone.handle(post());
+		assert.equal(sent.length, 1, "nothing goes out without its file");
+		assert.deepEqual(gone.calls.fail[0]!.slice(2), ["The attachment offer.pdf is not in storage yet", true]);
+	});
+
+	it("says that files can be read only when the gateway accepts its token", async () => {
+		const said = async (objects: ObjectReader | undefined, broken = false) => {
+			let count = 0;
+			const { sender } = recording();
+			const f = outbox([], sender, objects);
+			f.store.filesReadable = async () => {
+				count += 1;
+				if (broken) throw new Error("down");
+			};
+			assert.equal((await f.handle(post())).status, 200);
+			return count;
+		};
+		const gateway = (status: number, body: unknown) =>
+			new ObjectGatewayReader(
+				"https://objects.internal.example",
+				"B".repeat(43),
+				(async (url: string, init: RequestInit) => {
+					assert.match(url, /\/v1\/mail-objects\/0{8}-0{4}-40{3}-80{3}-0{12}\/0{64}$/);
+					assert.deepEqual(init.headers, { authorization: `Bearer ${"B".repeat(43)}` });
+					return typeof body === "string" ? new Response(body, { status }) : Response.json(body, { status });
+				}) as unknown as typeof fetch,
+			);
+		assert.equal(await said(gateway(404, { error: "Object not found" })), 1);
+		assert.equal(await said(gateway(404, { error: "Object not found" }), true), 1);
+		for (const [status, body] of [
+			[404, { error: "Not found" }],
+			[401, { error: "Unauthorized" }],
+			[200, { error: "Object not found" }],
+			[404, "<html>not here</html>"],
+			[503, { error: "Unavailable" }],
+		] as const)
+			assert.equal(await said(gateway(status, body)), 0, `${status} ${JSON.stringify(body)}`);
+		assert.equal(await said(new StorageObjectReader("https://project.example.test", KEY)), 0);
+		assert.equal(await said(undefined), 0);
 	});
 
 	it("StorageObjectReader rejects oversized responses and handleMailOutbox stops when budgetMs elapses", async () => {

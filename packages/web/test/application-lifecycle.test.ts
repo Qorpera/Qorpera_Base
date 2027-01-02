@@ -9,6 +9,7 @@ import { AuthController } from "../src/app/auth.ts";
 import { CompanyController, siteServed } from "../src/app/company.ts";
 import { takeWantedDataList } from "../src/app/data-page.ts";
 import { tellAgent } from "../src/app/tell-agent.ts";
+import { CompanyFolderBrowser } from "../src/app/views/company-folder.ts";
 import { HubController, renderHub } from "../src/app/views/hub.ts";
 import { pageNoteCard } from "../src/app/views/page-note.ts";
 import { renderRail } from "../src/app/views/shell.ts";
@@ -21,6 +22,7 @@ import type { HostedProfile, HostedStaffAgent } from "../src/cloud/types.ts";
 import conversationCss from "../src/styles/conversation.css?raw";
 import surfaceRailCss from "../src/styles/surface-rail.css?raw";
 import { h, linkHref } from "../src/ui/dom.ts";
+import { mailFileList } from "../src/ui/mail-files.ts";
 import { appCard, markdown } from "../src/ui/markdown.ts";
 import { PAGE_READY } from "../src/ui/page-frame.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
@@ -1133,6 +1135,22 @@ describe("account and route ownership", () => {
 		expect(f.root.querySelector("main")?.textContent).toContain("This company is not available to your account.");
 		expect(f.root.querySelector(".frame")?.classList.contains("navigation-open")).toBe(false);
 		expect(f.root.querySelector<HTMLElement>("main")?.inert).toBe(false);
+	});
+
+	it("opens the version of a file that an email carries, never the page as the folder has it now", async () => {
+		const reveal = vi.spyOn(CompanyFolderBrowser.prototype, "reveal").mockImplementation(() => undefined);
+		vi.spyOn(CompanyFolderBrowser.prototype, "open").mockResolvedValue(undefined);
+		surfacesOn();
+		const f = mounted(`#/c/${profileA.profileId}/chat/${session.sessionId}`);
+		await draw();
+		const thread = f.root.querySelector("main .thread")!;
+		thread.append(mailFileList([{ filename: "offer.html", path: "sales/offer.html", size: 9, version: id(5) }]));
+		thread.querySelector<HTMLButtonElement>(".mail-file-row")!.click();
+		await draw();
+		await draw();
+		expect(location.hash).toBe(`#/c/${profileA.profileId}/s/files`);
+		expect(reveal).toHaveBeenCalled();
+		for (const call of reveal.mock.calls) expect(call).toEqual(["sales/offer.html", id(5)]);
 	});
 
 	it("opens Company File links on the Files page, and draws the folder again when the member's role changes", async () => {

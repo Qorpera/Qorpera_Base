@@ -698,14 +698,29 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		binding: CloudNativeToolBinding,
 		signal: AbortSignal,
 	): Promise<{ readonly place: boolean; readonly read: boolean }> {
+		const answer = await this.#queryOffer("qorpera_phone_call_tools", "qorpera.phone-call-tools/v1", binding, signal);
+		return answer ? { place: answer.place === true, read: answer.read === true } : { place: false, read: true };
+	}
+
+	async #queryMailFiles(binding: CloudNativeToolBinding, signal: AbortSignal): Promise<boolean> {
+		const answer = await this.#queryOffer("qorpera_mail_file_offer", "qorpera.mail-file-offer/v1", binding, signal);
+		return answer?.offered === true;
+	}
+
+	async #queryOffer(
+		method: "qorpera_phone_call_tools" | "qorpera_mail_file_offer",
+		schema: string,
+		binding: CloudNativeToolBinding,
+		signal: AbortSignal,
+	): Promise<Readonly<Record<string, unknown>> | undefined> {
 		const ask = async () => {
 			const answer = await cloudToolRequest(
-				(requestSignal) => this.#paths.call("qorpera_phone_call_tools", { p_binding: binding }, requestSignal),
+				(requestSignal) => this.#paths.call(method, { p_binding: binding }, requestSignal),
 				signal,
 			);
-			const { schema, place, read } = (answer ?? {}) as Record<string, unknown>;
-			if (schema !== "qorpera.phone-call-tools/v1") throw new Error("Phone tools answer differs");
-			return { place: place === true, read: read === true };
+			const fields = (answer ?? {}) as Record<string, unknown>;
+			if (fields.schema !== schema) throw new Error("Tool offer differs");
+			return fields;
 		};
 		try {
 			return await ask().catch((error: unknown) => {
@@ -713,7 +728,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				return ask();
 			});
 		} catch {
-			return { place: false, read: true };
+			return undefined;
 		}
 	}
 
@@ -1175,10 +1190,11 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				wake.source.kind === "surface-escalation" && wake.payload.reason === "verification_requested";
 			let reviewSettled = false;
 			const machinesRequest = reviewing ? Promise.resolve(false) : this.#queryMachinesAvailable(signal);
-			const phoneToolsRequest =
-				reviewing || cloudWorkerToolFilter(wake).isWorker
-					? Promise.resolve({ place: false, read: false })
-					: this.#queryPhoneTools(binding, signal);
+			const acts = !reviewing && !cloudWorkerToolFilter(wake).isWorker;
+			const phoneToolsRequest = acts
+				? this.#queryPhoneTools(binding, signal)
+				: Promise.resolve({ place: false, read: false });
+			const mailFilesRequest = acts ? this.#queryMailFiles(binding, signal) : Promise.resolve(false);
 			const homeRequest =
 				isGeminiRun || isClaudeRun || reviewing
 					? Promise.resolve(undefined)
@@ -1378,6 +1394,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			prefetchedLog.catch(() => undefined);
 			const machinesAvailable = await machinesRequest;
 			const phoneTools = await phoneToolsRequest;
+			const mailFiles = await mailFilesRequest;
 			let home: CloudCompanyHome | undefined;
 			if (!isGeminiRun && !isClaudeRun) {
 				stage = "codex-home";
@@ -1959,7 +1976,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 														),
 													]
 												: []),
-											...cloudEventTools(binding, identity, this.#paths, folder.client),
+											...cloudEventTools(binding, identity, this.#paths, folder.client, { mailFiles }),
 											...cloudPhoneTools(binding, identity, this.#paths).filter((tool) =>
 												tool.name === "place_phone_call" ? phoneTools.place : phoneTools.read,
 											),

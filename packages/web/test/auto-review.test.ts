@@ -464,6 +464,13 @@ describe("the rules client", () => {
 			p_sponsor_binding_id: id(81),
 			p_sponsor_version: 2,
 		});
+		await api.answerActionReview(id(700), id(704), "allow_once", undefined, undefined, [id(1), id(2)]);
+		expect(rpc).toHaveBeenLastCalledWith("qorpera_answer_action_review", {
+			p_review_id: id(700),
+			p_client_input_id: id(704),
+			p_answer: "allow_once",
+			p_files_shown: [id(1), id(2)],
+		});
 	});
 });
 

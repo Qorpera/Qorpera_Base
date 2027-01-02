@@ -189,6 +189,17 @@ export class SupabaseObjectAuthority
 		);
 	}
 
+	async mailDeliversObject(companyId: string, sha256: string): Promise<boolean> {
+		return (
+			(await this.#rpc(
+				"qorpera_mail_delivers_object",
+				{ p_profile_id: companyId, p_sha256: sha256 },
+				undefined,
+				this.#secretKey,
+			)) === true
+		);
+	}
+
 	async proveNativeBinding(binding: Record<string, unknown>, holder: string): Promise<void> {
 		if (
 			(await this.#rpc(

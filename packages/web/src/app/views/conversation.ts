@@ -1635,10 +1635,15 @@ export class ConversationView {
 	}
 
 	/** Record an answer to an approval card of an agent's action; the card shows it at once. */
-	async #answerActionReview(reviewId: string, answer: ActionReviewAnswer, ruleText?: string): Promise<void> {
+	async #answerActionReview(
+		reviewId: string,
+		answer: ActionReviewAnswer,
+		ruleText?: string,
+		filesShown?: readonly string[],
+	): Promise<void> {
 		this.#focusReview = reviewId.toLowerCase();
 		try {
-			await this.#company.answerActionReview(this.#sessionId, reviewId, answer, ruleText);
+			await this.#company.answerActionReview(this.#sessionId, reviewId, answer, ruleText, filesShown);
 			this.#reviewDrafts.delete(reviewId.toLowerCase());
 		} catch {
 			// The controller keeps the reason in the conversation state; a refused
@@ -3716,7 +3721,8 @@ export class ConversationView {
 							draft: this.#reviewDrafts.get(review.reviewId),
 							onDraft: (draft) => this.#reviewDrafts.set(review.reviewId, draft),
 							answer: answers
-								? (answer, ruleText) => void this.#answerActionReview(item.id, answer, ruleText)
+								? (answer, ruleText, filesShown) =>
+										void this.#answerActionReview(item.id, answer, ruleText, filesShown)
 								: undefined,
 							memberName: (userId) => this.#company.memberName(userId),
 							agentName,

@@ -104,6 +104,10 @@ function store(secretKey: string): MailOutboxStore {
 			});
 			if (error) throw new Error("The unsubscribe lease could not be released");
 		},
+		async filesReadable() {
+			const { error } = await client.rpc("qorpera_record_mail_file_sender", {});
+			if (error) throw new Error("That files can be read could not be recorded");
+		},
 	};
 }
 

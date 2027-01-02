@@ -33,7 +33,7 @@ insert into api_function_allowlist(signature, anon, authenticated, reason) value
 	('public.qorpera_add_pending_spectators(uuid,text[])', false, true, 'member: auth.uid() + owner or admin of the company; adds emails to its pending spectators only (20260930794000)'),
 	('public.qorpera_administratively_dispose_office_reset_delete(text,bigint,bigint,bigint,bigint)', false, true, 'internal: session_user = postgres (operator only)'),
 	('public.qorpera_agent_thread(uuid,uuid)', false, true, 'member: auth.uid() + membership/ownership'),
-	('public.qorpera_answer_action_review(uuid,uuid,text,text,uuid,bigint)', false, true, 'member: auth.uid() + membership/ownership'),
+	('public.qorpera_answer_action_review(uuid,uuid,text,text,uuid,bigint,uuid[])', false, true, 'member: auth.uid() + membership/ownership; a yes to an email with files names the versions the page showed (20261001512000)'),
 	('public.qorpera_answer_coding_session(uuid,text,uuid)', false, true, 'member: auth.uid() + membership/ownership'),
 	('public.qorpera_answer_interaction(uuid,uuid,uuid,text,jsonb,uuid,bigint)', false, true, 'member: auth.uid() + membership/ownership'),
 	('public.qorpera_answer_surface_automation_offer(uuid,boolean)', false, true, 'member: qorpera_assert_surface_member(company, false); only the member offered answers, its owner or the offerer only takes it back (20260930868000)'),

@@ -352,6 +352,7 @@ async function fixture(
 	/** The kernel's answer to whether any node can serve machines (an Error: the call fails). */
 	let machinesAnswer: unknown = true;
 	const phoneAnswers: unknown[] = [];
+	const mailFileAnswers: unknown[] = [];
 	/** SQL's answer to whether the run has a home (an Error: the call fails); none: SQL's own "no home". */
 	let homeAnswer: unknown = { schema: "qorpera.company-home/v1", available: false };
 	const folderReads: string[] = [];
@@ -404,6 +405,12 @@ async function fixture(
 				const answer = phoneAnswers.shift() ?? { place: true, read: true };
 				if (answer instanceof Error) throw answer;
 				return { schema: "qorpera.phone-call-tools/v1", ...answer };
+			}
+			if (method === "qorpera_mail_file_offer") {
+				expect(args).toEqual({ p_binding: f.binding });
+				const answer = mailFileAnswers.shift() ?? false;
+				if (answer instanceof Error) throw answer;
+				return { schema: "qorpera.mail-file-offer/v1", offered: answer };
 			}
 			if (method === "qorpera_company_home_available") {
 				expect(args).toEqual({ p_binding: f.binding });
@@ -850,6 +857,7 @@ async function fixture(
 			homeAnswer = value;
 		},
 		phoneAnswers,
+		mailFileAnswers,
 		/** What reached the native host's entry points, in order (with `wiring.dispatch`). */
 		entryCalls,
 		/** A test's own answer for a call at the entry point, as PostgREST would give it. */
@@ -3742,6 +3750,30 @@ it("offers placing a call only when one can be placed, and reading one where the
 		expect([names.includes("place_phone_call"), names.includes("read_phone_call")]).toEqual([place, read]);
 		expect(evidence.includes("# Phone calls")).toBe(place);
 		expect(f.pathCall.mock.calls.filter(([method]) => method === "qorpera_phone_call_tools")).toHaveLength(asked);
+		await rm(f.identityRoot, { recursive: true, force: true });
+		await rm(f.companyRoot, { recursive: true, force: true });
+	}
+});
+
+it("offers files on an email only when the database says that they can go", async () => {
+	const lost = () => new CloudRuntimeDiagnosticError("transport_unavailable", "lost");
+	for (const [answers, offered, asked] of [
+		[[true], true, 1],
+		[[false], false, 1],
+		[[lost(), true], true, 2],
+		[[lost(), lost()], false, 2],
+		[[new CloudControlRpcRefused("55000", "no")], false, 1],
+	] as const) {
+		const f = await fixture("company-describe-mail");
+		f.mailFileAnswers.push(...answers);
+		await f.runtime.execute(f.request, f.identityRoot, new AbortController().signal);
+		const evidence = JSON.parse(await readFile(f.evidence, "utf8"));
+		const described = JSON.parse(evidence.outputs[0].output).content.text as string;
+		expect(described.startsWith("send_mail\n")).toBe(true);
+		expect(described.includes("Every email with files waits for a member's yes")).toBe(offered);
+		expect(described.includes('"attachments"')).toBe(offered);
+		expect(described.includes("An email carries no files")).toBe(!offered);
+		expect(f.pathCall.mock.calls.filter(([method]) => method === "qorpera_mail_file_offer")).toHaveLength(asked);
 		await rm(f.identityRoot, { recursive: true, force: true });
 		await rm(f.companyRoot, { recursive: true, force: true });
 	}

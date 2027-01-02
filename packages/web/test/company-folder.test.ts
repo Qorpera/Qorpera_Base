@@ -1127,6 +1127,86 @@ describe("a folder-v2 company's Company File", () => {
 		expect(host.querySelector(".storage-title")?.textContent).toBe("Documents");
 	});
 
+	it("opens the very version an email carries, from an older page of its history, or says that it is gone", async () => {
+		const { fake, host, browser } = await opened();
+		const version = (n: number, text: string | null): CloudMemberFolderPathHistory["items"][number] => ({
+			version: id(n),
+			seq: n,
+			op: text === null ? "delete" : "write",
+			kind: "file",
+			path: "sales/offer.txt",
+			at,
+			by: { kind: "agent", staffAgentId: agent },
+			from: null,
+			to: null,
+			file: text === null ? null : file(text),
+			target: null,
+		});
+		fake.client.pathHistory.mockImplementation(async (_path: string, before?: string | null) =>
+			before === id(212)
+				? { asOfSeq: 4, items: [version(211, "the version in the email")], next: null }
+				: { asOfSeq: 4, items: [version(213, "changed since"), version(212, null)], next: id(212) },
+		);
+		browser.reveal("sales/offer.txt", id(211));
+		await settle();
+		expect(fake.client.pathHistory.mock.calls.map((call) => call.slice(0, 2))).toEqual([
+			["sales/offer.txt", null],
+			["sales/offer.txt", id(212)],
+		]);
+		expect(fake.client.read).not.toHaveBeenCalledWith("sales/offer.txt", expect.anything());
+		expect(host.querySelector(".files-preview-head h2")?.textContent).toBe("offer.txt");
+		expect(host.querySelector(".files-text")?.textContent).toBe("the version in the email");
+		expect(visibleText(host.querySelector(".files-note"))).toMatch(/^The version in the email, from /);
+		await click(action(host, "Download"));
+		expect(fake.client.readFilePieces.mock.calls.at(-1)?.[0]).toEqual(file("the version in the email"));
+		for (const gone of [id(210), id(212)]) {
+			browser.reveal("sales/offer.txt", gone);
+			await settle();
+			expect(status(host)).toBe("The version of offer.txt in the email is no longer in the company folder.");
+			expect(viewerOpen(host)).toBe(false);
+		}
+	});
+
+	it("shows an earlier version of a page as it was, not as the folder has it now", async () => {
+		const { fake, host, browser } = await opened();
+		fake.contents.set("page.html", "<p>Now</p>");
+		fake.client.pathHistory.mockResolvedValue({
+			asOfSeq: 4,
+			items: [
+				{
+					version: id(201),
+					seq: 2,
+					op: "write",
+					kind: "file",
+					path: "page.html",
+					at,
+					by: { kind: "platform" },
+					from: null,
+					to: null,
+					file: file("<p>Then</p>"),
+					target: null,
+				},
+			],
+			next: null,
+		});
+		browser.reveal("page.html", id(201));
+		await settle();
+		const handed = async (frame: HTMLIFrameElement) => {
+			const send = vi.spyOn(frame.contentWindow!, "postMessage");
+			ready(frame);
+			frame.dispatchEvent(new Event("load"));
+			await settle();
+			return (send.mock.calls[0]?.[0] as { html: string } | undefined)?.html;
+		};
+		const small = await handed(host.querySelector<HTMLIFrameElement>("iframe.files-page-frame")!);
+		expect(small).toContain("Then");
+		expect(small).not.toContain("Now");
+		await click(host.querySelector('.files-preview-head [aria-label="Show page.html large"]'));
+		const large = await handed(document.querySelector<HTMLIFrameElement>("dialog iframe.page-preview-frame")!);
+		expect(large).toContain("Then");
+		expect(large).not.toContain("Now");
+	});
+
 	it("opens a folder link in a document it shows, here", async () => {
 		const { fake, host } = await opened();
 		fake.contents.set(

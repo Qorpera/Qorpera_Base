@@ -3541,6 +3541,7 @@ export class CompanyController {
 		reviewId: string,
 		answer: ActionReviewAnswer,
 		ruleText?: string,
+		filesShown?: readonly string[],
 	): Promise<void> {
 		const store = this.conversation(sessionId);
 		const key = reviewId.toLowerCase();
@@ -3559,7 +3560,14 @@ export class CompanyController {
 			async () => {
 				const selected = cardPayer(this.conversation(sessionId).get());
 				return this.#payCard(sessionId, selected && payerChoice(selected), (payer) =>
-					this.#api.answerActionReview(reviewId, crypto.randomUUID(), answer, ruleText, payer),
+					this.#api.answerActionReview(
+						reviewId,
+						crypto.randomUUID(),
+						answer,
+						ruleText,
+						payer,
+						...(filesShown ? ([filesShown] as const) : []),
+					),
 				).catch((error: unknown) => {
 					if (error instanceof CloudRpcError && error.missing)
 						throw new Error(t("Approvals are not available here yet. Reply in a message instead."));

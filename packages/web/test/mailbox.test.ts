@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vite
 import { CompanyController } from "../src/app/company.ts";
 import { CompanyMail } from "../src/app/company-mail.ts";
 import { disposeMailbox, isMailDraftEmpty, type MailboxManage, renderMailbox } from "../src/app/views/mailbox.ts";
+import { CloudRpcError } from "../src/cloud/client.ts";
 import type { EventHook } from "../src/cloud/event-hooks.ts";
 import {
 	type WebRoutine,
@@ -366,6 +367,64 @@ describe("the Inbox", () => {
 		await vi.waitFor(() => expect(main.querySelector(".mailbox-section")).toBeNull());
 		expect(lines(main)).toHaveLength(1);
 		expect(lines(main)[0]!.classList.contains("is-waiting")).toBe(false);
+	});
+
+	it("sends no email with files from its line, where nobody sees them", async () => {
+		const { main, f } = await mailbox((mail) => {
+			mail.threads = [summary(1, { state: "waiting" })];
+			mail.waiting = [
+				waitingItem(id(901), { files: 2 }),
+				waitingItem(id(902), { files: 1, thread: null, to: ["new@outside.example"], subject: "Hello" }),
+				waitingItem(id(903), { files: 1, thread: null, staffAgent: null }),
+			];
+			mail.reads[thread(1)] = {
+				thread: thread(1),
+				address: ADDRESS.address,
+				messages: [received(3)],
+				more: false,
+				waiting: [
+					waitingSend(id(901), {
+						attachments: [
+							{ filename: "offer.pdf", path: "sales/offer.pdf", size: 2048, version: id(5) },
+							{ filename: "prices.pdf.exe", path: "sales/prices.pdf.exe", size: 9, version: id(6) },
+						],
+					}),
+				],
+			};
+		});
+		await vi.waitFor(() => expect(lines(main).length).toBeGreaterThan(2));
+		const [inThread, fresh, nobody] = lines(main);
+		expect(texts(inThread!, ".mailbox-state.is-files")).toEqual(["2 files"]);
+		expect(texts(fresh!, ".mailbox-state.is-files")).toEqual(["1 file"]);
+		expect(texts(inThread!, ".mailbox-actions > *")).toEqual(["Don't send", "See files"]);
+		expect(texts(fresh!, ".mailbox-actions > *")).toEqual(["Don't send", "See files"]);
+		expect(fresh!.querySelector(".mailbox-actions a")?.getAttribute("data-href")).toMatch(
+			new RegExp(`/staff/${ada.id}$`),
+		);
+		expect(texts(nobody!, ".mailbox-actions > *")).toEqual(["Don't send"]);
+		inThread!.querySelector<HTMLButtonElement>(".mailbox-actions .is-send")!.click();
+		await vi.waitFor(() => expect(main.querySelector(".mailbox-draft")).not.toBeNull());
+		const draft = main.querySelector<HTMLElement>(".mailbox-draft")!;
+		expect(texts(draft, ".mail-file-name")).toEqual(["offer.pdf", "prices.pdf.exe"]);
+		expect(texts(draft, ".mail-file-facts")).toEqual(["PDF · 2.0 KB · sales", "EXE · 9 B · sales"]);
+		expect(texts(draft, ".mail-file-warning")).toHaveLength(1);
+		expect(draft.querySelector<HTMLElement>("[data-folder-path]")?.dataset.folderVersion).toBe(id(5));
+		expect(texts(draft, ".mailbox-draft-actions button")).toEqual(["Send", "Don't send"]);
+		const answer = vi
+			.spyOn(f.api, "answerActionReview")
+			.mockRejectedValue(
+				new CloudRpcError("qorpera_answer_action_review", { code: "55000", message: "Look again." }, 400),
+			);
+		button(draft, "Send")!.click();
+		await vi.waitFor(() =>
+			expect(main.querySelector(".mailbox-draft .mailbox-error")?.textContent).toBe("Look again."),
+		);
+		expect(answer.mock.calls[0]!.slice(2)).toEqual([
+			"allow_once",
+			undefined,
+			{ sponsorBindingId: id(881), sponsorVersion: 1 },
+			[id(5), id(6)],
+		]);
 	});
 
 	it("says which address nobody answers, and gives it to an agent there", async () => {

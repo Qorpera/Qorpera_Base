@@ -1,3 +1,4 @@
+import { isUuid } from "@qorpera/contracts";
 import type { Cloud } from "./client.ts";
 import type { HostedConnectorConnection } from "./connectors.ts";
 import {
@@ -196,6 +197,8 @@ export interface MailThreadPage {
 export interface MailAttachment {
 	readonly filename: string;
 	readonly size?: number;
+	readonly path?: string;
+	readonly version?: string;
 }
 
 interface MailMessageBase {
@@ -308,6 +311,7 @@ export interface MailWaitingItem {
 	readonly subject?: string;
 	/** The start of the text the agent wants to send, on one line. Absent before migration 20260930522000. */
 	readonly snippet?: string;
+	readonly files?: number;
 	readonly createdAt: string;
 }
 
@@ -380,7 +384,13 @@ function attachments(value: unknown): MailAttachment[] {
 		if (!filename) return [];
 		const size =
 			Number.isSafeInteger(fields.size) && (fields.size as number) >= 0 ? (fields.size as number) : undefined;
-		return [{ filename, ...(size === undefined ? {} : { size }) }];
+		return [
+			{
+				filename,
+				...(size === undefined ? {} : { size }),
+				...(path && isUuid(fields.version) ? { path, version: fields.version } : {}),
+			},
+		];
 	});
 }
 
@@ -601,6 +611,7 @@ function parseWaitingItem(value: unknown): MailWaitingItem {
 		cc: recipients(item.cc),
 		...optional("subject", shownText(item.subject, 2048)),
 		...optional("snippet", shownText(item.snippet, 200)),
+		...(absent(item.files) ? {} : { files: count(item.files, "mail waiting files") }),
 		createdAt: timestamp(item.createdAt, "mail waiting time"),
 	};
 }

@@ -516,7 +516,19 @@
 /* An email to approve wears the thread's email card (email-draft-card.ts), read-only. */
 .review-email { overflow-wrap: anywhere; }
 .review-email .review-email-body { padding: 13px 16px; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
+.review-email .review-email-reply { margin: 0 16px; padding: 10px 0 0; color: var(--text-muted); font-size: 13px; line-height: 1.5; }
+.review-email .mail-files { padding: 10px 16px; border-bottom: 1px solid var(--border-strong); }
 .review-email .review-why { margin: 10px 2px 0; }
+.mail-files { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.mail-file { display: grid; gap: 4px; min-width: 0; }
+.mail-file-row { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: center; gap: 1px 10px; box-sizing: border-box; width: 100%; min-height: 44px; padding: 7px 12px; border: 1px solid var(--border-strong); border-radius: 10px; background: transparent; color: var(--text); font: inherit; font-size: 14px; line-height: 1.4; text-align: left; cursor: default; }
+button.mail-file-row:hover { background: var(--hover); }
+.mail-file-row > .icon { grid-row: 1 / span 2; width: 20px; height: 20px; color: var(--text-muted); }
+.mail-file-name { grid-column: 2; min-width: 0; font-weight: 600; overflow-wrap: anywhere; unicode-bidi: isolate; }
+.mail-file-facts { grid-column: 2; min-width: 0; color: var(--text-muted); font-size: 12.5px; overflow-wrap: anywhere; unicode-bidi: isolate; }
+.mail-file-open { grid-area: 1 / 3 / span 2; color: var(--text); font-size: 13px; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+.mail-file-hidden { padding: 0 3px; white-space: nowrap; border-radius: 4px; background: var(--warning-soft); color: var(--text); font: 600 12px/1.4 var(--font-mono); }
+.mail-file-warning { margin: 0; padding: 6px 12px; border-radius: 8px; background: var(--warning-soft); color: var(--text); font-size: 13px; line-height: 1.45; }
 .review-email .review-waiting, .review-email .review-failed, .review-email .review-stopped { margin-inline: 2px; }
 .review-email .email-draft-actions .review-always-open { margin-left: auto; background: transparent; color: var(--text-muted); font-size: 13px; }
 .action-review-card.is-folded { display: flex; align-items: flex-start; gap: 8px; width: auto; padding: 4px 2px; border-color: transparent; background: none; }
@@ -1728,6 +1740,8 @@ dialog.surface-dialog.image-viewer-dialog[open] { animation: image-viewer-in var
 	.email-draft-heading h3 { font-size: 17px; }
 	.email-draft-status { font-size: 12px; }
 	.email-draft-row { margin-inline: 12px; }
+	.review-email .mail-files, .review-email .review-email-body { padding-inline: 12px; }
+	.review-email .review-email-reply { margin-inline: 12px; }
 	.email-draft-card .email-draft-body { padding-inline: 12px; }
 	.email-draft-actions { gap: 7px; }
 	.email-draft-actions .btn { font-size: 14px; }

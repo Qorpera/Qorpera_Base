@@ -1,3 +1,4 @@
+import { isUuid } from "@qorpera/contracts";
 import type { Cloud } from "./client.ts";
 import { array, boundedInteger, CloudShapeError, cloudRecord, cloudUuid, timestamp } from "./parse.ts";
 import type { JsonValue } from "./types.ts";
@@ -95,6 +96,32 @@ export function createWebReviewRules(cloud: Pick<Cloud, "rpc">, profileId: strin
 export const ACTION_REVIEW_SCHEMA = "qorpera.action-review/v1";
 export type ActionReviewAnswer = "allow_once" | "always_allow" | "deny";
 
+export interface MailFile {
+	readonly filename: string;
+	readonly path: string;
+	readonly size: number;
+	readonly version: string;
+}
+
+function mailFiles(value: JsonValue): MailFile[] | undefined {
+	if (!Array.isArray(value) || !value.length) return undefined;
+	const files = value.flatMap((item): MailFile[] => {
+		if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+		const { filename, path, size, version } = item;
+		return typeof filename === "string" &&
+			filename &&
+			typeof path === "string" &&
+			path &&
+			typeof size === "number" &&
+			Number.isSafeInteger(size) &&
+			size >= 0 &&
+			isUuid(version)
+			? [{ filename, path, size, version }]
+			: [];
+	});
+	return files.length === value.length ? files : undefined;
+}
+
 export interface ActionReviewCard {
 	reviewId: string;
 	title: string;
@@ -103,6 +130,7 @@ export interface ActionReviewCard {
 	details: Array<[string, string]>;
 	tool?: string;
 	arguments?: string;
+	files?: readonly MailFile[];
 	builtIn: string;
 	rules: Array<{ id: string; scope: ReviewRuleScope; when: string; outcome: ReviewRuleOutcome }>;
 	approverScope: "member" | "owners_admins";
@@ -135,6 +163,8 @@ export function actionReviewCard(data: Record<string, JsonValue>): ActionReviewC
 					: [];
 			})
 		: [];
+	const files = data.files === undefined ? undefined : mailFiles(data.files);
+	if (data.files !== undefined && !files) return undefined;
 	return {
 		reviewId: data.reviewId.toLowerCase(),
 		title: optional(data.title) ?? "",
@@ -143,6 +173,7 @@ export function actionReviewCard(data: Record<string, JsonValue>): ActionReviewC
 		details,
 		tool: optional(data.tool),
 		arguments: optional(data.arguments),
+		...(files ? { files } : {}),
 		builtIn: optional(data.builtIn) ?? "none",
 		rules,
 		approverScope: data.approverScope,
