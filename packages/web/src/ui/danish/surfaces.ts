@@ -1496,7 +1496,6 @@ export const SURFACES: Record<string, string> = {
 	"Shows {count} changes together: {titles}": "Viser {count} ændringer sammen: {titles}",
 	"{count} more": "{count} mere",
 	"Confirm: publish {count} changes": "Bekræft: udgiv {count} ændringer",
-	"It builds on another change. Switch on {titles} too.": "Den bygger på en anden ændring. Slå også {titles} til.",
 	"Switch a change on to see it.": "Slå en ændring til for at se den.",
 	"Being built, it takes a few minutes. Until then you see the page as it is now.":
 		"Bygges, det tager et par minutter. Indtil da ser du siden, som den er nu.",
@@ -1512,4 +1511,9 @@ export const SURFACES: Record<string, string> = {
 	"Another agent looked and did not see the same: {words}": "En anden agent så efter og så ikke det samme: {words}",
 	"What another agent saw: {words}": "Det så en anden agent: {words}",
 	"Another agent looked and did not see the same.": "En anden agent så efter og så ikke det samme.",
+	"It builds on another change.": "Den bygger på en anden ændring.",
+	"Switch on {titles} too.": "Slå også {titles} til.",
+	"Pick a version of {titles} first.": "Vælg først en udgave af {titles}.",
+	"It can be seen once {titles} is finished.": "Den kan ses, når {titles} er færdig.",
+	"{titles} has to be fixed first.": "{titles} skal rettes først.",
 };
