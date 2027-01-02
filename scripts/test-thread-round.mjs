@@ -29,6 +29,51 @@ begin
 	return v_checked;
 end $$;`;
 
+const LEASE_TOKEN = "a-job-of-the-played-round-and-of-no-other-0";
+// WHY: the fixture knows only the hash of a job's lease token, so the job gets one that is known here. The call itself is the host's: as anon, through the one function that looks whether it is listed.
+const HOST_STEPS = `create function pg_temp.tr_host(p_entry text, p_body jsonb) returns jsonb language plpgsql as $$
+declare v jsonb;
+begin
+	update public.qorpera_runner_jobs set lease_token_sha256 = encode(extensions.digest(convert_to(p_body ->> 'p_job_lease_token', 'utf8'), 'sha256'), 'hex') where id = (p_body ->> 'p_job_id')::uuid and status = 'leased';
+	perform pg_temp.base_claims('anon');
+	perform set_config('request.path', '/rpc/' || p_entry, true);
+	set local role anon;
+	execute format('select public.%I($1, $2, $3, $4)', p_entry) into v using (p_body ->> 'p_job_id')::uuid, p_body ->> 'p_job_lease_token', p_body ->> 'p_name', p_body -> 'p_args';
+	reset role;
+	return v;
+end $$;`;
+
+export const translated = (hashes, value, from, to) =>
+	value === null ? null : JSON.parse(hashes.reduce((text, pair) => text.replaceAll(pair[from], pair[to]), JSON.stringify(value)));
+
+export async function hostCalls(session, { NativeHostDispatch }, hashes) {
+	await session.run(HOST_STEPS);
+	const publishableKey = "sb_publishable_played_round";
+	const dispatch = new NativeHostDispatch({
+		supabaseUrl: "http://database.invalid",
+		identity: { computeIdentityId: randomUUID(), credential: LEASE_TOKEN, publishableKey },
+		fetch: async (url, { body }) =>
+			Response.json(
+				await session.json(`select pg_temp.tr_host(${quoted(new URL(url).pathname.split("/").at(-1))}, ${quoted(body)})::text;`),
+			),
+	});
+	let job;
+	return async (method, args, binding = args.p_binding) => {
+		job = binding?.jobId ?? args.p_job_id ?? job;
+		const ends = dispatch.begin(job, { leaseToken: LEASE_TOKEN, publishableKey });
+		let asked;
+		try {
+			asked = dispatch.fetch(`http://database.invalid/rest/v1/rpc/${method}`, {
+				method: "POST",
+				body: JSON.stringify(translated(hashes, args, 1, 0)),
+			});
+		} finally {
+			ends();
+		}
+		return translated(hashes, await (await asked).json(), 0, 1);
+	};
+}
+
 export const quoted = (value) => `'${String(value).replaceAll("'", "''")}'`;
 export const literal = (value) =>
 	value === null || value === undefined ? "null" : quoted(typeof value === "object" ? JSON.stringify(value) : value);
@@ -106,6 +151,7 @@ async function loaded(scratch) {
 			contents: [
 				`export { StandInClaude, standInHost, until } from ${source("test/fixtures/thread-stand-ins.ts")};`,
 				`export { CloudThreadRuntime } from ${source("src/cloud-thread-runtime.ts")};`,
+				`export { NativeHostDispatch } from ${source("src/cloud-native-host-dispatch.ts")};`,
 				`export { parseCloudWakeEnvelope } from ${source("src/cloud-wake-bus.ts")};`,
 				`export { parseToProveTurn, strangerBrief } from ${source("src/cloud-to-prove.ts")};`,
 				`export { createCodingReportProgressTool } from ${source("src/cloud-surface-tools.ts")};`,
@@ -141,13 +187,7 @@ async function playRounds(session, runtime, scratch) {
 	};
 	// WHY: the test database runs a bundle of its own, so its two hashes stand for the ones this runtime was built with.
 	const hashes = [];
-	const translated = (value, from, to) =>
-		value === null ? null : JSON.parse(hashes.reduce((text, pair) => text.replaceAll(pair[from], pair[to]), JSON.stringify(value)));
-	const call = async (method, args) => {
-		const named = Object.entries(translated(args, 1, 0)).map(([name, value]) => `${name} => ${literal(value)}`);
-		const asked = `select to_jsonb(public.${method}(${named.join(", ")}))`;
-		return translated(await session.json(`select pg_temp.cis_service(${quoted(asked)})::text;`), 0, 1);
-	};
+	const call = await hostCalls(session, runtime, hashes);
 	let starts;
 	const plays = async (...turns) => {
 		const binding = await session.json("select pg_temp.tr_goes()::text;");
@@ -156,7 +196,7 @@ async function playRounds(session, runtime, scratch) {
 			hashes.push([described.identity.runtimeBundleSha256, runtime.CLOUD_RUNTIME_BUNDLE_SHA256]);
 			hashes.push([described.identity.reasoningPolicySha256, runtime.CLOUD_RUNTIME_MODEL_POLICY_SHA256]);
 		}
-		const identity = translated(described, 0, 1).identity;
+		const identity = translated(hashes, described, 0, 1).identity;
 		const claudes = [];
 		let broke;
 		const control = {
@@ -339,7 +379,7 @@ async function playRounds(session, runtime, scratch) {
 				await call("qorpera_native_surface_report_progress", {
 					p_profile_id: company, p_session_id: sessionId, p_lease_token: turn.surfaceLease,
 					p_current_activity: null, p_progress_steps: null, p_checks_summary: checksSummary,
-				});
+				}, turn);
 				return { sessionId, currentActivity: null, progressSteps: [], checksSummary: null };
 			},
 		},
