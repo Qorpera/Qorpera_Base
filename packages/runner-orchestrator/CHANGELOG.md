@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- When a page or an app is built, the executor reads the built files and keeps what each one holds (`built-file-reader.ts`, `by-itself-facts-worker.ts`, migration `20261001561000`), only for a company that is named for it. A judge without a model compares that with what is live, for what could go live without a yes (`built-file-judge.ts`). Nothing acts on its answer, and no company is named.
 - The coding executor keeps nothing of a crash on the disk (`deploy/coding-worker/qorpera-coding-executor.service`).
 - A no to a hand-in that held several things can let some of them come back (`coding-thread-repositories.ts`, `parts` and `back` of `ThreadSettled`). A hand-in that holds any of the refused ones is refused in words; what the thread brings back of the others is its own work again. Without the two lists everything up to `headSha` is refused, as before.
 - An agent thread gets each repository's own secrets (`coding-command-secrets.ts`, `coding-executor-host.ts`, `deploy/coding-worker/coding-environment.ts`). The checks of a hand-in run with those of its repository and no others. The commands of a turn have those of all its things, and of its home where no thing has the name; a name that is two secrets is left out of the turn, and both values stay masked. A repository that is refused while the turn runs takes its secrets with it: the others go on, a command says it once in its error output (`coding-channel-proxy.ts`), and the log has `coding-secrets-refused`. A session without a thread asks as before.

@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1059,
-	lastMigration: "20261001559000_what_could_go_live_by_itself.sql",
-	migrationsSha256: "9b8dcb2a5dd1655d410112ee2d33d14e3ba8d521ffc88b206351f43f738114d9",
-	rpcCount: 3755,
+	migrationCount: 1060,
+	lastMigration: "20261001561000_what_a_built_page_holds.sql",
+	migrationsSha256: "f0904e7fb02d9d8c0c9f10aceecdf227fcaada63f48dedbf78f1d2282eb641b0",
+	rpcCount: 3759,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -253,17 +253,21 @@ export const RPC_CATALOG = {
 	qorpera_broker_principal_google_mailboxes_due: { overloads: [{ r: ["p_principal_id","p_capability_sha256"], o: [] }], roles: [] },
 	qorpera_bundle_knows_opus_5_6: { overloads: [{ r: ["p_bundle_id"], o: [] }], roles: [] },
 	qorpera_bundle_supports_image_model: { overloads: [{ r: ["p_bundle_id"], o: [] }], roles: [] },
+	qorpera_by_itself_built: { overloads: [{ r: ["p_verdict_id","p_reader"], o: [] }], roles: ["service_role"] },
 	qorpera_by_itself_compared: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_by_itself_decides: { overloads: [{ r: ["p_verdict_id"], o: [] }], roles: [] },
+	qorpera_by_itself_facts: { overloads: [{ r: ["p_verdict_id","p_reader","p_sha256"], o: ["p_piece"] }], roles: ["service_role"] },
 	qorpera_by_itself_follows: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_by_itself_holds: { overloads: [{ r: ["p_verdict","p_at"], o: [] }], roles: [] },
 	qorpera_by_itself_is_real: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_by_itself_keeps: { overloads: [{ r: ["p_build_id","p_reader","p_sha256","p_piece","p_pieces","p_held"], o: [] }], roles: ["service_role"] },
 	qorpera_by_itself_known: { overloads: [{ r: ["p_hand_in"], o: [] }], roles: [] },
 	qorpera_by_itself_may: { overloads: [{ r: ["p_change"], o: [] }], roles: [] },
 	qorpera_by_itself_opens: { overloads: [{ r: ["p_verdict_id"], o: [] }], roles: [] },
 	qorpera_by_itself_out: { overloads: [{ r: ["p_verdict"], o: [] }], roles: [] },
 	qorpera_by_itself_says: { overloads: [{ r: ["p_verdict_id","p_part","p_head_sha","p_answer"], o: [] }], roles: ["service_role"] },
 	qorpera_by_itself_to_ask: { overloads: [{ r: ["p_part"], o: ["p_limit"] }], roles: ["service_role"] },
+	qorpera_by_itself_to_read: { overloads: [{ r: ["p_build_id","p_reader","p_sha256"], o: [] }], roles: ["service_role"] },
 	qorpera_call_mail_function: { overloads: [{ r: ["p_mail"], o: [] }], roles: [] },
 	qorpera_can_authorize_profile: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["anon","authenticated","service_role"] },
 	qorpera_can_delete_member_chat_image: { overloads: [{ r: ["p_object_name"], o: [] }], roles: ["authenticated"] },

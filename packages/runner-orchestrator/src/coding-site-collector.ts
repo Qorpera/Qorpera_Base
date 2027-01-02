@@ -1,5 +1,6 @@
 import { setTimeout } from "node:timers/promises";
 import { type CloudCodingCommandReceipt, type CloudCodingCommandScope, CODING_GUEST } from "@qorpera/contracts";
+import type { BuiltFactsKeeper } from "./by-itself-facts-worker.ts";
 import type { CodeChecksRun } from "./code-checks.ts";
 import { codeAreaPath } from "./code-host-jobs.ts";
 import {
@@ -60,6 +61,7 @@ export interface CodingSiteCollectorContext {
 		readonly fetchImpl?: BlobUploadFetch;
 	};
 	readonly execInstancePipe?: LxdInstanceExecPipeClient["execInstancePipe"];
+	readonly builtFacts?: Pick<BuiltFactsKeeper, "take">;
 	readonly active: (claim: CodingSessionClaim) => CodingHostPrepared;
 	readonly runChecks: (
 		claim: GitCodingSessionClaim,
@@ -114,6 +116,7 @@ export class CodingSiteCollector {
 		}
 		const nativeEdge = this.#context.nativeEdge;
 		const execPipeClient = this.#context.execInstancePipe;
+		const builtFacts = this.#context.builtFacts;
 		const useNativeEdge = Boolean(nativeEdge && this.#context.folder && execPipeClient);
 		const useWarmWorkspace =
 			!build.isolatedCheckout &&
@@ -193,6 +196,7 @@ export class CodingSiteCollector {
 			routerInternalUrl: nativeEdge.routerInternalUrl,
 			controlToken: nativeEdge.controlToken,
 			fetchImpl: nativeEdge.fetchImpl,
+			...(builtFacts ? { onBuilt: (built) => builtFacts.take({ buildId: build.buildId, ...built }, signal) } : {}),
 			signal,
 		});
 	}

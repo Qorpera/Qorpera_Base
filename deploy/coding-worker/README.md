@@ -219,6 +219,8 @@ Native provider credential generations retain encrypted refreshed Codex state af
 
 The independent SQL emergency-stop custody of #140/#200 is not part of this executor yet: a stop that cannot be confirmed through the NAS journal returns `recovery-required` and an operator settles the machine. It returns in its own change on the session kernel.
 
+The reader of built files is the executor's own bundle, started with `--qorpera-read-built-files` in a process of its own: `/usr/bin/bwrap` and `/usr/bin/prlimit`, no files but that bundle, no network, no child processes, at most 1 GB of heap and 60 s. Where it does not start, nothing is kept and nothing is judged; the build goes on as before.
+
 The Git broker requires `/usr/bin/bwrap` (no unsafe fallback), user namespaces, seccomp and the reviewed host egress policy. Untrusted local Git parsing has no network or credentials. HTTPS stages still need enforcement against internal TCP destinations, and Git scratch needs an aggregate NAS quota. Normal upstream base advancement is accepted without changing the pinned worker ancestry. The current complete-bundle transport remains bounded at64MiB; large-repository streaming is a separate open gate.
 
 A full Linux LXD VM per member is the implemented compute backend. Desktop/browser tooling and true Firecracker microVMs are not advertised by this image. User-level dependency installation can use NAS-backed home/cache/workspace; privileged OS installation requires a reviewed image update. Windows/macOS and additional subscription clients require their own accepted adapters.

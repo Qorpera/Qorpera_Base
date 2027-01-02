@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 import { type CloudCodingRepository, parseCloudCodingRepository } from "../../packages/contracts/src/cloud-coding.ts";
 import { cloudCodingSessionLayout } from "../../packages/contracts/src/cloud-coding-session.ts";
 import { parseCloudCodingNasPolicy } from "../../packages/contracts/src/cloud-coding-storage.ts";
+import { BUILT_FILE_READER_ROLE, createBuiltFileReader, runBuiltFileReader } from "../../packages/runner-orchestrator/src/built-file-reader.ts";
+import { BuiltFactsKeeper, ByItselfFactsWorker } from "../../packages/runner-orchestrator/src/by-itself-facts-worker.ts";
 import { CloudCodingExecutor } from "../../packages/runner-orchestrator/src/coding-executor.ts";
 import { createNativeEdgeAutoRedeploy } from "../../packages/runner-orchestrator/src/app-auto-redeploy.ts";
 import { createRepoBuildSerializer } from "../../packages/runner-orchestrator/src/native-webapp-deploy.ts";
@@ -85,6 +87,11 @@ import { BrokerRepositoryCredentials, REPOSITORY_TOKEN } from "./repository-cred
 import { BrokerRepositoryFetch, publicGitHubTransport } from "./repository-fetch.ts";
 
 const DESKTOP_STREAM_INSTANCE = process.argv[2] === DESKTOP_STREAM_ROLE;
+const BUILT_FILE_READER_INSTANCE = process.argv[2] === BUILT_FILE_READER_ROLE;
+if (BUILT_FILE_READER_INSTANCE)
+	runBuiltFileReader(process.stdin, process.stdout).catch(() => {
+		process.exitCode = 1;
+	});
 if (DESKTOP_STREAM_INSTANCE)
 	runDesktopStreamInstance({
 		connection: new Socket({ fd: 0, readable: true, writable: true }),
@@ -654,6 +661,12 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				: {}),
 		})
 		: undefined;
+	const builtFacts = nativeEdge
+		? new BuiltFactsKeeper({ control, reader: createBuiltFileReader({ program: fileURLToPath(import.meta.url) }), report: logCodeRecord })
+		: undefined;
+	const byItselfFacts = codeHostJobs && surfaceCodeHost
+		? new ByItselfFactsWorker({ control, hosts: codeHostJobs, report: logCodeRecord })
+		: undefined;
 	const codeRequests = codeHostJobs && codeRecords ? codeHostRequestsOf({
 		control, hosts: codeHostJobs, records: codeRecords, ...(codeSites ? { sites: codeSites } : {}), bundles: codeBundles,
 		transports: codeImportTransports(config.broker ? { origin: config.broker.origin,
@@ -743,6 +756,7 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 		...(nativeEdge
 			? { nativeEdge: { routerInternalUrl: nativeEdge.routerInternalUrl, controlToken: nativeEdge.controlToken } }
 			: {}),
+		...(builtFacts ? { builtFacts } : {}),
 		...(codeHostJobs && nativeEdge?.appHostInternalUrl && nativeEdge?.appHostControlToken
 			? {
 					autoRedeploy: createNativeEdgeAutoRedeploy({
@@ -1199,6 +1213,18 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				await codeSites.wait(60_000, stop.signal);
 			}
 		})();
+		const judging = (async () => {
+			if (!byItselfFacts) return;
+			while (!stop.signal.aborted) {
+				try {
+					const passed = await byItselfFacts.pass(stop.signal);
+					if (passed.answered + passed.left > 0) console.log(JSON.stringify({ event: "by-itself-facts", step: "pass", ...passed }));
+				} catch (error) {
+					if (!stop.signal.aborted) console.error(JSON.stringify({ event: "by-itself-facts-error", step: "pass", ...loggedError(error) }));
+				}
+				await setTimeout(60_000, undefined, { signal: stop.signal }).catch(() => undefined);
+			}
+		})();
 		const surfacing = (async () => {
 			if (!surfaceCodeHost) return;
 			const surfaceWait = wakeableWait();
@@ -1229,7 +1255,7 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				surfaceWait.unsubscribe();
 			}
 		})();
-		await Promise.all([claiming, keeping, housekeeping, machines, hosting, deletions, caring, requesting, recording, uploading, surfacing]);
+		await Promise.all([claiming, keeping, housekeeping, machines, hosting, deletions, caring, requesting, recording, uploading, surfacing, judging]);
 	} finally {
 		stop.abort();
 		stop.signal.removeEventListener("abort", onStopStreams);
@@ -1260,6 +1286,7 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				console.log(JSON.stringify({ event: outcome.state === "failed" ? "coding-session-error" : "coding-session", ...outcome }));
 			host.close();
 		});
+		await closeStep("built-facts", () => builtFacts?.close());
 		await closeStep("snapshot-builder", () => snapshotBuilder?.close());
 		await closeStep("standby-pool", () => standbyPool?.close());
 		await closeStep("machine-standby-pool", () => machineStandbyPool?.close());
@@ -1270,7 +1297,7 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 	}
 }
 
-if (!DESKTOP_STREAM_INSTANCE && process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (!DESKTOP_STREAM_INSTANCE && !BUILT_FILE_READER_INSTANCE && process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
 	runCodingExecutorMain().catch((error) => {
 		console.error(`CODING_EXECUTOR_START_FAILED:${errorCode(error)}`);
 		process.exitCode = 1;
