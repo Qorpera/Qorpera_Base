@@ -65,7 +65,7 @@ import {
 	codingFolderBoundaryHeld,
 	codingFolderBoundarySaving,
 	codingFolderBoundaryUnreadable,
-	codingFolderOnlyConflicts,
+	codingFolderOnlyToldFiles,
 	codingFolderSaveRefused,
 	codingFolderViewSaved,
 } from "./coding-folder-control.ts";
@@ -155,7 +155,7 @@ import type { CodingSnapshotBuilder } from "./coding-snapshots.ts";
 import type { CodingStandbyPool } from "./coding-standby-pool.ts";
 import { type CodingNasStorage, createCodingNasStorage } from "./coding-storage.ts";
 import { type CodingThreadRepositories, THREAD_HAND_IN_CHECK_ATTEMPTS } from "./coding-thread-repositories.ts";
-import { CodingFilesUnsaved, type CodingUnsavedFiles } from "./coding-unsaved-files.ts";
+import { CodingFilesUnsaved, type CodingUnsavedFile, type CodingUnsavedFiles } from "./coding-unsaved-files.ts";
 import { type LxdCodingVmBinding, lxdCodingVmPlan, lxdLegacyCodingMachineJournalPlan } from "./coding-vm.ts";
 import { publishCloudCodingDraftPullRequest } from "./coding-workspace.ts";
 import type {
@@ -2175,7 +2175,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 			});
 		const refusal = codingFolderSaveRefused(boundary, mine);
 		if (refusal) throw new CodingSaveRefused(refusal === "unchecked");
-		if (held !== undefined && !(folder.unsaved && codingFolderOnlyConflicts(boundary, own)))
+		if (held !== undefined && !(folder.unsaved && codingFolderOnlyToldFiles(boundary, own)))
 			throw new Error(`CODING_FOLDER_BOUNDARY_HELD:${held}`);
 		this.#current(ready);
 	}
@@ -2185,36 +2185,40 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		headSha: string,
 		signal: AbortSignal,
 	): Promise<void> {
+		if (!folder.unsaved) return;
 		const { workerId, repository } = session.claim;
 		const checkout = `${codeAreaPath(repository)}/worktrees/${workerId}/`;
-		const files = (folder.unsaved?.of(workerId) ?? []).filter((file) => file.path.startsWith(checkout));
-		if (!folder.unsaved || files.length === 0) return;
+		const all = folder.unsaved.of(workerId);
+		const files = all.filter((file) => file.kind === "changed" && file.path.startsWith(checkout));
+		const members = all.filter((file) => file.kind === "members" && !file.told);
 		const inside = (path: string) => path.slice(checkout.length);
-		let differing: ReadonlySet<string>;
-		try {
-			if (!folder.repositories?.differing) throw new Error("CODING_REPOSITORY_NOT_HERE");
-			const paths = files.map((file) => inside(file.path));
-			differing = new Set(await folder.repositories.differing(session, headSha, paths, signal));
-		} catch (error) {
-			signal.throwIfAborted();
-			folder.report?.({
-				event: "coding-unsaved-files",
-				step: "compare",
-				state: "failed",
-				workerId,
-				code: structuredFailureCode(error, "UNAVAILABLE"),
-			});
-			differing = new Set(files.map((file) => inside(file.path)));
-		}
+		let differing: ReadonlySet<string> = new Set();
+		if (files.length)
+			try {
+				if (!folder.repositories?.differing) throw new Error("CODING_REPOSITORY_NOT_HERE");
+				const paths = files.map((file) => inside(file.path));
+				differing = new Set(await folder.repositories.differing(session, headSha, paths, signal));
+			} catch (error) {
+				signal.throwIfAborted();
+				folder.report?.({
+					event: "coding-unsaved-files",
+					step: "compare",
+					state: "failed",
+					workerId,
+					code: structuredFailureCode(error, "UNAVAILABLE"),
+				});
+				differing = new Set(files.map((file) => inside(file.path)));
+			}
 		const committed = files.filter((file) => differing.has(inside(file.path)));
 		const back = files.filter((file) => !file.told || (committed.includes(file) && !file.sentBack));
-		const paths = (of: typeof files) => of.map((file) => file.path);
+		const paths = (of: readonly CodingUnsavedFile[]) => of.map((file) => file.path);
 		folder.unsaved.settled(workerId, paths(files.filter((file) => !back.includes(file))));
-		if (back.length === 0) return;
-		folder.unsaved.sentBack(workerId, paths(back));
+		if (back.length + members.length === 0) return;
+		folder.unsaved.sentBack(workerId, paths([...back, ...members]));
 		throw new CodingFilesUnsaved(headSha, {
 			committed: paths(back.filter((file) => committed.includes(file))),
 			lost: paths(back.filter((file) => !committed.includes(file))),
+			members: paths(members),
 		});
 	}
 	async handInsSaved(claim: CodingSessionClaim, signal: AbortSignal): Promise<void> {

@@ -4797,7 +4797,7 @@ describe("a coding session on the folder model", () => {
 					reads: "released" as const,
 					views: [{ viewId: f.viewId, unsaved: 1, unsavedOutcome: "conflict", conflicts: 1, ...counts }],
 				});
-				unsaved.note(f.claim.workerId, { conflicts: [`${checkout}/a.txt`], saved: [] });
+				unsaved.note(f.claim.workerId, { conflicts: [`${checkout}/a.txt`], denied: [], saved: [], whole: true });
 			};
 			const hands = () => host.publish(f.claim, f.submission, f.signal).catch((error: unknown) => error);
 			return { ...f, host, checkout, unsaved, start, differing, land, landed, report, conflict, hands };
@@ -4861,9 +4861,54 @@ describe("a coding session on the folder model", () => {
 			expect(f.differing).not.toHaveBeenCalled();
 		});
 
+		it("gives work back once for a file for members that nobody told it of, and takes it with that file still unsaved", async () => {
+			const f = await unread();
+			const refused = () => {
+				f.boundary.mockResolvedValueOnce({
+					machine: f.machine.machineId,
+					reads: "released" as const,
+					views: [{ viewId: f.viewId, unsaved: 1, unsavedOutcome: "denied", denied: 1 }],
+				});
+				f.unsaved.note(f.claim.workerId, { conflicts: [], denied: ["CLAUDE.md"], saved: [], whole: true });
+			};
+			refused();
+			const back = await f.hands();
+			expect(back).toBeInstanceOf(CodingFilesUnsaved);
+			expect((back as CodingFilesUnsaved).summary).toContain(
+				'"/company/CLAUDE.md" was not saved: this file is for members',
+			);
+			expect(f.land).not.toHaveBeenCalled();
+			refused();
+			expect(await f.hands()).toMatchObject({ landed: f.landed });
+			expect(f.differing).not.toHaveBeenCalled();
+
+			const told = await unread();
+			told.unsaved.note(told.claim.workerId, { conflicts: [], denied: ["CLAUDE.md"], saved: [], whole: true });
+			told.unsaved.words(told.claim.workerId)?.said();
+			expect(await told.hands()).toMatchObject({ landed: told.landed });
+		});
+
+		it("holds work back every time while a file for members lies changed in a checkout", async () => {
+			const f = await unread();
+			for (const _ of [1, 2]) {
+				f.boundary.mockResolvedValueOnce({
+					machine: f.machine.machineId,
+					reads: "released" as const,
+					views: [{ viewId: f.viewId, unsaved: 1, unsavedOutcome: "denied" }],
+				});
+				expect(await f.hands()).toEqual(new Error("CODING_FOLDER_BOUNDARY_HELD:UNSAVED_DENIED"));
+			}
+			expect(f.land).not.toHaveBeenCalled();
+		});
+
 		it("looks only at files of the repository that is handed in", async () => {
 			const f = await unread();
-			f.unsaved.note(f.claim.workerId, { conflicts: ["docs/plan.md", `${f.checkout}-old/a.txt`], saved: [] });
+			f.unsaved.note(f.claim.workerId, {
+				conflicts: ["docs/plan.md", `${f.checkout}-old/a.txt`],
+				denied: [],
+				saved: [],
+				whole: true,
+			});
 			expect(await f.hands()).toMatchObject({ landed: f.landed });
 			expect(f.differing).not.toHaveBeenCalled();
 			expect(f.unsaved.of(f.claim.workerId)).toHaveLength(2);
@@ -4894,7 +4939,12 @@ describe("a coding session on the folder model", () => {
 			};
 			const host = new LxdCodingExecutorHost(options);
 			await host.prepareWorkspace(f.claim, f.turn(), f.signal);
-			f.unsaved.note(f.claim.workerId, { conflicts: [portal, `${f.checkout}/home.md`], saved: [] });
+			f.unsaved.note(f.claim.workerId, {
+				conflicts: [portal, `${f.checkout}/home.md`],
+				denied: [],
+				saved: [],
+				whole: true,
+			});
 			const check = (one: (typeof things)[number]) =>
 				host
 					.checkHandIn(
@@ -4904,12 +4954,12 @@ describe("a coding session on the folder model", () => {
 						f.signal,
 					)
 					.catch((error: unknown) => error);
-			f.unsaved.note(f.claim.workerId, { conflicts: [], saved: [`${f.checkout}/home.md`] });
+			f.unsaved.note(f.claim.workerId, { conflicts: [], denied: [], saved: [`${f.checkout}/home.md`], whole: true });
 			expect(await check(things[0]!)).toEqual({ outcome: "unchanged" });
 			expect(await check(things[1]!)).toBeInstanceOf(CodingFilesUnsaved);
 			expect(checkHandIn).toHaveBeenCalledTimes(1);
 			expect(await check(things[1]!)).toEqual({ outcome: "unchanged" });
-			f.unsaved.note(f.claim.workerId, { conflicts: [`${f.checkout}/home.md`], saved: [] });
+			f.unsaved.note(f.claim.workerId, { conflicts: [`${f.checkout}/home.md`], denied: [], saved: [], whole: true });
 			expect(await host.publish(f.claim, f.submission, f.signal)).toMatchObject({ landed: f.landed });
 			expect(f.unsaved.words(f.claim.workerId)?.text).toContain("home.md");
 		});

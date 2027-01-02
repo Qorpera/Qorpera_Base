@@ -6,7 +6,7 @@ import {
 	CODING_FOLDER_SECRET_VALUES_MAX,
 	type CodingFolderSecretSet,
 } from "./coding-folder-secrets.ts";
-import { type CodingFolderReportPaths, codingFileOfASession } from "./coding-unsaved-files.ts";
+import { type CodingFolderReportPaths, codingFileOfASession, codingPathInARepository } from "./coding-unsaved-files.ts";
 
 // The coding executor's side of the folder service's control socket (F3 step 5g-3b; the socket is 5c's,
 // object-gateway's folder-service/control.ts, the plan's "Boundaries"). It asks for a coding machine's boundary before
@@ -74,6 +74,7 @@ export interface CodingFolderBoundaryView {
 	readonly checking?: number;
 	readonly refused?: string;
 	readonly conflicts?: number;
+	readonly denied?: number;
 }
 
 /** Whether a view's boundary saved all it had: a report, with every changed path saved and nothing refused whole. */
@@ -124,17 +125,19 @@ export function codingFolderBoundarySaving(boundary: CodingFolderBoundary, viewI
 	);
 }
 
-// WHY: a file the session has not read again is not lost to a hand-in: its commit has the text, and the session is asked to
-// put both together. Any other path that is not saved still holds the work back.
-export function codingFolderOnlyConflicts(boundary: CodingFolderBoundary, viewId: string | undefined): boolean {
+// WHY: these two stand in the way of no hand-in. A file that changed is in the commit, and the session is asked to put both
+// texts together. One that is for members and in no repository is no part of the work; in a checkout it would land with
+// the commit, so there it holds the hand-in back like any other path that is not saved.
+export function codingFolderOnlyToldFiles(boundary: CodingFolderBoundary, viewId: string | undefined): boolean {
 	const view = boundary.views.find((each) => each.viewId === viewId);
 	return (
 		boundary.reads === "released" &&
 		view !== undefined &&
 		view.error === undefined &&
 		view.refused === undefined &&
-		view.conflicts !== undefined &&
-		view.conflicts === view.unsaved
+		view.unsaved !== undefined &&
+		view.unsaved > 0 &&
+		(view.conflicts ?? 0) + (view.denied ?? 0) === view.unsaved
 	);
 }
 
@@ -501,6 +504,9 @@ function errorCode(value: unknown): string {
 	return error.code;
 }
 
+// WHY: the service cuts a report at 2 MiB and does not say so. One with fewer paths than this, each at most 4 KiB, was never cut.
+const WHOLE_REPORT = 200;
+
 /** What a view's report (the service's Report) says of the save: how many paths are not saved, the outcome of the first
  * of them, how many of them carry a secret value, how many could not be checked for one, how many wait for a check
  * still running, and a whole refusal. Its paths, reasons and receipts are checked for shape and not kept. */
@@ -512,6 +518,7 @@ function reportOf(value: unknown): {
 	checking?: number;
 	refused?: string;
 	conflicts?: number;
+	denied?: number;
 	paths: CodingFolderReportPaths;
 } {
 	const report = objectOf(value);
@@ -531,6 +538,7 @@ function reportOf(value: unknown): {
 	let uncheckedRefused = 0;
 	let checking = 0;
 	const conflicts: string[] = [];
+	const denied: string[] = [];
 	const saved: string[] = [];
 	for (const value of report.paths) {
 		const entry = objectOf(value);
@@ -550,12 +558,14 @@ function reportOf(value: unknown): {
 			continue;
 		}
 		if (entry.outcome === "conflict" && codingFileOfASession(entry.path)) conflicts.push(entry.path);
+		if (entry.outcome === "denied" && codingFileOfASession(entry.path)) denied.push(entry.path);
 		unsaved++;
 		unsavedOutcome ??= entry.outcome as string;
 		if (entry.outcome === "refused" && SECRET_CARRIED.includes(entry.reason as string)) secretRefused++;
 		if (entry.outcome === "refused" && SECRET_UNCHECKED.includes(entry.reason as string)) uncheckedRefused++;
 		if (entry.outcome === "waiting" && entry.reason === CHECK_RUNNING) checking++;
 	}
+	const outside = denied.filter((path) => !codingPathInARepository(path)).length;
 	return {
 		unsaved,
 		...(unsavedOutcome === undefined ? {} : { unsavedOutcome }),
@@ -564,7 +574,8 @@ function reportOf(value: unknown): {
 		...(checking === 0 ? {} : { checking }),
 		...(report.refused === undefined ? {} : { refused: report.refused as string }),
 		...(conflicts.length === 0 ? {} : { conflicts: conflicts.length }),
-		paths: { conflicts, saved },
+		...(outside === 0 ? {} : { denied: outside }),
+		paths: { conflicts, denied, saved, whole: report.refused === undefined && report.paths.length < WHOLE_REPORT },
 	};
 }
 

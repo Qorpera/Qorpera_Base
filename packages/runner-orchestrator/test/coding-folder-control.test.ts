@@ -148,8 +148,8 @@ describe("the folder service's control socket", () => {
 		const client = new CodingFolderControl({ path: f.path, onPaths });
 		const answer = await client.boundary(MACHINE, [], signal());
 		expect(onPaths.mock.calls).toEqual([
-			[one, { conflicts: ["a.txt"], saved: ["b.txt"] }],
-			[two, { conflicts: [], saved: [] }],
+			[one, { conflicts: ["a.txt"], denied: [], saved: ["b.txt"], whole: true }],
+			[two, { conflicts: [], denied: [], saved: [], whole: true }],
 		]);
 		expect(answer.views[0]).toEqual({
 			viewId: one,
@@ -159,6 +159,35 @@ describe("the folder service's control socket", () => {
 			secretRefused: 1,
 		});
 		expect(JSON.stringify(answer)).not.toContain(".txt");
+	});
+
+	it("counts a file for members only outside the repositories, and a report as whole only when it cannot have been cut", async () => {
+		const denied = (path: string) => ({ path, outcome: "denied", reason: "denied", kept: true });
+		const inside = "code/company/desk/worktrees/w/CLAUDE.md";
+		const reports = [
+			{
+				commitId: null,
+				seq: null,
+				paths: [denied("CLAUDE.md"), denied(inside), denied("code/company/desk/repo.git/x")],
+			},
+			{ commitId: null, seq: null, refused: "stopped", paths: [] },
+			{ commitId: null, seq: null, paths: Array.from({ length: 200 }, (_, n) => denied(`docs/${n}.md`)) },
+		];
+		const views = reports.map((report) => ({ viewId: randomUUID(), report }));
+		const onPaths = vi.fn();
+		const f = await control(reply(boundary({ views })));
+		const answer = await new CodingFolderControl({ path: f.path, onPaths }).boundary(MACHINE, [], signal());
+		expect(answer.views.map((view) => ("unsaved" in view ? [view.unsaved, view.denied] : []))).toEqual([
+			[3, 1],
+			[0, undefined],
+			[200, 200],
+		]);
+		expect(onPaths.mock.calls.map(([, paths]) => [paths.denied.length, paths.whole])).toEqual([
+			[2, true],
+			[0, false],
+			[200, false],
+		]);
+		expect(onPaths.mock.calls[0]?.[1].denied).toEqual(["CLAUDE.md", inside]);
 	});
 
 	it("reads what each view's report says of the save: paths not saved, and a change set refused whole", async () => {
@@ -257,11 +286,18 @@ describe("the folder service's control socket", () => {
 		const answer = await f.client.boundary(MACHINE, [], signal());
 		expect(answer.views).toEqual([
 			{ viewId: views[0].viewId, unsaved: 0 },
-			{ viewId: views[1].viewId, unsaved: 3, unsavedOutcome: "conflict", conflicts: 1 },
+			{ viewId: views[1].viewId, unsaved: 3, unsavedOutcome: "conflict", conflicts: 1, denied: 1 },
 			{ viewId: views[2].viewId, unsaved: 2, unsavedOutcome: "not_applied" },
 			{ viewId: views[3].viewId, unsaved: 1, unsavedOutcome: "refused", refused: "stopped" },
 			{ viewId: views[4].viewId, unsaved: 0, refused: "unproven" },
-			{ viewId: views[5].viewId, unsaved: 9, unsavedOutcome: "refused", secretRefused: 4, uncheckedRefused: 2 },
+			{
+				viewId: views[5].viewId,
+				unsaved: 9,
+				unsavedOutcome: "refused",
+				denied: 1,
+				secretRefused: 4,
+				uncheckedRefused: 2,
+			},
 			{ viewId: views[6].viewId, unsaved: 1, unsavedOutcome: "refused", secretRefused: 1 },
 			{ viewId: views[7].viewId, unsaved: 2, unsavedOutcome: "refused", uncheckedRefused: 2 },
 			{ viewId: views[8].viewId, unsaved: 2, unsavedOutcome: "refused", secretRefused: 1, uncheckedRefused: 1 },

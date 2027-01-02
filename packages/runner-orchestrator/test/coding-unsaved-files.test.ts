@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { withUnsavedWords } from "../src/coding-channel-proxy.ts";
-import { type CodingFolderBoundary, codingFolderOnlyConflicts } from "../src/coding-folder-control.ts";
+import { type CodingFolderBoundary, codingFolderOnlyToldFiles } from "../src/coding-folder-control.ts";
 import { CodingFilesUnsaved, CodingUnsavedFiles } from "../src/coding-unsaved-files.ts";
 
 const made: string[] = [];
@@ -28,7 +28,9 @@ async function book(options: { root?: string; now?: () => number } = {}) {
 	return { root, files, reports };
 }
 const note = (files: CodingUnsavedFiles, conflicts: string[], saved: string[] = [], worker = WORKER) =>
-	files.note(worker, { conflicts, saved });
+	files.note(worker, { conflicts, denied: [], saved, whole: true });
+const denies = (files: CodingUnsavedFiles, denied: string[], whole = true) =>
+	files.note(WORKER, { conflicts: [], denied, saved: [], whole });
 
 describe("files the company folder did not take from a session", () => {
 	it("says each once, by its path in the company folder, and that it is not lost to a commit", async () => {
@@ -43,7 +45,7 @@ describe("files the company folder did not take from a session", () => {
 		expect(files.words(OTHER)).toBeUndefined();
 		words?.said();
 		expect(files.words(WORKER)).toBeUndefined();
-		expect(files.of(WORKER)).toEqual([{ path: A, told: true, sentBack: false }]);
+		expect(files.of(WORKER)).toEqual([{ path: A, kind: "changed", told: true, sentBack: false }]);
 		note(files, [B]);
 		expect(files.words(WORKER)?.text).toContain(`not saved: "/company/${B}".`);
 	});
@@ -66,9 +68,9 @@ describe("files the company folder did not take from a session", () => {
 		note(files, [], [A]);
 		expect(files.of(WORKER).map((file) => file.path)).toEqual([B]);
 		files.sentBack(WORKER, [B]);
-		expect(files.of(WORKER)).toEqual([{ path: B, told: true, sentBack: true }]);
+		expect(files.of(WORKER)).toEqual([{ path: B, kind: "changed", told: true, sentBack: true }]);
 		note(files, [B]);
-		expect(files.of(WORKER)).toEqual([{ path: B, told: false, sentBack: false }]);
+		expect(files.of(WORKER)).toEqual([{ path: B, kind: "changed", told: false, sentBack: false }]);
 		files.settled(WORKER, [B]);
 		expect(files.of(WORKER)).toEqual([]);
 	});
@@ -97,10 +99,10 @@ describe("files the company folder did not take from a session", () => {
 		const second = await book({ root: first.root, now: () => 1_000 + 29 * 86_400_000 });
 		await second.files.load(signal());
 		expect(second.files.of(WORKER)).toEqual([
-			{ path: A, told: true, sentBack: false },
-			{ path: B, told: true, sentBack: false },
+			{ path: A, kind: "changed", told: true, sentBack: false },
+			{ path: B, kind: "changed", told: true, sentBack: false },
 		]);
-		expect(second.files.of(OTHER)).toEqual([{ path: A, told: true, sentBack: true }]);
+		expect(second.files.of(OTHER)).toEqual([{ path: A, kind: "changed", told: true, sentBack: true }]);
 		const third = await book({ root: first.root, now: () => 2_000 + 30 * 86_400_000 });
 		await third.files.load(signal());
 		expect(third.files.of(WORKER)).toEqual([]);
@@ -140,18 +142,93 @@ describe("files the company folder did not take from a session", () => {
 	it("tells work that comes back which text stands where", () => {
 		const head = "a".repeat(40);
 		const both = new CodingFilesUnsaved(head, { committed: [A], lost: [B] }).summary;
-		expect(both).toContain("Not handed in yet: somebody else has changed files in it since you last read them.");
+		expect(both).toContain("Not handed in yet. Somebody else has changed files in it since you last read them.");
 		expect(both).toContain(`Your text of "/company/${A}" is in your commit aaaaaaaaaaaa and would replace theirs`);
 		expect(both).toContain(`Your text of "/company/${B}" was not saved, and it is not in your commit either`);
-		expect(both).toContain("put both texts together, commit, and hand the work in again");
+		expect(both).toContain("put both texts together and commit. Then hand the work in again.");
 		expect(new CodingFilesUnsaved(head, { committed: [A], lost: [] }).summary).not.toContain("either");
 		expect(both).not.toContain("[code=");
 	});
 
+	it("says of a file for members that it was not saved and where its text belongs, once however often it is refused", async () => {
+		const { files } = await book();
+		denies(files, ["CLAUDE.md"]);
+		const words = files.words(WORKER);
+		expect(words?.text).toBe(
+			'Qorpera: "/company/CLAUDE.md" was not saved: this file is for members of the company. Only your machine shows your text, so reading it again tells you nothing. Put the text in a question to a member (ask_member in a thread, coding_ask otherwise).\n',
+		);
+		words?.said();
+		denies(files, ["CLAUDE.md"]);
+		expect(files.words(WORKER)).toBeUndefined();
+		denies(files, []);
+		expect(files.of(WORKER)).toEqual([]);
+		denies(files, ["CLAUDE.md"]);
+		expect(files.words(WORKER)?.text).toBe(words?.text);
+	});
+
+	it("keeps what it said of such a file when a save was refused whole or its report may be cut", async () => {
+		const { files } = await book();
+		denies(files, ["CLAUDE.md"]);
+		files.words(WORKER)?.said();
+		denies(files, [], false);
+		denies(files, ["CLAUDE.md"]);
+		expect(files.of(WORKER)).toEqual([{ path: "CLAUDE.md", kind: "members", told: true, sentBack: false }]);
+	});
+
+	it("names only the top of a folder for members, and both kinds side by side", async () => {
+		const { files } = await book();
+		note(files, [A]);
+		denies(files, [".claude/skills/a/SKILL.md", ".claude/settings.json", ".claude", ".claudette", "AGENTS.md"]);
+		expect(files.of(WORKER).map(({ path, kind }) => `${kind} ${path}`)).toEqual([
+			`changed ${A}`,
+			"members .claude",
+			"members .claudette",
+			"members AGENTS.md",
+		]);
+		const text = files.words(WORKER)?.text ?? "";
+		expect(text.split("\n")).toHaveLength(3);
+		expect(text).toContain(`a file you wrote was not saved: "/company/${A}".`);
+		expect(text).toContain(
+			'Qorpera: "/company/.claude", "/company/.claudette", "/company/AGENTS.md" were not saved: these files are for',
+		);
+	});
+
+	it("is read back with its kind, and a book from before kinds holds changed files", async () => {
+		const first = await book();
+		note(first.files, [A]);
+		denies(first.files, ["CLAUDE.md"]);
+		await first.files.written();
+		const second = await book({ root: first.root });
+		await second.files.load(signal());
+		expect(second.files.of(WORKER).map((file) => file.kind)).toEqual(["changed", "members"]);
+		const kept = join(first.root, "unsaved.json");
+		await writeFile(kept, (await readFile(kept, "utf8")).replaceAll(/"kind":"[a-z]+",/g, ""), { mode: 0o600 });
+		const third = await book({ root: first.root });
+		await third.files.load(signal());
+		expect(third.files.of(WORKER).map((file) => file.kind)).toEqual(["changed", "changed"]);
+	});
+
+	it("asks to take such a file out of the work when it lies in a checkout", async () => {
+		const { files } = await book();
+		denies(files, ["CLAUDE.md"]);
+		expect(files.words(WORKER)?.text).not.toContain("handed in");
+		denies(files, ["CLAUDE.md", `code/company/desk/worktrees/${WORKER}/AGENTS.md`]);
+		expect(files.words(WORKER)?.text).toContain("out of your commits: until then nothing can be handed in.");
+	});
+
+	it("gives work back for files for members without a word of somebody else's change", () => {
+		const { summary } = new CodingFilesUnsaved("a".repeat(40), { committed: [], lost: [], members: ["CLAUDE.md"] });
+		expect(summary).toMatch(/^Not handed in yet\. "\/company\/CLAUDE\.md" was not saved: this file is for members/);
+		expect(summary).not.toContain("Somebody else");
+		expect(summary).not.toContain("checkout");
+		expect(summary).toContain("it comes back only this once");
+		expect(summary).not.toContain("[code=");
+	});
+
 	it("keeps room for what to do next, however long the paths are", () => {
 		const long = Array.from({ length: 5 }, (_, n) => `code/surfaces/shop/worktrees/${WORKER}/${n}${"x".repeat(700)}`);
-		const { summary } = new CodingFilesUnsaved("a".repeat(40), { committed: long, lost: long });
-		expect(Buffer.byteLength(summary)).toBeLessThan(3000);
+		const { summary } = new CodingFilesUnsaved("a".repeat(40), { committed: long, lost: long, members: long });
+		expect(Buffer.byteLength(summary)).toBeLessThan(4000);
 		expect(summary).toContain("and 4 more");
 		expect(summary).toContain("hand the work in again");
 	});
@@ -184,7 +261,7 @@ describe("the words in a command's output", () => {
 		expect([method, params.processId, params.stream]).toEqual(["process/output", "one", "stderr"]);
 		expect(Buffer.from(params.chunk, "base64").toString()).toContain(`"/company/${A}"`);
 		expect(out.filter((_, at) => at !== 1)).toEqual(lines);
-		expect(files.of(WORKER)).toEqual([{ path: A, told: true, sentBack: false }]);
+		expect(files.of(WORKER)).toEqual([{ path: A, kind: "changed", told: true, sentBack: false }]);
 	});
 
 	it("wait for a line that is a command's end, whatever a command prints", async () => {
@@ -215,13 +292,16 @@ describe("a boundary that left only such files", () => {
 	it.each([
 		[of({ unsaved: 2, conflicts: 2 }), true],
 		[of({ unsaved: 2, conflicts: 1 }), false],
+		[of({ unsaved: 2, denied: 2 }), true],
+		[of({ unsaved: 3, conflicts: 1, denied: 2 }), true],
+		[of({ unsaved: 3, denied: 2 }), false],
 		[of({ unsaved: 1 }), false],
 		[of({ unsaved: 0 }), false],
 		[of({ unsaved: 1, conflicts: 1, refused: "stopped" }), false],
 		[of({ error: "BUSY" }), false],
 		[of({ unsaved: 1, conflicts: 1 }, "unproven"), false],
 	])("%#", (boundary, only) => {
-		expect(codingFolderOnlyConflicts(boundary, viewId)).toBe(only);
-		expect(codingFolderOnlyConflicts(boundary, undefined)).toBe(false);
+		expect(codingFolderOnlyToldFiles(boundary, viewId)).toBe(only);
+		expect(codingFolderOnlyToldFiles(boundary, undefined)).toBe(false);
 	});
 });

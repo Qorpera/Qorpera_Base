@@ -20,13 +20,19 @@ const GIT_OWN = /^code\/[^/]+\/[^/]+\/repo\.git(?:\/|$)/;
 
 export interface CodingFolderReportPaths {
 	readonly conflicts: readonly string[];
+	readonly denied: readonly string[];
 	readonly saved: readonly string[];
+	readonly whole: boolean;
 }
 
-export interface CodingUnsavedFile {
-	readonly path: string;
+interface Marks {
+	readonly kind: "changed" | "members";
 	readonly told: boolean;
 	readonly sentBack: boolean;
+}
+
+export interface CodingUnsavedFile extends Marks {
+	readonly path: string;
 }
 
 export interface CodingUnsavedWords {
@@ -46,6 +52,10 @@ export function codingFileOfASession(path: string): boolean {
 	return !GIT_OWN.test(path);
 }
 
+export function codingPathInARepository(path: string): boolean {
+	return path.toLowerCase().startsWith("code/");
+}
+
 function named(paths: readonly string[]): string {
 	const shown: string[] = [];
 	for (const path of paths.slice(0, NAMED)) {
@@ -58,7 +68,7 @@ function named(paths: readonly string[]): string {
 		: shown.join(", ");
 }
 
-function commandWords(paths: readonly string[]): string {
+function changedWords(paths: readonly string[]): string {
 	const one = paths.length === 1;
 	return [
 		`Qorpera: ${one ? "a file" : `${paths.length} files`} you wrote ${one ? "was" : "were"} not saved: ${named(paths)}.`,
@@ -69,13 +79,43 @@ function commandWords(paths: readonly string[]): string {
 	].join(" ");
 }
 
+function membersWords(paths: readonly string[]): string {
+	const one = paths.length === 1;
+	return [
+		`${named(paths)} ${one ? "was" : "were"} not saved: ${one ? "this file is" : "these files are"} for members of the company.`,
+		`Only your machine shows your text, so reading ${one ? "it" : "them"} again tells you nothing.`,
+		"Put the text in a question to a member (ask_member in a thread, coding_ask otherwise).",
+		...(paths.some(codingPathInARepository)
+			? [
+					"Take what you changed there out of the checkout and out of your commits: until then nothing can be handed in.",
+				]
+			: []),
+	].join(" ");
+}
+
+const pathsOf = (files: readonly CodingUnsavedFile[], kind: Marks["kind"]) =>
+	files.filter((file) => file.kind === kind).map((file) => file.path);
+
+function commandWords(files: readonly CodingUnsavedFile[]): string {
+	const [changed, members] = [pathsOf(files, "changed"), pathsOf(files, "members")];
+	return `${changed.length ? changedWords(changed) : ""}${members.length ? `Qorpera: ${membersWords(members)}\n` : ""}`;
+}
+
 export class CodingFilesUnsaved extends Error {
 	readonly summary: string;
-	constructor(headSha: string, files: { readonly committed: readonly string[]; readonly lost: readonly string[] }) {
+	constructor(
+		headSha: string,
+		files: {
+			readonly committed: readonly string[];
+			readonly lost: readonly string[];
+			readonly members?: readonly string[];
+		},
+	) {
 		super("CODING_FILES_UNSAVED");
 		this.name = "CodingFilesUnsaved";
-		const { committed, lost } = files;
-		const said = ["Not handed in yet: somebody else has changed files in it since you last read them."];
+		const { committed, lost, members = [] } = files;
+		const said = ["Not handed in yet."];
+		if (committed.length + lost.length) said.push("Somebody else has changed files in it since you last read them.");
 		if (committed.length)
 			said.push(
 				`Your text of ${named(committed)} is in your commit ${headSha.slice(0, 12)} and would replace theirs; the checkout has theirs.`,
@@ -84,17 +124,18 @@ export class CodingFilesUnsaved extends Error {
 			said.push(
 				`Your text of ${named(lost)} was not saved, and it is not in your commit either; the checkout has theirs.`,
 			);
+		if (committed.length + lost.length)
+			said.push("Read each of these files in the checkout again, put both texts together and commit.");
+		if (members.length) said.push(membersWords(members));
 		// WHY: no [code=...] here. The database takes a failed turn's words with one for a fault of ours and replaces them.
-		said.push(
-			"Read each file in the checkout again, put both texts together, commit, and hand the work in again. For these files it comes back only this once.",
-		);
+		said.push("Then hand the work in again. For these files it comes back only this once.");
 		this.summary = said.join(" ");
 	}
 }
 
 interface Session {
 	at: number;
-	readonly files: Map<string, { told: boolean; sentBack: boolean }>;
+	readonly files: Map<string, Marks>;
 }
 
 export class CodingUnsavedFiles {
@@ -128,10 +169,19 @@ export class CodingUnsavedFiles {
 					if (!isUuid(each?.workerId) || !Number.isSafeInteger(each.at) || !Array.isArray(each.files))
 						throw new Error("CODING_UNSAVED_FILES_INVALID");
 					if ((each.at as number) < this.#now() - KEPT_MS || this.#sessions.has(each.workerId)) continue;
-					const files = new Map<string, { told: boolean; sentBack: boolean }>();
-					for (const file of each.files as { path?: unknown; told?: unknown; sentBack?: unknown }[])
+					const files = new Map<string, Marks>();
+					for (const file of each.files as {
+						path?: unknown;
+						kind?: unknown;
+						told?: unknown;
+						sentBack?: unknown;
+					}[])
 						if (typeof file?.path === "string")
-							files.set(file.path, { told: file.told === true, sentBack: file.sentBack === true });
+							files.set(file.path, {
+								kind: file.kind === "members" ? "members" : "changed",
+								told: file.told === true,
+								sentBack: file.sentBack === true,
+							});
 					if (files.size) this.#sessions.set(each.workerId, { at: each.at as number, files });
 				}
 			});
@@ -143,16 +193,28 @@ export class CodingUnsavedFiles {
 
 	note(workerId: string, paths: CodingFolderReportPaths): void {
 		const conflicts = paths.conflicts.filter(codingFileOfASession);
+		const reported = new Set(paths.denied.filter(codingFileOfASession));
+		const inside = (path: string) => {
+			for (let at = path.lastIndexOf("/"); at > 0; at = path.lastIndexOf("/", at - 1))
+				if (reported.has(path.slice(0, at))) return true;
+			return false;
+		};
+		const denied = new Set([...reported].filter((path) => !inside(path)));
 		const session = this.#sessions.get(workerId);
-		if (!session && conflicts.length === 0) return;
-		const files = session?.files ?? new Map<string, { told: boolean; sentBack: boolean }>();
+		if (!session && conflicts.length + denied.size === 0) return;
+		const files = session?.files ?? new Map<string, Marks>();
 		let changed = false;
 		for (const path of paths.saved) changed = files.delete(path) || changed;
-		for (const path of conflicts) {
-			if (files.size >= MAX_FILES && !files.has(path)) break;
-			files.set(path, { told: false, sentBack: false });
+		// WHY: a conflict is reported once, a denied file with every save for as long as it lies there.
+		for (const [path, { kind }] of [...files])
+			if (paths.whole && kind === "members" && !denied.has(path)) changed = files.delete(path) || changed;
+		const add = (path: string, kind: Marks["kind"]) => {
+			if (files.size >= MAX_FILES && !files.has(path)) return;
+			files.set(path, { kind, told: false, sentBack: false });
 			changed = true;
-		}
+		};
+		for (const path of conflicts) add(path, "changed");
+		for (const path of denied) if (files.get(path)?.kind !== "members") add(path, "members");
 		if (!changed) return;
 		this.#sessions.delete(workerId);
 		if (files.size) this.#sessions.set(workerId, { at: this.#now(), files });
@@ -161,26 +223,21 @@ export class CodingUnsavedFiles {
 	}
 
 	of(workerId: string): readonly CodingUnsavedFile[] {
-		return [...(this.#sessions.get(workerId)?.files ?? [])].map(([path, { told, sentBack }]) => ({
-			path,
-			told,
-			sentBack,
-		}));
+		return [...(this.#sessions.get(workerId)?.files ?? [])].map(([path, marks]) => ({ path, ...marks }));
 	}
 
 	words(workerId: string): CodingUnsavedWords | undefined {
-		const paths = this.of(workerId)
-			.filter((file) => !file.told)
-			.map((file) => file.path);
-		if (paths.length === 0) return undefined;
+		const files = this.of(workerId).filter((file) => !file.told);
+		if (files.length === 0) return undefined;
+		const paths = files.map((file) => file.path);
 		return {
-			text: commandWords(paths),
+			text: commandWords(files),
 			said: () => this.#mark(workerId, paths, (file) => ({ ...file, told: true })),
 		};
 	}
 
 	sentBack(workerId: string, paths: readonly string[]): void {
-		this.#mark(workerId, paths, () => ({ told: true, sentBack: true }));
+		this.#mark(workerId, paths, (file) => ({ ...file, told: true, sentBack: true }));
 	}
 
 	settled(workerId: string, paths: readonly string[]): void {
@@ -191,11 +248,7 @@ export class CodingUnsavedFiles {
 		while (this.#writing) await this.#writing;
 	}
 
-	#mark(
-		workerId: string,
-		paths: readonly string[],
-		next: (file: { told: boolean; sentBack: boolean }) => { told: boolean; sentBack: boolean } | undefined,
-	): void {
+	#mark(workerId: string, paths: readonly string[], next: (file: Marks) => Marks | undefined): void {
 		const session = this.#sessions.get(workerId);
 		if (!session || paths.length === 0) return;
 		for (const path of paths) {
