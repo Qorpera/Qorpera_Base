@@ -446,8 +446,9 @@ export interface ThreadLetter {
 	readonly letterId: string;
 	readonly at: string;
 	readonly mailbox: string;
-	readonly from: string;
-	readonly subject: string;
+	readonly from: string | null;
+	readonly subject: string | null;
+	readonly hasIt: { readonly agent: string; readonly routine: string } | null;
 }
 
 export interface ThreadLetterOther {
@@ -548,6 +549,12 @@ export interface ThreadWait {
 	readonly since: string;
 }
 
+export interface ThreadAsk {
+	readonly askId: string;
+	readonly says: string;
+	readonly at: string;
+}
+
 export interface ThreadSummary {
 	readonly threadId: string;
 	readonly number: number;
@@ -560,6 +567,7 @@ export interface ThreadSummary {
 	readonly whyCode: string | null;
 	readonly whyOwn: string | null;
 	readonly waits: readonly ThreadWait[];
+	readonly asks: ThreadAsk | null;
 	readonly doing: string | null;
 	readonly round: number;
 	readonly carries: ThreadCarries;
@@ -1023,6 +1031,8 @@ export const THREAD_PROMISES = {
 		"qorpera_answer_agreement is a member's own press: seen takes it, cannot gives it back, done and fell_through say what became of it. It names the version that was shown, and refuses with changed when there is a newer one. The first to take it has it. cannot and fell_through start a round of the thread, and so does seen when the agreement may be promised from then on, because those outside wait to hear it. Somebody who had taken it and leaves the company starts one too, as a word of the platform. When the thread is paused, has ended or threads are off, the company's check-in comes forward instead, and is given the agreement once. When none can run, or two hours later no letter to the one outside has gone out from that run or from a member, every owner and admin is told.",
 		"An agreement whose what, where, day, time, with or for has changed is another version. Who had taken it has to see it again, with what they saw before beside it, and until then it is not taken. One that is called off stands until they have seen that.",
 		"Who took it is told the day before and two hours before. What nobody has taken a day ahead is told to every owner and admin and to the one it is for, and once more two hours before; sooner than a day, at once; for a day without a time, until the end of that day; without a day, a day after it was made. Nobody is told the same twice.",
+		"hasIt on a letter in a turn is the agent, with its routine, that has taken the letter or is woken by it, and answers it. The thread is told of the letter and has nothing to answer there. null is a letter that wakes nobody: no routine listens to that mailbox, or the one that does can not be woken, or its run broke off.",
+		"letters in a turn holds the newest letters from outside: when each came, to which mailbox and who has it. from and subject are who wrote and what about where mails is true, and null where it is false.",
 		"sentLetters in a turn holds the last letters that went out for the thread, whoever sent them: itself, the agent whose card held one, or a member who corrected it, with the words that really go out and wordsBy naming whose they are. Each stands there once with its state: waits for a yes, allowed but not out yet, on_its_way, sent, maybe_sent when nobody knows whether it arrived, not_sent when it surely reached nobody. An answer from outside to any of them counts for the thread it was written for.",
 		"What a thread has to ask a member (a letter to somebody new, a doubt of the reviewer, a rule of the company, money) gets a card in the conversation of the agent it belongs to, and waits like a hand-in: waits on the thread names it, and the thread is not taken back for it. A yes to a letter without files sends exactly the letter that was shown, in the same step and without a run of anybody's; when it cannot go out, the yes is refused with the reason and the card still waits. A yes to anything else wakes the thread, which may make that call again with the same arguments: approved in a turn lists each such call with tool, title, arguments, by, at and until, it counts once, and after 7 days it lapses and the thread is told. A no wakes the thread too; for a thread's card qorpera_answer_action_review takes the member's words with it in p_rule_text, up to 2000 characters. Who may answer is as for every card; when the member it waits for has left or may only read, the owners and admins may.",
 		"A letter that waits for a yes keeps which agreements of its thread could be promised when it was judged, as far as they are with one of its receivers or nobody knows by which address. Once one of them is changed, called off, over, or whoever had taken it cannot any more, a yes is refused with that reason, the card closes itself within a minute in nobody's name, and the thread is woken and may write a new letter. While nobody here is told of agreements by mail, no yes sends a letter of a thread, and the card waits. A promise made without an agreement is not caught by this: there the reviewer alone stands in between.",
@@ -1069,6 +1079,7 @@ export const THREAD_PROMISES = {
 		"Hand-ins left open are answered before any branch is moved. The branch is moved between rounds only, for one reason only, what is settled, and only while nothing recorded waits in that repository and no hand-in of it is asked. One that was answered staged just now counts as recorded, whatever the claim said. Work that came later is the difference between the settled head and the branch, and is put on main as one commit. It can be told apart only when the settled head is an ancestor of the branch or is found again in it; otherwise nothing is moved.",
 		"Where that clashes, or work lies there uncommitted, nothing is moved either. In each of these cases stillHolds says to the agent what is still inside and how to get it out.",
 		"whyCode names the reason a thread stands for, so that a page never decides by the sentence in nowWhy. A thread that gives its goal back needs whoever pays for it, and nobody else.",
+		"asks on a thread is its question that has no answer yet, in its own words, also while it works; null when there is none and once it has ended. It waits for whoever pays for the thread, and needsYou counts it for nobody else.",
 		"waits on a thread names each hand-in that waits for a yes, how many things lie before its last one, and since when.",
 		"Refused work, dropped or undone, is found by history, and found again after a rebase, a new message, a cherry-pick, an amend and an interactive squash; with new work mixed into it, it is only reported. A hand-in that still holds it is answered refused, in the same words. What has landed is never a reason to refuse.",
 		"Refused work is not found after git merge --squash, after git reset --soft with a new commit, or after an amend that changes both message and content. That counts as typed anew and cannot be told from a new try, so a person sees that hand-in again.",
