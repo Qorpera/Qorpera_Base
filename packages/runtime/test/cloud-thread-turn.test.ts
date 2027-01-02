@@ -1293,6 +1293,54 @@ describe("letters", () => {
 			expect(judged[0]!.split("\n")).not.toContain("# The mandate");
 		});
 
+		it("hear only that they may write again when the other letter came after the question", async () => {
+			const says =
+				'Being found wrote to kim@example.invalid: "Your bike". Nothing of yours was sent. Say in knowsOf why yours is needed.';
+			const heardWhen = async (reason: string, since: object) => {
+				let heard = "";
+				const f = await threadTurnFixture({
+					turn: { ...MAILS },
+					mailTool: mailTool([]),
+					review: {
+						...awayReviewer([])!,
+						control: {
+							call: async (method) =>
+								method === "qorpera_record_action_review"
+									? { reviewId: "7a000000-0000-4000-8000-0000000000c1", decision: "deny", reason }
+									: begun,
+						},
+					},
+					claude: [
+						async (claude) => {
+							claude.options.attachReviewer?.({
+								review: async () => ({
+									decision: "allow",
+									ruleIds: [],
+									builtIn: "none",
+									reason: "It fits.",
+									proposedRule: null,
+								}),
+							});
+							f.database.answers.qorpera_thread_letter_asks = [asked({}), since];
+							heard = await claude.uses("send_mail", letter);
+							return "Done.";
+						},
+					],
+				});
+				expect((await f.run()).error).toBeUndefined();
+				return { heard, asks: f.database.given.qorpera_thread_letter_asks?.length };
+			};
+
+			const held = await heardWhen(says, asked({ held: true, says, others: [other] }));
+			expect(held.heard).toContain("Say in knowsOf why yours is needed.");
+			expect(held.heard).not.toMatch(/REVIEW_DENIED|Do not retry/);
+			expect(held.asks).toBe(2);
+
+			const denied = await heardWhen("It promises too much.", asked({ held: true, says, others: [other] }));
+			expect(denied.heard).toContain("REVIEW_DENIED: It promises too much.");
+			expect(denied.asks).toBe(1);
+		});
+
 		it("are judged beside a letter that says nothing", async () => {
 			const { judged } = await writes(asked({ others: [{ ...other, says: "" }] }));
 			expect(judged[0]).toContain('"subject":"Your bike","says":"","state":"sent"');

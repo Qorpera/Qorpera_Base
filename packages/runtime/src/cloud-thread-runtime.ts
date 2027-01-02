@@ -1011,6 +1011,7 @@ function threadMailTool(tool: CloudNativeTool): CloudNativeTool {
 	return { ...tool, inputSchema: { ...schema, properties: { ...schema.properties, knowsOf } } };
 }
 
+const HELD_WORDS = "Nothing of yours was sent.";
 const OTHERS_LETTER_CHARS = 600;
 
 function threadOthersWrote(others: readonly ThreadLetterOther[]): string {
@@ -1084,7 +1085,11 @@ function threadReview(
 				if (asked.held) return { run: false, text: asked.says! };
 				others = asked.others;
 			}
-			return await gate().check({ ...call, repeat: AFTER_A_YES, repeatElsewhere: AFTER_A_YES }, signal);
+			const judged = await gate().check({ ...call, repeat: AFTER_A_YES, repeatElsewhere: AFTER_A_YES }, signal);
+			if (judged.run || call.tool.name !== "send_mail" || !judged.text.includes(HELD_WORDS)) return judged;
+			// WHY: somebody wrote after the question above, and the refusal tells the thread to send again. The general words behind it would forbid just that.
+			const since = await calls.asksOfLetter(call.parsed, signal);
+			return since.held ? { run: false, text: since.says! } : judged;
 		},
 	};
 }
