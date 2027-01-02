@@ -1121,10 +1121,45 @@ describe("reviewing website proposals", () => {
 					[{ state: "running" }, "It can be seen once “New hero” is finished."],
 					[{ changes: [option(HERO_CHANGE, 1), option("other", 2)] }, "Pick a version of “New hero” first."],
 					[{ state: "failed" }, "“New hero” has to be fixed first."],
+					[
+						{ state: "failed", changes: [option(HERO_CHANGE, 1), option("other", 2)] },
+						"“New hero” has to be fixed first.",
+					],
+					[{ state: "needs_input" }, "Answer what “New hero” asks first."],
+					[{ state: "ready", question: { text: "Blue?", options: [] } }, "Answer what “New hero” asks first."],
 				] as const) {
 					const { text, asked, done } = await stacked(["src/b.ts"], {}, HERO_CHANGE, below);
 					expect(text(".surface-site-publish-idle")).toBe(`It builds on another change. ${line}`);
 					expect(asked().flat()).toEqual([]);
+					done();
+				}
+			});
+
+			it("asks for a pick where the other one is a finished version of an open set", async () => {
+				const { sessions, exploration } = directions("home", "Homepage");
+				const below = { ...sessions[1]!, changes: [{ ...sessions[1]!.changes[0]!, affectedPaths: ["src/b.ts"] }] };
+				const based = session([], {
+					id: SUMMIT,
+					title: "Summit plan",
+					changes: [
+						change(SUMMIT_CHANGE, 1, "staged", {
+							sessionId: SUMMIT,
+							affectedPaths: ["src/b.ts"],
+							previewBaseChangeIds: [below.changes[0]!.id],
+						}),
+					],
+					openChangeCount: 1,
+				});
+				for (const state of ["ready", "failed"] as const) {
+					const { press, text, done } = await sitePanel({
+						sessions: [sessions[0]!, { ...below, state }, sessions[2]!, based],
+						explorations: [exploration],
+						off: true,
+					});
+					await press(`layer:${SUMMIT}`);
+					expect(text(".surface-site-publish-idle")).toBe(
+						"It builds on another change. Pick a version of “Homepage” first.",
+					);
 					done();
 				}
 			});
