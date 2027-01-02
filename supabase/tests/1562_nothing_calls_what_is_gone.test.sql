@@ -32,14 +32,11 @@ end $$;
 
 create function public.qorpera_dropped() returns void language sql as 'select';
 create table public.qorpera_dropped_rows();
-create function public.qorpera_calls_it() returns trigger language plpgsql as $$
+do $$
 begin
-	-- once public.qorpera_never_was()
-	/* nor
-	   public.qorpera_never_was_either */
-	perform '--' || public.qorpera_dropped()::text;
-	perform 1 from public.qorpera_dropped_rows;
-	return null;
+	execute format('create function public.qorpera_calls_it() returns trigger language plpgsql as %L', concat_ws(E'\n', 'begin',
+		'-' || '- once public.qorpera_never_was()', '/' || E'* nor\npublic.qorpera_never_was_either */',
+		'perform ''--'' || public.qorpera_dropped()::text;', 'perform 1 from public.qorpera_dropped_rows;', 'return null;', 'end'));
 end $$;
 do $$
 begin
