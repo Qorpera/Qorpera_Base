@@ -4,6 +4,10 @@
 - `SurfaceSummary.yesPutsLive`: a yes alone can put a change of this page live.
 - `GoesLive` and `parseGoesLive`: everything that changes a page outside as soon as it is put live. One entry that can not be read refuses the whole list.
 - `liveGets`, `previewWithout`, `previewWithoutDatabase` and `untried` on `ThreadHandIn` and the entry kind `untried` (`threads.ts`), `startedWithout` and `startedWithoutDatabase` on a preview's frame (`surfaces.ts`): which keys a page gets, and what could not be tried or is missing in a preview. All optional.
+- A thread is told once when somebody else here has just written to the same person (`threads.ts`, migration `20261001541000`): `qorpera_thread_letter_asks` before a letter is reviewed, `knowsOf` on `send_mail` for what the thread knows of theirs.
+- A yes to a thread's waiting letter waits once for what others here have sent to the same person meanwhile (migration `20261001541000`): `othersSince` in `qorpera_read_letters`, `qorpera_letter_others_seen`, and `answer` null with `says` and `others` from `qorpera_answer_action_review`.
+- What a thread has to ask a member gets a card, and the answer comes back to the thread (`threads.ts`, migration `20261001540000`): `approved` in its turn, `resend` on its letters, and a member's words with a no. A yes to its letter sends exactly that letter, unless what it promises no longer holds; a yes to anything else lapses after 7 days. The same letter does not go out twice within a week.
+- Every letter of a thread stands in its turn, whoever sent it (`threads.ts`, migration `20261001538000`), each once with its state.
 - `threads` on `StandingWord` (`threads.ts`, migration `20261001533000`): who has heard a word to everybody, by name.
 - `answered` on `ThreadHandIn` and `whyOwn` on `ThreadSummary` (`threads.ts`, migration `20261001525500`): who answered a card and when, and the agent's own sentence when it gives its goal back.
 - `takesBack` (`TakesBack`, `threads.ts`, migration `20261001525000`): whether one press would take a live change back at once, now, with why not and the seconds it rests on. `takeBack` knows `not_built`.

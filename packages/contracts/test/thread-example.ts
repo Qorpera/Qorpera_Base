@@ -317,6 +317,21 @@ const entry: ThreadEntry = {
 	found: null,
 };
 
+const letterEntry: ThreadEntry = {
+	...entry,
+	seq: 17,
+	at: at(33),
+	says: 'No to your letter to kim@example.invalid, "Wednesday". It does not go ahead. Do not ask for the same again.\n\nWe have called them.',
+	handInId: null,
+	letter: {
+		kind: "no",
+		letterId: id(21),
+		to: ["kim@example.invalid"],
+		subject: "Wednesday",
+		word: "We have called them.",
+	},
+};
+
 const standingWord: StandingWord = {
 	wordId: id(20),
 	says: "We do not repair children's bikes any more.",
@@ -407,6 +422,32 @@ export const threadExample = {
 			},
 		},
 		answer: { recorded: true },
+	},
+	qorpera_thread_letter_asks: {
+		args: {
+			p_binding: binding,
+			p_request: {
+				from: "hello",
+				to: ["ann@example.com"],
+				subject: "A time for your bike",
+				text: "Does Wednesday at ten suit you?",
+			},
+		},
+		answer: {
+			schema: "qorpera.thread-letter/v1",
+			held: true,
+			says: 'Nothing of yours was sent. Booking wrote to ann@example.com, 2 Jan 10:05 UTC: "Your flat tyre". Read that first. If your letter is still needed, send it again and say in knowsOf what you know of theirs and why yours is needed.',
+			others: [
+				{
+					by: "Booking",
+					at: "2027-01-02T10:05:00.000Z",
+					to: "ann@example.com",
+					subject: "Your flat tyre",
+					says: "We come on Wednesday.",
+					state: "sent",
+				},
+			],
+		},
 	},
 	qorpera_thread_leaves: {
 		args: {
@@ -551,6 +592,7 @@ export const threadExample = {
 						looked: null,
 					},
 				},
+				letterEntry,
 			],
 			before: 11,
 			heardTo: 13,

@@ -3,6 +3,7 @@ import {
 	THREAD_CARRIES,
 	THREAD_ENTRY_KINDS,
 	THREAD_HAND_IN_STATES,
+	THREAD_LETTER_SIGNS,
 	THREAD_LIMITS,
 	THREAD_NOW,
 	THREAD_STATES,
@@ -12,6 +13,7 @@ import {
 	type ThreadChange,
 	type ThreadEntry,
 	type ThreadHandIn,
+	type ThreadLetterSign,
 	type ThreadList,
 	type ThreadLiveGets,
 	type ThreadPage,
@@ -143,6 +145,19 @@ export function parseThreads(value: unknown): ThreadsRead {
 	};
 }
 
+function parseLetterSign(value: unknown): ThreadLetterSign | null {
+	const letter = cloudRecord(value, "thread letter");
+	const kind = known(letter.kind, THREAD_LETTER_SIGNS);
+	if (!kind) return null;
+	return {
+		kind,
+		letterId: cloudUuid(letter.letterId, "thread letter"),
+		to: each(letter.to, "thread letter", (one) => words(one, "thread letter")),
+		subject: maybe(letter.subject ?? null, (said) => words(said, "thread letter")),
+		word: maybe(letter.word ?? null, (said) => words(said, "thread letter")),
+	};
+}
+
 export function parseThreadEntry(value: unknown): ThreadEntry {
 	const input = cloudRecord(value, "thread entry");
 	return {
@@ -178,6 +193,7 @@ export function parseThreadEntry(value: unknown): ThreadEntry {
 				answeredBy: maybe(question.answeredBy, (seq) => count(seq, "thread question")),
 			};
 		}),
+		...(input.letter === undefined || input.letter === null ? {} : { letter: parseLetterSign(input.letter) }),
 		about: maybe(input.about ?? null, (item) => {
 			const about = cloudRecord(item, "thread entry");
 			return { title: words(about.title, "thread entry"), saw: spoken(about.saw) };

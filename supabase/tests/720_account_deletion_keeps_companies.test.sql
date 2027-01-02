@@ -66,6 +66,8 @@ select pg_temp.acct_assert(not exists (
 		-- Which machines a member watched and when (20260930712000): the member's own record, no picture.
 		'qorpera_company_machine_screen_watches',
 		'qorpera_founding_presence_devices', 'qorpera_friendships',
+		-- WHY: up to when a person has seen what others wrote to the receiver of a waiting letter (20261001541000), nothing else. The card and the letters stay.
+		'qorpera_letter_others_shown',
 		'qorpera_gemini_key_tickets', 'qorpera_gemini_keys',
 		-- WHY: both hold only what a member's own login did and what they answered to it (20261001506000), nothing of a company.
 		'qorpera_login_outcomes', 'qorpera_login_troubles_left',
