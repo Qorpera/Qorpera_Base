@@ -390,6 +390,10 @@ describe("the platform's own answer about one commit", () => {
 		expect(
 			(await judged(PAGE, PAGE, { kept, built: { ...files, same: unknown, builtSecondsAgo: 120 } })).passed,
 		).toEqual({ answered: 0, left: 1 });
+		const silent = { ...kept, [shaOf(PAGE)]: [{ facts: {}, classes: {}, hiding: [] }] };
+		expect((await judged(PAGE, PAGE, { kept: silent, built: { ...files, same } })).answers).toMatchObject([
+			{ why: ["which_code_runs"] },
+		]);
 	});
 
 	it("says what it found and where", async () => {
