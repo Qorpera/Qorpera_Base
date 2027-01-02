@@ -162,7 +162,7 @@ machine has the same authority (below).
 
 **Which sessions share a machine.** A coding machine holds one member's sessions for one coding agent, one repository
 and one setup digest (Q1). Every view on it then has the same authority: the coding agent ∩ the member, with `QorperaOS/agents/`
-and `QorperaOS/rules/` read-only (contract 5.6; C1b's actor rule). Root can read every pass and mount on its machine, so a machine
+and `QorperaOS/rules/` read-only (contract 5.6; C1b's actor rule), and since `20261001551000` the vision, skills and the company's instruction files too. Root can read every pass and mount on its machine, so a machine
 that mixed agents would let one agent read through another agent's view, which breaks item 11's "each session mounts
 with its own authority". One repository per machine is item 11's "the repository's machine": the setup file sets it up
 and its snapshot is built from that repository (below). A session whose setup names `repositoryDependencies` uses its

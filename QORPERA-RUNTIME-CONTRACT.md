@@ -735,6 +735,15 @@ The automatic review (2026-09-25 amendment) is unchanged:
   because it is a file write. Members' own changes are not reviewed.
 - Coding sessions stay unreviewed, so in a coding session `QorperaOS/agents/`
   and `QorperaOS/rules/` are read-only.
+
+  > **Amended 2027-01-02.** So are `QorperaOS/vision/`, `QorperaOS/skills/` and
+  > the files that tell an agent how to work (`CLAUDE.md`, `AGENTS.md`,
+  > `.mcp.json`, `.claude/`) in every folder that is no app's repository.
+  > Members decide over them. A session puts the whole new text in
+  > its question or its summary, and a member, or an agent a member asks in a
+  > conversation, saves it. Such a file inside an app's repository is the app's
+  > and changes with it. Migration `20261001551000`.
+
 - Everything else applies at once, and any change can be restored from the
   version history.
 
@@ -2094,7 +2103,7 @@ Two libraries, both ordinary versioned Company File objects:
 
 | Library | Path | Who writes it |
 | --- | --- | --- |
-| company | `QorperaOS/skills/<name>/SKILL.md` | members and agents under the usual path authority; a protected path proposes |
+| company | `QorperaOS/skills/<name>/SKILL.md` | members and agents under the usual path authority, never a coding session (5.6); a protected path proposes |
 | agent (own) | `QorperaOS/agents/<agent-name>/skills/<name>/SKILL.md` in the agent's folder (5.6) | the agent itself, and members, under the usual path authority |
 
 Skill files have no path rule of their own. Every reader and writer finds an
