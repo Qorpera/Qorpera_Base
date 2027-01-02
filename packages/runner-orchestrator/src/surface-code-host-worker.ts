@@ -438,6 +438,15 @@ async function readSharedIdentityAssets(
 	return mounted;
 }
 
+const PUBLISHED_COMMIT_MISSING = "CODE_HOST_PUBLISHED_COMMIT_MISSING";
+const VERSION_NOT_READ = "The version to publish could not be read, so nothing was published. The page stays as it is.";
+
+function publishReadFailure(error: unknown, native: boolean): string {
+	return error instanceof CodeHostJobFailure && error.code === PUBLISHED_COMMIT_MISSING
+		? VERSION_NOT_READ
+		: surfaceFailureDetail(error, null, "Surface publish read failed", { native });
+}
+
 async function resolveMainHeadAndTree(
 	codeHostJob: CodeHostJob,
 	repository: CloudCodingRepository,
@@ -459,7 +468,7 @@ async function resolveMainHeadAndTree(
 			await run.gitOk(
 				run.repo,
 				["rev-parse", `${targetRef}^{commit}`, `${targetRef}^{tree}`],
-				"CODE_HOST_MAIN_MISSING",
+				explicitHeadSha ? PUBLISHED_COMMIT_MISSING : "CODE_HOST_MAIN_MISSING",
 			)
 		)
 			.toString("utf8")
@@ -3096,6 +3105,10 @@ export class SurfaceCodeHostWorker {
 			);
 			return true;
 		};
+		// WHY: without a commit the branch's head is published, which only a page's first publish may ask for. A job that names
+		// one, or was pinned to one, publishes that or nothing.
+		const named = explicitHeadSha !== null || Boolean(pub.payload.pinnedHeadSha);
+		if (named && !GIT_SHA.test(explicitHeadSha ?? "")) return await failPublish(VERSION_NOT_READ);
 		if (pub.publishTarget === "github_pr" || pub.publishTarget === "github_push") {
 			return await this.#publishToGitHub(
 				pub,
@@ -3156,9 +3169,7 @@ export class SurfaceCodeHostWorker {
 			prepared = ran.value;
 		} catch (error) {
 			if (signal.aborted) throw error;
-			return await failPublish(
-				surfaceFailureDetail(error, null, "Surface publish read failed", { native: Boolean(this.#nativeEdge) }),
-			);
+			return await failPublish(publishReadFailure(error, Boolean(this.#nativeEdge)));
 		}
 		return await this.#deliverPreparedSite(
 			{
@@ -3259,9 +3270,7 @@ export class SurfaceCodeHostWorker {
 			headSha = ran.value;
 		} catch (error) {
 			if (signal.aborted) throw error;
-			return await failPublish(
-				surfaceFailureDetail(error, null, "Surface publish read failed", { native: Boolean(this.#nativeEdge) }),
-			);
+			return await failPublish(publishReadFailure(error, Boolean(this.#nativeEdge)));
 		}
 		const baseBranch = pub.defaultBranch?.trim() || "main";
 		const formatFailure = (outcome: Extract<CodeGitHubSyncOutcome, { state: "refused" | "failed" }>): string => {
