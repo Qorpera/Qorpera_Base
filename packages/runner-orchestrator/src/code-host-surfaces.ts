@@ -1237,7 +1237,8 @@ export interface VerifyStagedSurfaceBranchResult {
 	readonly restored: readonly string[];
 }
 
-export async function pathsNotAsCommitted(
+// WHY: a file git ignores, or one never added, differs from the commit too, and is in none.
+export async function pathsWrittenOverByCommit(
 	job: CodeHostJob,
 	input: {
 		readonly repository: CloudCodingRepository;
@@ -1248,7 +1249,8 @@ export async function pathsNotAsCommitted(
 ): Promise<readonly string[]> {
 	if (!isUuid(input.workerId) || input.paths.length === 0) throw new Error("INVALID_CODE_HOST_JOB");
 	const headSha = assertSha(input.headSha);
-	return await withJob(job, input.repository, async (run) => {
+	const repository = keptRepositoryOf(input.repository);
+	return await withJob(job, repository, async (run) => {
 		await prepareKeptArea(run);
 		const names = async (args: readonly string[]) => {
 			const found = await run.gitOk(
@@ -1265,7 +1267,11 @@ export async function pathsNotAsCommitted(
 			...(await names(["diff", ...how, "-z", headSha])),
 			...(await names(["ls-files", "--others", "-z"])),
 		]);
-		return input.paths.filter((path) => differing.has(path));
+		const main = await run.ref(`refs/heads/${repository.baseBranch}`);
+		const base = main ? await run.git(run.repo, ["merge-base", headSha, main]) : undefined;
+		if (base?.status !== 0) return input.paths.filter((path) => differing.has(path));
+		const own = new Set(await names(["diff", ...how, "-z", base.stdout.toString("utf8").trim(), headSha]));
+		return input.paths.filter((path) => differing.has(path) && own.has(path));
 	});
 }
 

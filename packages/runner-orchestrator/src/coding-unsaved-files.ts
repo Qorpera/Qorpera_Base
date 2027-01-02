@@ -16,6 +16,8 @@ const MAX_FILES = 200;
 const KEPT_MS = 30 * 24 * 60 * 60_000;
 const NAMED = 5;
 const NAMED_BYTES = 1200;
+const NAMED_BY_A_COMMAND = 50;
+const NAMED_BY_A_COMMAND_BYTES = 6000;
 const GIT_OWN = /^code\/[^/]+\/[^/]+\/repo\.git(?:\/|$)/;
 
 export interface CodingFolderReportPaths {
@@ -56,40 +58,57 @@ export function codingPathInARepository(path: string): boolean {
 	return path.toLowerCase().startsWith("code/");
 }
 
-function named(paths: readonly string[]): string {
-	const shown: string[] = [];
-	for (const path of paths.slice(0, NAMED)) {
-		const name = JSON.stringify(`/company/${path}`);
-		if (shown.length && Buffer.byteLength([...shown, name].join(", ")) > NAMED_BYTES) break;
-		shown.push(name);
-	}
-	return paths.length > shown.length
-		? `${shown.join(", ")} and ${paths.length - shown.length} more`
-		: shown.join(", ");
+// WHY: a file's name may hold characters that turn the reading order round or end a line. An agent should see them.
+const HIDDEN = /[\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
+
+function nameOf(path: string): string {
+	const shown = (one: string) => `\\u${one.charCodeAt(0).toString(16).padStart(4, "0")}`;
+	return JSON.stringify(`/company/${path}`).replaceAll(HIDDEN, shown);
 }
 
-function changedWords(paths: readonly string[]): string {
+function fitting<T extends string | CodingUnsavedFile>(files: readonly T[], most: number, bytes: number): readonly T[] {
+	let used = 0;
+	const fits = files.slice(0, most).findIndex((file) => {
+		used += Buffer.byteLength(nameOf(typeof file === "string" ? file : file.path)) + 2;
+		return used > bytes;
+	});
+	return files.slice(0, fits < 0 ? most : Math.max(1, fits));
+}
+
+const list = (paths: readonly string[]) => paths.map(nameOf).join(", ");
+
+function named(paths: readonly string[]): string {
+	const shown = fitting(paths, NAMED, NAMED_BYTES);
+	const rest = paths.length - shown.length;
+	return rest ? `${list(shown)} and ${rest} more, which your next commands name` : list(shown);
+}
+
+function changedWords(paths: readonly string[], inRepository: boolean): string {
 	const one = paths.length === 1;
 	return [
-		`Qorpera: ${one ? "a file" : `${paths.length} files`} you wrote ${one ? "was" : "were"} not saved: ${named(paths)}.`,
+		`Qorpera: ${one ? "a file" : `${paths.length} files`} you wrote ${one ? "was" : "were"} not saved: ${list(paths)}.`,
 		`${one ? "It had" : "They had"} been changed since you last read ${one ? "it" : "them"}, by another session, a person or a change that landed, and the folder keeps that text.`,
-		`If you have committed ${one ? "the file" : "them"}, your text is in your commit.`,
-		`Read ${one ? "the file" : "each file"} again, put both texts together, save and commit.`,
-		"Until then, do not commit everything that lies in the checkout: that would take your own change back.\n",
+		...(inRepository
+			? [
+					`If you have committed ${one ? "the file" : "them"}, your text is in your commit.`,
+					`Read ${one ? "the file" : "each file"} again, put both texts together, save and commit.`,
+					"Until then, do not commit everything that lies in the checkout: that would take your own change back.",
+				]
+			: [`Read ${one ? "the file" : "each file"} again, put both texts together and save ${one ? "it" : "them"}.`]),
 	].join(" ");
 }
 
-function membersWords(files: readonly CodingUnsavedFile[]): string {
+function membersWords(files: readonly CodingUnsavedFile[], names: (paths: readonly string[]) => string): string {
 	const [single, folders] = [pathsOf(files, "members"), pathsOf(files, "members-folder")];
 	const one = files.length === 1;
 	const said: string[] = [];
 	if (single.length)
 		said.push(
-			`${named(single)} ${single.length === 1 ? "was not saved: this file is" : "were not saved: these files are"} for members of the company.`,
+			`${names(single)} ${single.length === 1 ? "was not saved: this file is" : "were not saved: these files are"} for members of the company.`,
 		);
 	if (folders.length)
 		said.push(
-			`${named(folders)} ${folders.length === 1 ? "was" : "were"} not saved with everything in ${folders.length === 1 ? "it" : "them"}, because something in there is for members of the company. Save the rest in a new folder without that.`,
+			`${names(folders)} ${folders.length === 1 ? "was" : "were"} not saved with everything in ${folders.length === 1 ? "it" : "them"}, because something in there is for members of the company. Save the rest in a new folder without that.`,
 		);
 	said.push(
 		`Only your machine shows your text, so reading ${one ? "it" : "them"} again tells you nothing.`,
@@ -105,41 +124,72 @@ function membersWords(files: readonly CodingUnsavedFile[]): string {
 const pathsOf = (files: readonly CodingUnsavedFile[], kind: Marks["kind"]) =>
 	files.filter((file) => file.kind === kind).map((file) => file.path);
 
-function commandWords(files: readonly CodingUnsavedFile[]): string {
+function commandWords(files: readonly CodingUnsavedFile[], rest: number): string {
 	const changed = pathsOf(files, "changed");
+	const [inside, outside] = [
+		changed.filter(codingPathInARepository),
+		changed.filter((path) => !codingPathInARepository(path)),
+	];
 	const members = files.filter((file) => file.kind !== "changed");
-	return `${changed.length ? changedWords(changed) : ""}${members.length ? `Qorpera: ${membersWords(members)}\n` : ""}`;
+	return [
+		...(inside.length ? [changedWords(inside, true)] : []),
+		...(outside.length ? [changedWords(outside, false)] : []),
+		...(members.length ? [`Qorpera: ${membersWords(members, list)}`] : []),
+		...(rest
+			? [
+					`Qorpera: ${rest} more ${rest === 1 ? "file was" : "files were"} not saved. Your next command names ${rest === 1 ? "it" : "them"}.`,
+				]
+			: []),
+	]
+		.map((line) => `${line}\n`)
+		.join("");
+}
+
+export interface CodingFilesSentBack {
+	readonly committed?: readonly string[];
+	readonly lost?: readonly string[];
+	readonly outside?: readonly string[];
+	readonly members?: readonly CodingUnsavedFile[];
 }
 
 export class CodingFilesUnsaved extends Error {
 	readonly summary: string;
-	constructor(
-		headSha: string,
-		files: {
-			readonly committed: readonly string[];
-			readonly lost: readonly string[];
-			readonly members?: readonly CodingUnsavedFile[];
-		},
-	) {
+	readonly named: readonly string[];
+	constructor(headSha: string | null, files: CodingFilesSentBack) {
 		super("CODING_FILES_UNSAVED");
 		this.name = "CodingFilesUnsaved";
-		const { committed, lost, members = [] } = files;
+		const { committed = [], lost = [], outside = [], members = [] } = files;
+		const names: string[] = [];
+		const name = (paths: readonly string[]) => {
+			names.push(...fitting(paths, NAMED, NAMED_BYTES));
+			return named(paths);
+		};
 		const said = ["Not handed in yet."];
-		if (committed.length + lost.length) said.push("Somebody else has changed files in it since you last read them.");
+		if (committed.length + lost.length + outside.length)
+			said.push("Somebody else has changed files you wrote since you last read them.");
 		if (committed.length)
 			said.push(
-				`Your text of ${named(committed)} is in your commit ${headSha.slice(0, 12)} and would replace theirs; the checkout has theirs.`,
+				`Your text of ${name(committed)} is in your commit ${(headSha ?? "").slice(0, 12)} and would replace theirs; the checkout has theirs.`,
 			);
 		if (lost.length)
 			said.push(
-				`Your text of ${named(lost)} was not saved, and it is not in your commit either; the checkout has theirs.`,
+				`Your text of ${name(lost)} was not saved, and it is not in your commit either; the checkout has theirs.`,
 			);
 		if (committed.length + lost.length)
 			said.push("Read each of these files in the checkout again, put both texts together and commit.");
-		if (members.length) said.push(membersWords(members));
+		if (outside.length)
+			said.push(
+				`Your text of ${name(outside)} was not saved; the company folder has theirs. Read it there again, put both texts together and save.`,
+			);
+		if (members.length) said.push(membersWords(members, name));
 		// WHY: no [code=...] here. The database takes a failed turn's words with one for a fault of ours and replaces them.
-		said.push("Then hand the work in again. For these files it comes back only this once.");
+		said.push(
+			members.some((file) => codingPathInARepository(file.path))
+				? "Then hand the work in again."
+				: "Then hand the work in again. For these files it comes back only this once.",
+		);
 		this.summary = said.join(" ");
+		this.named = names;
 	}
 }
 
@@ -176,8 +226,7 @@ export class CodingUnsavedFiles {
 				if (kept?.schema !== SCHEMA || !Array.isArray(kept.sessions))
 					throw new Error("CODING_UNSAVED_FILES_INVALID");
 				for (const each of kept.sessions as { workerId?: unknown; at?: unknown; files?: unknown }[]) {
-					if (!isUuid(each?.workerId) || !Number.isSafeInteger(each.at) || !Array.isArray(each.files))
-						throw new Error("CODING_UNSAVED_FILES_INVALID");
+					if (!isUuid(each?.workerId) || !Number.isSafeInteger(each.at) || !Array.isArray(each.files)) continue;
 					if ((each.at as number) < this.#now() - KEPT_MS || this.#sessions.has(each.workerId)) continue;
 					const files = new Map<string, Marks>();
 					for (const file of each.files as {
@@ -201,7 +250,7 @@ export class CodingUnsavedFiles {
 		}
 	}
 
-	note(workerId: string, paths: CodingFolderReportPaths): void {
+	note(workerId: string, paths: CodingFolderReportPaths): boolean {
 		const conflicts = paths.conflicts.filter(codingFileOfASession);
 		const reported = new Set(paths.denied.filter(codingFileOfASession));
 		const top = (path: string) => {
@@ -217,7 +266,7 @@ export class CodingUnsavedFiles {
 			else if (!denied.has(path)) denied.set(path, "members");
 		}
 		const session = this.#sessions.get(workerId);
-		if (!session && conflicts.length + denied.size === 0) return;
+		if (!session && conflicts.length + denied.size === 0) return true;
 		const files = session?.files ?? new Map<string, Marks>();
 		let changed = false;
 		for (const path of paths.saved) changed = files.delete(path) || changed;
@@ -231,11 +280,15 @@ export class CodingUnsavedFiles {
 		};
 		for (const path of conflicts) add(path, "changed");
 		for (const [path, kind] of denied) if (files.get(path)?.kind !== kind) add(path, kind);
-		if (!changed) return;
+		const recorded =
+			conflicts.every((path) => files.get(path)?.kind === "changed") &&
+			[...denied].every(([path, kind]) => files.get(path)?.kind === kind);
+		if (!changed) return recorded;
 		this.#sessions.delete(workerId);
 		if (files.size) this.#sessions.set(workerId, { at: this.#now(), files });
 		while (this.#sessions.size > MAX_SESSIONS) this.#sessions.delete(this.#sessions.keys().next().value as string);
 		this.#write();
+		return recorded;
 	}
 
 	of(workerId: string): readonly CodingUnsavedFile[] {
@@ -243,17 +296,19 @@ export class CodingUnsavedFiles {
 	}
 
 	words(workerId: string): CodingUnsavedWords | undefined {
-		const files = this.of(workerId).filter((file) => !file.told);
-		if (files.length === 0) return undefined;
+		const untold = this.of(workerId).filter((file) => !file.told);
+		if (untold.length === 0) return undefined;
+		const files = fitting(untold, NAMED_BY_A_COMMAND, NAMED_BY_A_COMMAND_BYTES);
 		const paths = files.map((file) => file.path);
 		return {
-			text: commandWords(files),
+			text: commandWords(files, untold.length - files.length),
 			said: () => this.#mark(workerId, paths, (file) => ({ ...file, told: true })),
 		};
 	}
 
-	sentBack(workerId: string, paths: readonly string[]): void {
-		this.#mark(workerId, paths, (file) => ({ ...file, told: true, sentBack: true }));
+	sentBack(workerId: string, paths: readonly string[], named: readonly string[] = paths): void {
+		const told = new Set(named);
+		this.#mark(workerId, paths, (file, path) => ({ ...file, told: file.told || told.has(path), sentBack: true }));
 	}
 
 	settled(workerId: string, paths: readonly string[]): void {
@@ -264,13 +319,13 @@ export class CodingUnsavedFiles {
 		while (this.#writing) await this.#writing;
 	}
 
-	#mark(workerId: string, paths: readonly string[], next: (file: Marks) => Marks | undefined): void {
+	#mark(workerId: string, paths: readonly string[], next: (file: Marks, path: string) => Marks | undefined): void {
 		const session = this.#sessions.get(workerId);
 		if (!session || paths.length === 0) return;
 		for (const path of paths) {
 			const file = session.files.get(path);
 			if (!file) continue;
-			const marked = next(file);
+			const marked = next(file, path);
 			if (marked) session.files.set(path, marked);
 			else session.files.delete(path);
 		}
@@ -299,8 +354,12 @@ export class CodingUnsavedFiles {
 			at,
 			files: [...files].map(([path, marks]) => ({ path, ...marks })),
 		}));
-		const bytes = Buffer.from(JSON.stringify({ schema: SCHEMA, sessions }));
-		if (bytes.length > STORE_BYTES) throw new Error("CODING_UNSAVED_FILES_TOO_MANY");
+		// WHY: past its bound the record loses the sessions nobody has heard of for the longest, not all of them.
+		let bytes = Buffer.from(JSON.stringify({ schema: SCHEMA, sessions }));
+		while (bytes.length > STORE_BYTES && sessions.length > 1) {
+			sessions.splice(0, Math.ceil(sessions.length / 10));
+			bytes = Buffer.from(JSON.stringify({ schema: SCHEMA, sessions }));
+		}
 		await this.#assert(checked);
 		await mkdir(this.#root, { mode: 0o700 }).catch((error: unknown) => {
 			if (!code(error, "EEXIST")) throw error;

@@ -75,6 +75,8 @@ export interface CodingFolderBoundaryView {
 	readonly refused?: string;
 	readonly conflicts?: number;
 	readonly denied?: number;
+	readonly deniedInCheckouts?: number;
+	readonly recorded?: true;
 }
 
 /** Whether a view's boundary saved all it had: a report, with every changed path saved and nothing refused whole. */
@@ -125,20 +127,23 @@ export function codingFolderBoundarySaving(boundary: CodingFolderBoundary, viewI
 	);
 }
 
-// WHY: these two stand in the way of no hand-in. A file that changed is in the commit, and the session is asked to put both
-// texts together. One that is for members and in no repository is no part of the work; in a checkout it would land with
-// the commit, so there it holds the hand-in back like any other path that is not saved.
-export function codingFolderOnlyToldFiles(boundary: CodingFolderBoundary, viewId: string | undefined): boolean {
+// WHY: a file that changed is in the commit, and the session is asked to put both texts together. One that is for members
+// and in no repository is no part of the work; in a checkout it would land with the commit, so there it holds it back.
+// Counts are not enough: a file nobody wrote down would be handed in without a word.
+export function codingFolderToldFiles(
+	boundary: CodingFolderBoundary,
+	viewId: string | undefined,
+): "pass" | "blocked" | undefined {
 	const view = boundary.views.find((each) => each.viewId === viewId);
-	return (
-		boundary.reads === "released" &&
-		view !== undefined &&
-		view.error === undefined &&
-		view.refused === undefined &&
-		view.unsaved !== undefined &&
-		view.unsaved > 0 &&
-		(view.conflicts ?? 0) + (view.denied ?? 0) === view.unsaved
-	);
+	if (
+		boundary.reads !== "released" ||
+		!view?.unsaved ||
+		!view.recorded ||
+		view.refused !== undefined ||
+		(view.conflicts ?? 0) + (view.denied ?? 0) !== view.unsaved
+	)
+		return undefined;
+	return view.deniedInCheckouts ? "blocked" : "pass";
 }
 
 /** Why a boundary holds the machine's output back, as a code's reason (`[A-Z][A-Z0-9_]{0,63}`), or undefined when it
@@ -231,7 +236,7 @@ export interface CodingFolderControlOptions {
 	/** A machine's secret values for the service's save check (5j-5 (a)), as keyed hashes, or undefined while they are
 	 * not known here. Sent before each boundary, so none saves under an older set. Absent, none is sent. */
 	readonly secrets?: (machine: string) => CodingFolderSecretSet | undefined;
-	readonly onPaths?: (viewId: string, paths: CodingFolderReportPaths) => void;
+	readonly onPaths?: (viewId: string, paths: CodingFolderReportPaths) => boolean;
 }
 
 /** What a send of a machine's set came to (`CodingFolderControl.secrets`). */
@@ -283,22 +288,27 @@ export class CodingFolderControl {
 			!Array.isArray(answer.views)
 		)
 			throw new Error(INVALID);
-		const told: [string, CodingFolderReportPaths][] = [];
+		const told = new Map<string, CodingFolderReportPaths>();
 		const views = answer.views.map((value: unknown) => {
 			const view = objectOf(value);
 			const keys = view ? Object.keys(view).sort().join() : "";
 			if (!view || !isUuid(view.viewId)) throw new Error(INVALID);
 			if (keys === "report,viewId") {
 				const { paths, ...report } = reportOf(view.report);
-				told.push([view.viewId, paths]);
-				return Object.freeze({ viewId: view.viewId, ...report });
+				told.set(view.viewId, paths);
+				return { viewId: view.viewId, ...report };
 			}
 			if (keys !== "error,viewId") throw new Error(INVALID);
-			return Object.freeze({ viewId: view.viewId, error: errorCode(view.error) });
+			return { viewId: view.viewId, error: errorCode(view.error) };
 		});
 		if (new Set(views.map((view) => view.viewId)).size !== views.length) throw new Error(INVALID);
-		for (const [viewId, paths] of told) this.#onPaths?.(viewId, paths);
-		return Object.freeze({ machine, reads: answer.reads as CodingFolderReads, views: Object.freeze(views) });
+		const kept = views.map((view) => {
+			const paths = told.get(view.viewId);
+			const recorded = paths !== undefined && this.#onPaths?.(view.viewId, paths) === true;
+			const unsaved = paths !== undefined && paths.conflicts.length + paths.denied.length > 0;
+			return Object.freeze(recorded && unsaved ? { ...view, recorded: true as const } : view);
+		});
+		return Object.freeze({ machine, reads: answer.reads as CodingFolderReads, views: Object.freeze(kept) });
 	}
 
 	async releaseReads(machine: string, signal: AbortSignal): Promise<CodingFolderReadsRelease> {
@@ -519,6 +529,7 @@ function reportOf(value: unknown): {
 	refused?: string;
 	conflicts?: number;
 	denied?: number;
+	deniedInCheckouts?: number;
 	paths: CodingFolderReportPaths;
 } {
 	const report = objectOf(value);
@@ -565,7 +576,7 @@ function reportOf(value: unknown): {
 		if (entry.outcome === "refused" && SECRET_UNCHECKED.includes(entry.reason as string)) uncheckedRefused++;
 		if (entry.outcome === "waiting" && entry.reason === CHECK_RUNNING) checking++;
 	}
-	const outside = denied.filter((path) => !codingPathInARepository(path)).length;
+	const deniedInCheckouts = denied.filter(codingPathInARepository).length;
 	return {
 		unsaved,
 		...(unsavedOutcome === undefined ? {} : { unsavedOutcome }),
@@ -574,7 +585,8 @@ function reportOf(value: unknown): {
 		...(checking === 0 ? {} : { checking }),
 		...(report.refused === undefined ? {} : { refused: report.refused as string }),
 		...(conflicts.length === 0 ? {} : { conflicts: conflicts.length }),
-		...(outside === 0 ? {} : { denied: outside }),
+		...(denied.length === 0 ? {} : { denied: denied.length }),
+		...(deniedInCheckouts === 0 ? {} : { deniedInCheckouts }),
 		paths: { conflicts, denied, saved, whole: report.refused === undefined && report.paths.length < WHOLE_REPORT },
 	};
 }

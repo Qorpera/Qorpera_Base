@@ -694,12 +694,14 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 			else omitted.delete(machineId);
 			return set;
 		};
-		const unsaved = new CodingUnsavedFiles({ root: posix.join(journalRoot, "folder-unsaved"), assert: (signal) => storage.assertControl(signal), report: logCodeRecord });
+		// WHY: a storage object runs one check at a time and refuses a second. So each writer has its own, or one of two fails.
+		const unsavedStorage = createCodingNasStorage(config.storagePolicy);
+		const unsaved = new CodingUnsavedFiles({ root: posix.join(journalRoot, "folder-unsaved"), assert: (signal) => unsavedStorage.assertControl(signal), report: logCodeRecord });
 		await unsaved.load(AbortSignal.timeout(10_000)).catch(() => undefined);
 		const folderControl: CodingFolderControl = new CodingFolderControl({ ...(config.folder.controlSocket ? { path: config.folder.controlSocket } : {}), secrets,
 			onPaths: (viewId, paths) => {
 				const workerId = views.workerOf(viewId);
-				if (workerId) unsaved.note(workerId, paths);
+				return workerId !== undefined && unsaved.note(workerId, paths);
 			} });
 		const records = { root: posix.join(journalRoot, "folder-views"), assert: (signal: AbortSignal) => storage.assertControl(signal) };
 		const views = new CodingFolderViews({ control, folder: folderControl, client: lxd, agent, program, records });
