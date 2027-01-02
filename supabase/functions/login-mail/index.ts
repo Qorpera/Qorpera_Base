@@ -9,6 +9,7 @@ import { getCachedPostgrestClient } from "../_shared/postgrest-rpc.ts";
 import { sendResendEmail } from "../_shared/resend-email.ts";
 import { parseAgreementMails, sendAgreementMails } from "./agreement-mail.ts";
 import { parseLoginMails, sendLoginMails } from "./login-mail.ts";
+import { parseWaitingMails, sendWaitingMails } from "./waiting-mail.ts";
 
 const BATCH = 10;
 const BUDGET_MS = 40_000;
@@ -92,5 +93,35 @@ Deno.serve(async (request) => {
 		},
 		{ budgetMs: BUDGET_MS - (Date.now() - began), paceMs: PACE_MS },
 	);
-	return jsonResponse({ ...result, agreements: told });
+	const waiting = await withAbortSignal(
+		client.rpc("qorpera_claim_waiting_mails", { p_limit: BATCH, p_lease_id: crypto.randomUUID() }),
+		request.signal,
+	);
+	if (waiting.error?.code === NO_SUCH_CALL) return jsonResponse({ ...result, agreements: told });
+	if (waiting.error) return jsonResponse({ ...result, agreements: told, error: "Waiting mail claim failed" }, 503);
+	let claimedWaiting: ReturnType<typeof parseWaitingMails>;
+	try {
+		claimedWaiting = parseWaitingMails(waiting.data);
+	} catch {
+		return jsonResponse({ ...result, agreements: told, error: "Waiting mail claim was invalid" }, 503);
+	}
+	const waits = await sendWaitingMails(
+		claimedWaiting,
+		appUrl,
+		(mail, key) => sendResendEmail(resendApiKey, { from, ...mail }, key),
+		{
+			finish: async (lease, answer) => {
+				const { error: refused } = await client.rpc("qorpera_finish_waiting_mail", {
+					p_mail_id: lease.mailId,
+					p_lease_id: lease.leaseId,
+					p_provider_message_id: "messageId" in answer ? answer.messageId : null,
+					p_error: "error" in answer ? answer.error : null,
+					p_retryable: "error" in answer && answer.retryable,
+				});
+				if (refused) throw new Error("The waiting mail was not recorded");
+			},
+		},
+		{ budgetMs: BUDGET_MS - (Date.now() - began), paceMs: PACE_MS },
+	);
+	return jsonResponse({ ...result, agreements: told, waiting: waits });
 });

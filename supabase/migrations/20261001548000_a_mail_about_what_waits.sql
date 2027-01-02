@@ -92,6 +92,7 @@ returns table (key text, kind text, name text, says text, number integer, since 
 		coalesce((select staff.display_name from public.qorpera_profile_staff as staff where staff.profile_id = p_profile_id and staff.staff_agent_id = (need.told ->> 'staffAgentId')::uuid), need.told ->> 'title', need.told ->> 'surfaceTitle'),
 		need.told ->> 'what', (need.told ->> 'count')::integer, (need.told ->> 'since')::timestamptz, case when need.told ->> 'kind' = 'question' then 'still' end,
 		case when need.told ->> 'kind' like 'letter%' and need.told ->> 'sessionId' is not null then 'letters/' || (need.told ->> 'sessionId')
+			when need.told ->> 'mailThread' is not null then 's/inbox/' || (need.told ->> 'mailThread')
 			when need.told ->> 'surfaceSlug' is not null and not public.qorpera_threads_on(p_profile_id) then 's/' || (need.told ->> 'surfaceSlug')
 			when need.told ->> 'surfaceSlug' is not null and need.told ->> 'sessionId' is not null then 'session/' || (need.told ->> 'sessionId')
 			when need.told ->> 'surfaceSlug' is not null then 'thing/' || (need.told ->> 'surfaceSlug')
