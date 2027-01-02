@@ -1,6 +1,7 @@
 import type { Letter } from "../cloud/letters.ts";
 import { t } from "../ui/preferences.ts";
 import { clockWords } from "./company-words.ts";
+import { listed } from "./thread-words.ts";
 
 export function letterWhyWords(letter: Letter, mine: (name: string) => boolean, now: number): string {
 	const { why, to, answersTo } = letter;
@@ -39,7 +40,17 @@ export function letterWhyWords(letter: Letter, mine: (name: string) => boolean, 
 		case "asks_rule":
 			return t("It asks, because one of your rules says: “{rule}”.", { rule: why.says ?? "" });
 		case "first_letter":
-			return t("It asks, because nobody here has written with {name} before.", { name: who });
+		case "first_answer": {
+			const name = why.who ? listed(why.who.split(", ")) : who;
+			if (letter.state !== "waits")
+				return t("It asked, because nobody here had written to {name} before.", { name });
+			return [
+				why.kind === "first_letter"
+					? t("It asks, because nobody here has written with {name} before.", { name })
+					: t("It asks, because nobody here has written to {name} before.", { name }),
+				t("After a yes, agents may write to them without asking."),
+			].join(" ");
+		}
 		case "doubt":
 			return why.says
 				? t("It asks, because its check was in doubt: “{reason}”", { reason: why.says })
