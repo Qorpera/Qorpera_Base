@@ -1,8 +1,3 @@
--- What a thread has to ask a member gets its card, and the answer reaches the thread. Background workers of an agent make no
--- cards, because they report to the agent that started them. A thread reports to nobody: without a card nobody could say yes,
--- not even to its first letter to somebody. A yes to a letter sends exactly the letter that was shown. A yes to anything else
--- wakes the thread, which makes that call again within 7 days. A no wakes it with the member's words.
-
 do $$
 begin
 	if to_regprocedure('public.qorpera_thread_mails(public.qorpera_threads)') is null then
@@ -119,7 +114,6 @@ create or replace function public.qorpera_send_agent_mail(p_binding jsonb, p_cal
 returns jsonb language plpgsql security definer set search_path = '' as $$
 declare v_run constant public.qorpera_execution_runs := public.qorpera_native_tool_locked_run(p_binding);
 begin
-	-- Work the wake allows: acknowledged, the company neither paused nor being deleted, no final answer yet.
 	perform public.qorpera_assert_wake_work_allowed(v_run.id);
 	return public.qorpera_queue_agent_mail(v_run.id, p_binding, p_call_id, p_request);
 end $$;
