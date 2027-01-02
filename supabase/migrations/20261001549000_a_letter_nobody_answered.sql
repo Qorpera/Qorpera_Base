@@ -24,10 +24,9 @@ returns boolean language sql immutable security definer set search_path = '' as 
 	select coalesce(p_message -> 'automated' = 'true'::jsonb and coalesce(lower(btrim(split_part(p_message ->> 'autoSubmitted', ';', 1))), 'no') = 'no' and coalesce(lower(btrim(p_message ->> 'precedence')), 'list') = 'list'
 		and coalesce(p_message ->> 'listId', p_message ->> 'precedence') is not null, false)
 $$;
-update public.qorpera_mail_received as letter set through_list = true from (select known.delivery_id from public.qorpera_mail_received as known join public.qorpera_event_deliveries as delivery on delivery.id = known.delivery_id and delivery.body is not null
-	where known.automated and known.received_at > now() - interval '8 days' order by known.received_at desc limit 5000) as stored
-join public.qorpera_event_deliveries as kept on kept.id = stored.delivery_id
-where letter.delivery_id = stored.delivery_id and public.qorpera_mail_through_a_list(public.qorpera_mail_json_object(convert_from(kept.body, 'UTF8')));
+update public.qorpera_mail_received as letter set through_list = true from (select delivery.id, delivery.body from public.qorpera_event_deliveries as delivery
+	where delivery.body is not null and delivery.event_type = 'mail.received' and delivery.received_at > now() - interval '8 days' order by delivery.received_at desc limit 5000) as stored
+where letter.delivery_id = stored.id and letter.automated and public.qorpera_mail_through_a_list(public.qorpera_mail_json_object(convert_from(stored.body, 'UTF8')));
 do $do$
 declare v_i integer; v_count integer; v_call constant text := 'public.qorpera_mail_received_note(uuid,public.qorpera_company_mailboxes,timestamptz,jsonb,text,text,text)'; v_definition text := pg_catalog.pg_get_functiondef(v_call::regprocedure);
 	v_patches constant text[][] := array[
