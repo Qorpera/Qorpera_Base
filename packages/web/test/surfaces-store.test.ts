@@ -370,7 +370,7 @@ describe("SurfacesStore", () => {
 					...one,
 					changes: one.changes.map((change, index) => ({
 						...change,
-						dependsOnChangeIds: index === 1 ? [one.changes[0]!.id] : [],
+						dependsOnChangeIds: index ? [one.changes[index - 1]!.id] : [],
 						...(now[index] === undefined ? {} : { version: now[index] }),
 					})),
 				};
@@ -406,6 +406,12 @@ describe("SurfacesStore", () => {
 			expect(two.client.approveSurfaceChange).toHaveBeenLastCalledWith(CHANGES[1], true, undefined, {
 				[CHANGES[0]]: "v1",
 				[CHANGES[1]]: "v2",
+			});
+			await two.store.approveChange(SESSION, CHANGES[2]);
+			expect(two.client.approveSurfaceChange).toHaveBeenLastCalledWith(CHANGES[2], true, undefined, {
+				[CHANGES[0]]: "v1",
+				[CHANGES[1]]: "v2",
+				[CHANGES[2]]: "v3",
 			});
 			await two.store.shipTrack(SESSION, true);
 			expect(two.client.shipSurfaceTrack).toHaveBeenLastCalledWith(

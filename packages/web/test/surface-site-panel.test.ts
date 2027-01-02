@@ -2749,6 +2749,42 @@ describe("the website site panel", () => {
 		done();
 	});
 
+	it("takes the second press for what stood there at the first, also where only the version is another", async () => {
+		const sessions = [layer(HERO, "Homepage", HERO_CHANGE)];
+		const recentHistory = [layer(SUMMIT, "Price list", SUMMIT_CHANGE, "merged")];
+		const give = (list: SurfaceSession[], version: string, status?: "conflicted") => {
+			list[0] = {
+				...list[0]!,
+				changes: list[0]!.changes.map((change) => ({ ...change, version, ...(status ? { status } : {}) })),
+			};
+		};
+		give(sessions, "v1");
+		give(recentHistory, "v1");
+		const { press, store, client, settle, done } = await sitePanel({
+			sessions,
+			recentHistory,
+			shown: { hasUnpublishedChanges: true, unpublishedChangeCount: 1 },
+		});
+		const again = async () => {
+			await press("publish");
+			expect(client.approveSessionAll).not.toHaveBeenCalled();
+			expect(client.publishSurface).not.toHaveBeenCalled();
+		};
+		await again();
+		give(sessions, "v2");
+		await store.refreshWorkspace(SURFACE);
+		await settle();
+		await again();
+		give(recentHistory, "v2");
+		await store.refreshWorkspace(SURFACE);
+		await settle();
+		await again();
+		await press("publish");
+		expect(client.approveSessionAll).toHaveBeenCalledOnce();
+		expect(vi.mocked(client.approveSessionAll).mock.calls[0]![2]?.changes[0]?.version).toBe("v2");
+		done();
+	});
+
 	it("stops before shipping a version revised under the same change ID during Build", async () => {
 		const recentHistory: SurfaceSession[] = [];
 		const { press, text, client, done } = await sitePanel({

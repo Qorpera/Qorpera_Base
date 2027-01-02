@@ -7625,6 +7625,7 @@ export class SurfacesStore {
 			.map(({ session }) => ({
 				id: session.id,
 				approvalBlock: session.approvalBlock ?? null,
+				seen: this.seen(session.id),
 				changes: session.changes
 					.filter((change) => change.status === "staged")
 					.map(({ id, headSha, parentSha }) => ({ id, headSha, parentSha })),
@@ -7656,7 +7657,7 @@ export class SurfacesStore {
 			surface.publishAsk,
 			unpublishedChanges(this.state, surface.id)
 				.sort((a, b) => a.change.id.localeCompare(b.change.id))
-				.map(({ change }) => [change.id, change.headSha]),
+				.map(({ change }) => [change.id, change.headSha, change.version ?? null]),
 			this.layerSelection(surface.id).sort((a, b) => a.id.localeCompare(b.id)),
 		]);
 	}
