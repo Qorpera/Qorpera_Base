@@ -1114,54 +1114,103 @@ describe("reviewing website proposals", () => {
 				done();
 			});
 
-			it("says what the other one still needs where it has no switch", async () => {
-				const option = (id: string, seq: number) =>
-					change(id, seq, "staged", { sessionId: HERO, affectedPaths: ["src/b.ts"], optionGroupKey: "tone" });
-				for (const [below, line] of [
-					[{ state: "running" }, "It can be seen once “New hero” is finished."],
-					[{ changes: [option(HERO_CHANGE, 1), option("other", 2)] }, "Pick a version of “New hero” first."],
-					[{ state: "failed" }, "“New hero” has to be fixed first."],
+			describe("says what the other one still needs, whatever state it is in", () => {
+				const builds = "It builds on another change. ";
+				const unit = (more: Partial<SurfaceChangeUnit> = {}, id = HERO_CHANGE, seq = 1) =>
+					change(id, seq, "staged", { sessionId: HERO, affectedPaths: ["src/b.ts"], ...more });
+				const versions = [unit({ optionGroupKey: "tone" }), unit({ optionGroupKey: "tone" }, "other", 2)];
+				const question = { text: "Blue?", options: [] };
+				const on = `${builds}Switch on “New hero” too.`;
+				const wait = `${builds}It can be seen once “New hero” is finished.`;
+				const answer = `${builds}Answer what “New hero” asks first.`;
+				const fix = `${builds}“New hero” has to be fixed first.`;
+				const pick = `${builds}Pick a version of “New hero” first.`;
+				const notYet = `${builds}It cannot be seen yet, because of “New hero”.`;
+				const table: readonly (readonly [string, Partial<SurfaceSession>, string | null])[] = [
+					["ready and switched off", { state: "ready" }, on],
+					["completed and switched off", { state: "completed" }, on],
+					["waiting in line", { state: "queued" }, wait],
+					["being worked on", { state: "running" }, wait],
 					[
-						{ state: "failed", changes: [option(HERO_CHANGE, 1), option("other", 2)] },
-						"“New hero” has to be fixed first.",
+						"waiting for a plan",
+						{ state: "queued", waitingOnUsage: { userId: "me", until: null, continueWith: null } },
+						wait,
 					],
-					[{ state: "needs_input" }, "Answer what “New hero” asks first."],
-					[{ state: "ready", question: { text: "Blue?", options: [] } }, "Answer what “New hero” asks first."],
-				] as const) {
+					["being fitted to the app", { state: "reconciling" }, wait],
+					["being checked by another agent", { state: "needs_input", approvalBlock: "verification" }, wait],
+					["asking something", { state: "needs_input", question }, answer],
+					["finished, with a question", { state: "ready", question }, answer],
+					["waiting for somebody without a question", { state: "needs_input" }, notYet],
+					["failed", { state: "failed" }, fix],
+					["clashing with the app", { state: "ready", changes: [unit({ status: "conflicted" })] }, fix],
+					["no longer fitting the app", { state: "ready", clashes: [{ sessionId: null, title: null }] }, fix],
+					["offering versions", { state: "ready", changes: versions }, pick],
+					["offering versions, waiting for the pick", { state: "needs_input", changes: versions }, pick],
+					["offering versions and failed", { state: "failed", changes: versions }, fix],
+					["offering versions, at work", { state: "running", changes: versions }, notYet],
+					["landed but not published", { state: "completed", changes: [unit({ status: "merged" })] }, null],
+					["discarded", { state: "discarded", changes: [unit({ status: "discarded" })] }, null],
+				];
+				it.each(table)("%s", async (_state, below, line) => {
 					const { text, asked, done } = await stacked(["src/b.ts"], {}, HERO_CHANGE, below);
-					expect(text(".surface-site-publish-idle")).toBe(`It builds on another change. ${line}`);
-					expect(asked().flat()).toEqual([]);
+					if (line) expect(text(".surface-site-publish-idle")).toBe(line);
+					else expect(text(".surface-site-publish-idle")).not.toContain("It builds on");
+					expect(asked().flat()).toEqual(line ? [] : [SUMMIT_CHANGE]);
 					done();
-				}
-			});
-
-			it("asks for a pick where the other one is a finished version of an open set", async () => {
-				const { sessions, exploration } = directions("home", "Homepage");
-				const below = { ...sessions[1]!, changes: [{ ...sessions[1]!.changes[0]!, affectedPaths: ["src/b.ts"] }] };
-				const based = session([], {
-					id: SUMMIT,
-					title: "Summit plan",
-					changes: [
-						change(SUMMIT_CHANGE, 1, "staged", {
-							sessionId: SUMMIT,
-							affectedPaths: ["src/b.ts"],
-							previewBaseChangeIds: [below.changes[0]!.id],
-						}),
-					],
-					openChangeCount: 1,
 				});
-				for (const state of ["ready", "failed"] as const) {
+
+				it("being put in after a yes: it is part of the picture already, so nothing is missing", async () => {
+					const { text, asked, done } = await stacked(["src/b.ts"], {}, HERO_CHANGE, {
+						changes: [unit({ status: "merging" })],
+					});
+					expect(text(".surface-site-publish-idle")).not.toContain("It builds on");
+					expect(asked().at(-1)).toEqual([HERO_CHANGE, SUMMIT_CHANGE]);
+					done();
+				});
+
+				const set: readonly (readonly [string, readonly SurfaceSession["state"][], string])[] = [
+					["finished", ["ready", "ready", "ready"], "Pick a version of “Homepage” first."],
+					["failed beside finished ones", ["ready", "failed", "ready"], "Pick a version of “Homepage” first."],
+					["at work beside finished ones", ["ready", "running", "ready"], "Pick a version of “Homepage” first."],
+					[
+						"at work like the others",
+						["running", "running", "running"],
+						"It cannot be seen yet, because of “Homepage”.",
+					],
+					[
+						"failed like the others",
+						["failed", "failed", "failed"],
+						"It cannot be seen yet, because of “Homepage”.",
+					],
+				];
+				it.each(set)("one of several versions, %s", async (_state, states, line) => {
+					const { sessions, exploration } = directions("home", "Homepage");
+					const three = sessions.map((item, index) => ({
+						...item,
+						state: states[index]!,
+						changes: item.changes.map((one) => ({ ...one, affectedPaths: ["src/b.ts"] })),
+					}));
+					const based = session([], {
+						id: SUMMIT,
+						title: "Summit plan",
+						changes: [
+							change(SUMMIT_CHANGE, 1, "staged", {
+								sessionId: SUMMIT,
+								affectedPaths: ["src/b.ts"],
+								previewBaseChangeIds: [three[1]!.changes[0]!.id],
+							}),
+						],
+						openChangeCount: 1,
+					});
 					const { press, text, done } = await sitePanel({
-						sessions: [sessions[0]!, { ...below, state }, sessions[2]!, based],
+						sessions: [...three, based],
 						explorations: [exploration],
 						off: true,
 					});
 					await press(`layer:${SUMMIT}`);
-					expect(text(".surface-site-publish-idle")).toBe(
-						"It builds on another change. Pick a version of “Homepage” first.",
-					);
+					expect(text(".surface-site-publish-idle")).toBe(builds + line);
 					done();
-				}
+				});
 			});
 
 			it("says so where one tries a version too, and never that it failed", async () => {
