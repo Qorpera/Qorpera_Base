@@ -1048,6 +1048,23 @@ describe("surfaces contracts", () => {
 				availableSecrets: [],
 			}),
 		).toThrow("runtimeConfig.linkedDatabaseName");
+
+		const greeted = (GREETING: string) =>
+			parseSurfaceAppRuntimeConfig({
+				surfaceId,
+				profileId,
+				siteId,
+				slug: "web-app",
+				deploymentKind: "server",
+				runtimeEnvConfig: { GREETING },
+				linkedDatabaseName: null,
+				canManage: true,
+				grants: [],
+				availableSecrets: [],
+			}).runtimeEnvConfig.GREETING;
+		const full = `${"a".repeat(4095)}\u{1F6B2}`;
+		expect(greeted(full)).toBe(full);
+		expect(() => greeted(`${full}a`)).toThrow("runtimeConfig.runtimeEnvConfig.GREETING");
 	});
 
 	it("parses app workbench track artifacts, progress steps, checks summary, preview scope, and combine results", () => {

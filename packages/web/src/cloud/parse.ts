@@ -1,5 +1,11 @@
 import { type ClaudeKeyPayer, claudeKeyPayer } from "@qorpera/cloud-client/surfaces";
-import { isRecord, normalizeUuid, SHA256_HEX_PATTERN, UUID_ANY_CASE_PATTERN } from "@qorpera/contracts";
+import {
+	exceedsCharacters,
+	isRecord,
+	normalizeUuid,
+	SHA256_HEX_PATTERN,
+	UUID_ANY_CASE_PATTERN,
+} from "@qorpera/contracts";
 import type {
 	HostedAccountEntitlement,
 	HostedAccountMatch,
@@ -71,7 +77,8 @@ function optionalUuid(value: unknown, label: string): string | undefined {
 }
 
 export function nonEmptyString(value: unknown, label: string, maximum = 32 * 1024): string {
-	if (typeof value !== "string" || !value.trim() || value.length > maximum) throw new CloudShapeError(label);
+	if (typeof value !== "string" || !value.trim() || exceedsCharacters(value, maximum))
+		throw new CloudShapeError(label);
 	return value;
 }
 

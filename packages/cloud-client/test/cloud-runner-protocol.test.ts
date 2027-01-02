@@ -80,6 +80,16 @@ describe("parseCloudRunner and parseCloudRunnerJob", () => {
 		);
 	});
 
+	it("bounds a text by characters, as the database does", () => {
+		const name = `${"a".repeat(119)}\u{1F6B2}`;
+		expect(parseCloudRunner(runnerInput({ display_name: name })).displayName).toBe(name);
+		expect(() => parseCloudRunner(runnerInput({ display_name: `${name}a` }))).toThrow(
+			"Runner control returned invalid runner display name",
+		);
+		const error = `${"a".repeat(999)}\u{1F6B2}`;
+		expect(parseCloudRunnerJob(jobInput({ last_error: error })).lastError).toBe(error);
+	});
+
 	it("parses required and optional runner fields once", () => {
 		const runner = parseCloudRunner(runnerInput());
 		expect(runner.displayName).toBe("Studio Runner");
