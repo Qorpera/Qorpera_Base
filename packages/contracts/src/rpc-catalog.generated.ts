@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1041,
-	lastMigration: "20261001523500_company_as_sessions.sql",
-	migrationsSha256: "f4d0f91ce196cbeaaf3b8a09b54e2e9b8fd674a40164f56657788ccdd9c94e66",
-	rpcCount: 3538,
+	migrationCount: 1042,
+	lastMigration: "20261001549000_a_letter_nobody_answered.sql",
+	migrationsSha256: "f4ea7095ade22e2f9f364764e340c8b3748b746e15030b1e23c6437f7d0640a2",
+	rpcCount: 3540,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1721,6 +1721,7 @@ export const RPC_CATALOG = {
 	qorpera_keep_session_event_speaker: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_leave_check_ins_off: { overloads: [{ r: ["p_automation_ids","p_login"], o: [] }], roles: ["authenticated"] },
 	qorpera_leave_hosted_profile: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated","service_role"] },
+	qorpera_letters_unanswered: { overloads: [{ r: ["p_profile_id","p_at"], o: [] }], roles: [] },
 	qorpera_light_ask_expires_at: { overloads: [{ r: ["p_created_at"], o: [] }], roles: [] },
 	qorpera_light_ask_input_valid: { overloads: [{ r: ["p_kind","p_input"], o: [] }], roles: [] },
 	qorpera_light_ask_json: { overloads: [{ r: ["p_ask"], o: [] }], roles: [] },
@@ -1902,6 +1903,7 @@ export const RPC_CATALOG = {
 	qorpera_mail_received_note: { overloads: [{ r: ["p_delivery_id","p_mailbox","p_received_at","p_message","p_delivered_to","p_from","p_subject"], o: [] }], roles: [] },
 	qorpera_mail_reply_references: { overloads: [{ r: ["p_stored","p_in_reply_to"], o: [] }], roles: [] },
 	qorpera_mail_sender_is_blocked: { overloads: [{ r: ["p_profile_id","p_environment_id","p_from_address"], o: [] }], roles: [] },
+	qorpera_mail_sender_is_inside: { overloads: [{ r: ["p_profile_id","p_address"], o: [] }], roles: [] },
 	qorpera_mail_sender_typed: { overloads: [{ r: ["p_profile_id","p_sender"], o: [] }], roles: [] },
 	qorpera_mail_snippet: { overloads: [{ r: ["p_text"], o: [] }], roles: [] },
 	qorpera_mail_thread_account: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
