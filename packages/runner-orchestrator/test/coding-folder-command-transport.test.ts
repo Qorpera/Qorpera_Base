@@ -847,7 +847,7 @@ describe("LxdCodingFolderCommandTransport", { timeout: 30_000 }, () => {
 		expect(await at.start(input)).toStrictEqual(done);
 		expect(at.guest.client.run).toHaveBeenCalledTimes(1);
 		const others = [
-			{ ...input, command: "npm run other" },
+			{ ...input, command: "npm run other", inputSha256: randomBytes(32).toString("hex") },
 			{ ...input, inputSha256: randomBytes(32).toString("hex") },
 			{ ...input, timeoutMs: null },
 		];
@@ -1490,6 +1490,44 @@ describe("LxdCodingFolderCommandTransport", { timeout: 30_000 }, () => {
 			at.receipt(input, { state: "succeeded", exitCode: 0, ...gapped }),
 		);
 		expect(await readFile(join(folder, "output.log"), "utf8")).toBe("first\ntail\n");
+	});
+
+	it("keeps a command's text without the secret a session typed into it, and runs it as it was typed", async () => {
+		const secrets = maskedSecrets();
+		const at = await fixture({ secrets });
+		const input = { ...at.input(), command: `curl -H "key: ${SECRET}" https://example.test && echo ${SECRET}` };
+		await at.start(input);
+		const kept = await readFile(join(at.folder(input.commandId), "request.json"), "utf8");
+		expect(kept).not.toContain(SECRET);
+		expect(JSON.parse(kept).command).toMatch(/^curl -H "key: .+" https:\/\/example\.test && echo /);
+		expect(at.guest.client.run.mock.calls[0]?.[0].command).toBe(input.command);
+		expect(await at.start(input)).toMatchObject({ state: "running" });
+		expect(at.guest.client.run).toHaveBeenCalledTimes(1);
+		expect(secrets.resolve).toHaveBeenCalledTimes(1);
+	});
+
+	it("runs what was typed when the executor stopped after it had kept the text", async () => {
+		const at = await fixture({ secrets: maskedSecrets() });
+		const input = { ...at.input(), command: `echo ${SECRET}` };
+		at.guest.client.run.mockRejectedValueOnce(new Error("CODING_EXECUTOR_SHUTDOWN"));
+		expect(await rejected(at.start(input))).toBeDefined();
+		expect(await readFile(join(at.folder(input.commandId), "request.json"), "utf8")).not.toContain(SECRET);
+		await at.another({ secrets: maskedSecrets() }).start(at.scope, input, signal);
+		expect(at.guest.client.run.mock.calls.map(([request]) => request.command)).toEqual([
+			input.command,
+			input.command,
+		]);
+	});
+
+	it("keeps nothing of a command whose secrets could not be had", async () => {
+		const secrets = maskedSecrets();
+		secrets.resolve.mockRejectedValueOnce(new Error("CODING_ENVIRONMENT_UNAVAILABLE"));
+		const at = await fixture({ secrets });
+		const input = { ...at.input(), command: `echo ${SECRET}` };
+		expect(await rejected(at.start(input))).toBe("CODING_ENVIRONMENT_UNAVAILABLE");
+		await absent(join(at.folder(input.commandId), "request.json"));
+		expect(at.guest.client.run).not.toHaveBeenCalled();
+		expect(await at.start(input)).toMatchObject({ state: "running" });
 	});
 
 	it("loses the tail the mask held back with a gap that follows it in the same pull", async () => {
