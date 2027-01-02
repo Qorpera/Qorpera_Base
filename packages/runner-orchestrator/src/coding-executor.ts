@@ -344,15 +344,26 @@ export function handInRefusal(baseBranch: string, error: unknown): string {
 	if (error instanceof CodingLandRefused) return error.summary;
 	if (error instanceof CodingLandConflict) return landConflict(baseBranch, error.paths, error.messages);
 	if (error instanceof CodingSaveRefused) return error.unchecked ? SAVE_UNCHECKED : SAVE_REFUSAL;
-	return folderRefused(error) ? PUBLICATION_FOLDER_REFUSED : publicationUnfinished(error);
+	return folderHeld(error) ?? publicationUnfinished(error);
 }
 
-function folderRefused(error: unknown): boolean {
-	return (
-		error instanceof Error &&
-		(error.message === "CODING_FOLDER_BOUNDARY_HELD:UNSAVED_REFUSED" ||
-			error.message === "CODING_FOLDER_BOUNDARY_HELD:UNSAVED_DENIED")
-	);
+const FOLDER_HELD = /^CODING_FOLDER_BOUNDARY_HELD:(UNSAVED(?:_[A-Z_]{1,30})?|REFUSED_[A-Z_]{1,30})$/;
+const FOLDER_HELD_WORDS: Readonly<Record<string, string>> = {
+	UNSAVED_CONFLICT:
+		"A file this turn changed was changed by somebody else since the session last read it, and the company folder has theirs. Read it again, put both texts together and save, then finish again.",
+	UNSAVED_DENIED:
+		"This turn changed a file that the session may not change, and the company folder did not take it. Take that change back, then finish again.",
+	UNSAVED_WAITING_FOR_REVIEW:
+		"A file this turn changed waits for a person's yes before it is saved. Finish again once that is decided.",
+	UNSAVED_NOT_APPLIED: "A file this turn changed was not saved yet. Finish again in a moment.",
+	UNSAVED_WAITING: "A file this turn changed was not saved yet. Finish again in a moment.",
+};
+
+export function folderHeld(error: unknown): string | undefined {
+	const held = error instanceof Error ? FOLDER_HELD.exec(error.message)?.[1] : undefined;
+	if (held === undefined) return undefined;
+	const why = FOLDER_HELD_WORDS[held] ?? "The company folder did not take a file this turn changed.";
+	return `Nothing was handed in. ${why} The work is kept on the session's branch. [code=CODING_FOLDER_BOUNDARY_HELD:${held}]`;
 }
 
 /** A publication that failed for another reason than a refusal (the step's own code is in the executor's log). */
@@ -367,8 +378,6 @@ export const COMPLETION_REFUSED =
 	"The work this turn did is kept, but Qorpera could not save the turn's result, so it does not show as finished. The fault is on Qorpera's side, not in the work. Sending the same message again will fail the same way until it is fixed. [code=CODING_COMPLETION_REFUSED]";
 export const SHELL_REFUSED =
 	"The command line did not work in this turn: the coding machine and Qorpera's coding service have different versions of a tool they share, so shell commands were refused. Builds, tests and other commands the report below mentions may not have run. The fault is on Qorpera's side and stays until Qorpera corrects the versions.";
-export const PUBLICATION_FOLDER_REFUSED =
-	"Handing in the work was refused by the company folder because the session has an unsaved change to a protected path outside its writable workspace. Revert or remove that change, or start a fresh session; finishing again without clearing it will fail the same way. [code=CODING_FOLDER_BOUNDARY_REFUSED]";
 /** The turn's step while the work of a session on a repository kept in Qorpera lands: its checks run, then it goes
  * into the default branch (own code storage, step 3). Set before the executor knows whether the repository has checks.
  * The web shows the founder's card line for checks by these exact words. */
@@ -1541,11 +1550,7 @@ export class CloudCodingExecutor {
 						// as "the executor stopped responding". The work stays on the session's branch, and every publication
 						// step checks what an earlier one did, so a later finish hands the same commit in again.
 						this.#reported("publish", error);
-						if (folderRefused(error)) {
-							await complete("failed", PUBLICATION_FOLDER_REFUSED);
-							return "failed";
-						}
-						await complete("failed", publicationUnfinished(error));
+						await complete("failed", folderHeld(error) ?? publicationUnfinished(error));
 						return "failed";
 					}
 					if (!publication.pullRequest && !publication.noChange && !publication.landed && !publication.staged)

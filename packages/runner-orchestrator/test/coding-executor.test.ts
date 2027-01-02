@@ -25,9 +25,10 @@ import {
 	type CodingSubmission,
 	type CodingTurnState,
 	CodingWorkspaceFailed,
+	folderHeld,
+	handInRefusal,
 	landConflict,
 	landRefusal,
-	PUBLICATION_FOLDER_REFUSED,
 	PUBLICATION_UNFINISHED,
 	parseCodingSessionClaim,
 	parseCodingSubmission,
@@ -1093,6 +1094,36 @@ describe("the coding executor over a session turn", () => {
 		).toContain("[code=CODE_HOST_TIMEOUT]");
 	});
 
+	it("says by what the company folder answered how a hand-in it holds back can go on", () => {
+		const says = (held: string) => folderHeld(new Error(`CODING_FOLDER_BOUNDARY_HELD:${held}`));
+		for (const [held, words] of [
+			["UNSAVED_CONFLICT", "changed by somebody else since the session last read it"],
+			["UNSAVED_DENIED", "Take that change back, then finish again."],
+			["UNSAVED_WAITING_FOR_REVIEW", "waits for a person's yes"],
+			["UNSAVED_NOT_APPLIED", "Finish again in a moment."],
+			["UNSAVED_WAITING", "Finish again in a moment."],
+		] as const) {
+			expect(says(held)).toContain(words);
+			expect(says(held)).toMatch(
+				new RegExp(`^Nothing was handed in\\. .+ \\[code=CODING_FOLDER_BOUNDARY_HELD:${held}\\]$`),
+			);
+		}
+		for (const held of ["UNSAVED_REFUSED", "UNSAVED", "REFUSED_INVALID", "UNSAVED_SOMETHING_NEW"]) {
+			expect(says(held)).toContain("The company folder did not take a file this turn changed. The work is kept");
+			expect(says(held)).not.toMatch(/back|again/);
+		}
+		for (const message of [
+			"CODING_FOLDER_BOUNDARY_HELD:READS_UNPROVEN",
+			"CODING_FOLDER_BOUNDARY_HELD:BUSY",
+			"CODE_HOST_GONE",
+		])
+			expect(folderHeld(new Error(message))).toBeUndefined();
+		expect(folderHeld("CODING_FOLDER_BOUNDARY_HELD:UNSAVED")).toBeUndefined();
+		expect(handInRefusal("main", new Error("CODING_FOLDER_BOUNDARY_HELD:UNSAVED_CONFLICT"))).toBe(
+			says("UNSAVED_CONFLICT"),
+		);
+	});
+
 	it("reports a non-retryable folder refusal instead of PUBLICATION_UNFINISHED on UNSAVED_REFUSED", async () => {
 		const w = world();
 		const report = vi.fn();
@@ -1112,7 +1143,9 @@ describe("the coding executor over a session turn", () => {
 		expect(await executor.runOnce(new AbortController().signal)).toBe("failed");
 		const completion = w.world.calls.find((c) => c.method === "qorpera_complete_coding_turn")!.args;
 		expect(completion.p_outcome).toBe("failed");
-		expect(completion.p_summary).toBe(PUBLICATION_FOLDER_REFUSED);
+		expect(completion.p_summary).toBe(
+			"Nothing was handed in. The company folder did not take a file this turn changed. The work is kept on the session's branch. [code=CODING_FOLDER_BOUNDARY_HELD:UNSAVED_REFUSED]",
+		);
 		expect(report).toHaveBeenCalledWith(
 			"publish",
 			expect.objectContaining({ message: "CODING_FOLDER_BOUNDARY_HELD:UNSAVED_REFUSED" }),

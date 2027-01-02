@@ -214,6 +214,16 @@ describe("the folder service's control socket", () => {
 					{ path: CANARY, outcome: "not_applied", reason: CHECK_RUNNING },
 				],
 			},
+			{
+				commitId: null,
+				seq: null,
+				paths: [
+					{ path: CANARY, outcome: "waiting", reason: CANARY },
+					{ path: CANARY, outcome: "not_applied", reason: CANARY },
+					{ path: CANARY, outcome: "denied", reason: CANARY },
+					{ path: CANARY, outcome: "conflict", reason: CANARY },
+				],
+			},
 		].map((report) => ({ viewId: randomUUID(), report }));
 		const f = await control(reply(boundary({ views })));
 		const answer = await f.client.boundary(MACHINE, [], signal());
@@ -228,10 +238,12 @@ describe("the folder service's control socket", () => {
 			{ viewId: views[7].viewId, unsaved: 2, unsavedOutcome: "refused", uncheckedRefused: 2 },
 			{ viewId: views[8].viewId, unsaved: 2, unsavedOutcome: "refused", secretRefused: 1, uncheckedRefused: 1 },
 			{ viewId: views[9].viewId, unsaved: 3, unsavedOutcome: "waiting", checking: 1 },
+			{ viewId: views[10].viewId, unsaved: 4, unsavedOutcome: "denied" },
 		]);
 		expect(JSON.stringify(answer)).not.toContain(CANARY);
 		expect(answer.views.map((view) => codingFolderViewSaved(view))).toEqual([
 			true,
+			false,
 			false,
 			false,
 			false,
@@ -256,6 +268,7 @@ describe("the folder service's control socket", () => {
 			"UNSAVED_REFUSED",
 			"UNSAVED_REFUSED",
 			"UNSAVED_WAITING",
+			"UNSAVED_DENIED",
 		]);
 		expect(answer.views.map((view) => codingFolderSaveRefused(one(view)))).toEqual([
 			undefined,
@@ -267,6 +280,7 @@ describe("the folder service's control socket", () => {
 			"carries",
 			"unchecked",
 			"carries",
+			undefined,
 			undefined,
 		]);
 		expect(answer.views.map((view) => codingFolderBoundaryChecking(one(view)))).toEqual([
@@ -280,6 +294,7 @@ describe("the folder service's control socket", () => {
 			false,
 			false,
 			true,
+			false,
 		]);
 	});
 
