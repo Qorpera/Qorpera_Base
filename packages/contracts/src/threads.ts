@@ -129,6 +129,8 @@ export type ThreadRefusal = (typeof THREAD_REFUSALS)[number];
 
 export const THREAD_LIMITS = {
 	nameChars: 60,
+	ownNameChars: 40,
+	ownNameWords: 3,
 	goalChars: 300,
 	signChars: 200,
 	calledWhyChars: 400,
@@ -335,6 +337,8 @@ export interface ThreadTurn {
 		readonly threadId: string;
 		readonly number: number;
 		readonly name: string;
+		readonly nameFrom?: ThreadNameFrom;
+		readonly nameWanted?: boolean;
 		readonly goal: string;
 		readonly sign: string | null;
 	};
@@ -408,10 +412,14 @@ export interface ThreadWait {
 	readonly since: string;
 }
 
+export const THREAD_NAMES_FROM = ["goal", "agent", "member"] as const;
+export type ThreadNameFrom = (typeof THREAD_NAMES_FROM)[number];
+
 export interface ThreadSummary {
 	readonly threadId: string;
 	readonly number: number;
 	readonly name: string;
+	readonly nameFrom?: ThreadNameFrom;
 	readonly goal: string;
 	readonly sign: string | null;
 	readonly state: ThreadState;
@@ -682,6 +690,11 @@ export interface ThreadCalls {
 		{ readonly p_binding: ThreadRunBinding; readonly p_found: ThreadFoundFalse },
 		{ readonly recorded: true } | ThreadRefused
 	>;
+	readonly qorpera_thread_names_itself: ThreadCall<
+		"turn",
+		{ readonly p_binding: ThreadRunBinding; readonly p_name: string },
+		{ readonly name: string } | ThreadRefused
+	>;
 	readonly qorpera_thread_leaves: ThreadCall<
 		"turn",
 		{ readonly p_binding: ThreadRunBinding; readonly p_heard_to: number; readonly p_leaves: ThreadLeaves },
@@ -774,6 +787,7 @@ export const THREAD_CALLS = {
 	},
 	qorpera_thread_hands_in: { by: "turn", args: { p_binding: "required", p_hand_in: "required" } },
 	qorpera_thread_found_false: { by: "turn", args: { p_binding: "required", p_found: "required" } },
+	qorpera_thread_names_itself: { by: "turn", args: { p_binding: "required", p_name: "required" } },
 	qorpera_thread_leaves: { by: "turn", args: { p_binding: "required", p_heard_to: "required", p_leaves: "required" } },
 	qorpera_company_threads: { by: "turn", args: { p_binding: "required", p_request: "required" } },
 	qorpera_read_threads: { by: "web", args: { p_profile_id: "required" } },
