@@ -418,7 +418,11 @@ export function dayWords(
 					value: length(day.atWorkSeconds),
 					note: t("stood still {still}", { still }),
 				}
-			: { label: t("The company worked"), value: t("Not at all"), note: t("stood still {still}", { still }) },
+			: {
+					label: t("The company worked"),
+					value: day.atWorkSeconds > 0 ? t("Less than a minute") : t("Not at all"),
+					note: t("stood still {still}", { still }),
+				},
 	];
 	const live = day.live.filter((item) => !item.ownHost && !item.opened);
 	const opened = day.live.filter((item) => item.opened);

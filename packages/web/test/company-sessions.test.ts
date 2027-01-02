@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
+import type { Agreements } from "@qorpera/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { threadExample } from "../../contracts/test/thread-example.ts";
 import { CompanyController } from "../src/app/company.ts";
 import { attachAgreements, type CompanyAgreements } from "../src/app/company-agreements.ts";
 import { attachCompanySessions, CompanySessions } from "../src/app/company-sessions.ts";
@@ -494,7 +496,7 @@ describe("the company's page", () => {
 	it("says in the company's own words what it is after, or that nothing is written", async () => {
 		const { to } = await opened(view());
 		expect(text(".company-aim")).toBe("Wheelhouse");
-		expect(text(".company-aim-line")).toBe("It has not written what it is trying to do.");
+		expect(text(".company-aim-line")).toBe("You have not written yet what you want to achieve.");
 		await to(
 			view({
 				aim: { says: "Ten customers who pay", line: "Three so far.", at: back(30), from: "aim" },
@@ -631,11 +633,43 @@ describe("the company's page", () => {
 		wide.home.update();
 		expect(order().slice(1, 5)).toEqual([
 			"company-home-head",
-			"agreements",
 			expect.stringContaining("company-still"),
 			"company-home-sessions",
+			"company-old",
 		]);
+		expect(at("agreements")).toBe(at("company-old") + 1);
 		expect(at("company-day")).toBeLessThan(at("company-ask"));
+	});
+
+	it("loses no agreement below the list on a phone: one without an agent there has a row of its own", async () => {
+		vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+		const waits = need({ kind: "agreement", title: "Look at the kitchen", sessionId: id(990), surfaceSlug: null });
+		const example = threadExample.qorpera_read_agreements.answer as unknown as Agreements;
+		const standing = [{ ...example.standing[0]!, agreementId: id(990), needsYou: true }];
+		await opened(view({ needs: [waits] }), {}, (company) =>
+			attachAgreements(company, { state: { view: { standing, past: [] } } } as unknown as CompanyAgreements),
+		);
+		expect(document.querySelector(".company-home-sessions")!.textContent).toContain("Look at the kitchen");
+	});
+
+	it("offers a new agent beside the list on a phone, to who may start one", async () => {
+		vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+		const offer = () =>
+			[...document.querySelectorAll<HTMLButtonElement>(".company-home-sessions > button")].find(
+				(item) => !item.hidden,
+			);
+		const on = (mayStart: boolean) => (company: CompanyController) =>
+			attachThreads(company, {
+				on: true,
+				state: { view: { on: true, mayStart, threads: [] } },
+			} as unknown as Threads);
+		await opened(view(), {}, on(false));
+		expect(offer()).toBeUndefined();
+		document.body.replaceChildren();
+		await opened(view(), {}, on(true));
+		offer()!.click();
+		expect([offer()!.textContent, location.hash]).toEqual(["New agent", `#/c/${profileA.profileId}/thread/new`]);
+		location.hash = "";
 	});
 
 	it("counts the letters in one place, and leads to them", async () => {
@@ -900,7 +934,7 @@ describe("the company's page", () => {
 	it("counts another member's private work without a word of it", async () => {
 		await opened(view({ working: [work()], workingElsewhere: 1 }));
 		expect(text(".company-aim-line")).toBe(
-			"It has not written what it is trying to do. 2 at work right now. 1 in another member's private talk.",
+			"You have not written yet what you want to achieve. 2 at work right now. 1 in another member's private talk.",
 		);
 	});
 });
@@ -1029,5 +1063,45 @@ describe("the sessions in the rail", () => {
 		home.openOld();
 		expect(old.open).toBe(true);
 		expect(document.activeElement).toBe(old.querySelector("summary"));
+	});
+
+	it("offers the one thing to do where nobody has written what the company is after, and only to who may write", async () => {
+		const { home } = await opened(view());
+		const offer = () =>
+			[...document.querySelectorAll<HTMLButtonElement>(".company-home-head button")].find((item) => !item.hidden);
+		offer()!.click();
+		const input = document.querySelector<HTMLTextAreaElement>(".company-ask-input")!;
+		expect([offer()!.textContent, input.value, document.activeElement === input]).toEqual([
+			"Write what you want to achieve",
+			"This is what we want to achieve: ",
+			true,
+		]);
+		home.dispose();
+		document.body.replaceChildren();
+		await opened(view({ aim: { says: "Ten customers", line: null, at: new Date().toISOString(), from: "aim" } }));
+		expect(offer()).toBeUndefined();
+		document.body.replaceChildren();
+		await opened(view(), {}, (company) =>
+			company.store.set({ team: { ...team, capabilities: { ...team.capabilities, write: false } } }),
+		);
+		expect(offer()).toBeUndefined();
+	});
+
+	it("says that the company worked a little, where it did", async () => {
+		await opened(view({ day: day({ atWorkSeconds: 38 }) }));
+		expect(text(".company-day-facts dd strong")).toBe("Less than a minute");
+	});
+
+	it("reads its facts again as soon as an agent begins or ends", async () => {
+		const abort = new AbortController();
+		const read = vi.fn(async () => view());
+		const sessions = new CompanySessions(read, abort.signal);
+		sessions.setActive(true);
+		await vi.advanceTimersByTimeAsync(10_000);
+		const before = read.mock.calls.length;
+		sessions.hint("threads");
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(read.mock.calls.length).toBe(before + 1);
+		abort.abort();
 	});
 });

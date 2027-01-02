@@ -5,6 +5,8 @@ import { placeWords, standsWords } from "../agreement-words.ts";
 import { clockWords } from "../company-words.ts";
 import { surePress } from "./sure-press.ts";
 
+const BETWEEN_ANSWERS_MS = 1_000;
+
 export interface AgreementsHost {
 	answer(agreement: Agreement, answer: AgreementAnswer, says?: string): Promise<string | undefined>;
 	threadHref(threadId: string): string;
@@ -22,6 +24,7 @@ export class AgreementCards {
 	readonly #list = h("div");
 	readonly #host: AgreementsHost;
 	readonly #cards = new Map<string, Card>();
+	readonly #resting = new Set<string>();
 	#wanted: string | undefined;
 
 	constructor(host: AgreementsHost) {
@@ -36,7 +39,8 @@ export class AgreementCards {
 	update(view: Agreements | undefined, now: number): void {
 		const standing = view?.standing ?? [];
 		this.el.hidden = standing.length === 0;
-		this.#title.textContent = t("What we have promised somebody outside");
+		const title = t("What we have promised somebody outside");
+		if (this.#title.textContent !== title) this.#title.textContent = title;
 		const shown = [...standing].sort((a, b) => Number(b.needsYou) - Number(a.needsYou));
 		const kept = new Set(shown.map((agreement) => agreement.agreementId));
 		for (const [id, card] of this.#cards)
@@ -66,6 +70,10 @@ export class AgreementCards {
 		}
 	}
 
+	#open(card: HTMLElement | undefined): void {
+		for (const press of card?.querySelectorAll<HTMLButtonElement>("button") ?? []) press.disabled = false;
+	}
+
 	#card(agreement: Agreement, mails: boolean, now: number): HTMLElement {
 		const { what, said, letter, thread, loud, nobodyAnswers, mayAnswer, state, happened } = agreement;
 		const says = h("p", { role: "status" });
@@ -75,10 +83,16 @@ export class AgreementCards {
 			for (const press of el.querySelectorAll<HTMLButtonElement | HTMLTextAreaElement>("button, textarea"))
 				press.disabled = true;
 			says.textContent = t("Your answer is being sent.");
+			// WHY: the next answer lies where the last one was pressed, and a second tap would take the word back.
+			this.#resting.add(agreement.agreementId);
 			const problem = await this.#host.answer(agreement, given, words);
+			setTimeout(() => {
+				this.#resting.delete(agreement.agreementId);
+				this.#open(this.#cards.get(agreement.agreementId)?.el);
+			}, BETWEEN_ANSWERS_MS);
 			says.textContent = problem ?? "";
 			el.querySelector("form")?.replaceWith(acts);
-			for (const press of el.querySelectorAll<HTMLButtonElement>("button")) press.disabled = false;
+			if (problem) this.#open(el);
 		};
 		const cannot = () => {
 			const word = h("textarea", { rows: 2, maxLength: 600, "aria-label": t("Why not? You need not say.") });
@@ -122,6 +136,8 @@ export class AgreementCards {
 				),
 		};
 		acts.append(...mayAnswer.map((given) => labels[given]()));
+		if (this.#resting.has(agreement.agreementId))
+			for (const press of acts.querySelectorAll<HTMLButtonElement>("button")) press.disabled = true;
 		const made = happened.find(({ kind }) => kind === "made");
 		const el = h(
 			"article",

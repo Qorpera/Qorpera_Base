@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 import {
+	type Agreement,
+	type Agreements,
 	type ThreadPage as Page,
 	type SurfaceWorkspace,
 	THREAD_CARRIES,
@@ -17,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { threadExample } from "../../contracts/test/thread-example.ts";
 import { AgentThread } from "../src/app/agent-thread.ts";
 import { CompanyController } from "../src/app/company.ts";
+import { attachAgreements, CompanyAgreements } from "../src/app/company-agreements.ts";
 import { attachCompanySessions, CompanySessions } from "../src/app/company-sessions.ts";
 import { parseRoute, routeHash, sessionHash, surfaceHash, threadItem } from "../src/app/router.ts";
 import { attachSurfaces, surfacesOf } from "../src/app/surfaces-store.ts";
@@ -37,6 +40,7 @@ import {
 } from "../src/app/thread-words.ts";
 import { attachThreads, type ThreadSurfaces, Threads, threadsOn } from "../src/app/threads.ts";
 import { NewThread } from "../src/app/views/new-thread.ts";
+import { SessionList } from "../src/app/views/session-list.ts";
 import { SessionRail } from "../src/app/views/session-rail.ts";
 import { sessionCrew } from "../src/app/views/surface-crew.ts";
 import { threadRows } from "../src/app/views/thread-list.ts";
@@ -238,6 +242,7 @@ async function opened(
 		website?: Partial<ReturnType<typeof surface>>;
 		state?: string;
 		letters?: readonly Letter[];
+		agreements?: Agreements;
 		prepare?: (surfaces: ReturnType<typeof fakeSurfaces>) => void;
 	} = {},
 ) {
@@ -264,6 +269,17 @@ async function opened(
 			askFirst: null,
 		}),
 	);
+	const answerAgreement = vi.fn(
+		async (_agreement: Agreement, _answer: string, _says?: string): Promise<string | undefined> => undefined,
+	);
+	if (options.agreements) {
+		const agreements = new CompanyAgreements(
+			{ read: async () => options.agreements!, answer: vi.fn() },
+			controller.signal,
+		);
+		attachAgreements(controller, agreements);
+		agreements.setActive(true);
+	}
 	const source = new AgentThread(controller, threads, THREAD, {
 		live: () => document.createElement("span"),
 		hasLive: () => true,
@@ -271,6 +287,7 @@ async function opened(
 		letters,
 		answerLetter,
 		correctLetter: vi.fn(async () => undefined),
+		answerAgreement,
 		isOwner: () => options.owner === true,
 		canWrite: () => options.reader !== true,
 		gone,
@@ -295,6 +312,7 @@ async function opened(
 		openLogins,
 		letters,
 		answerLetter,
+		answerAgreement,
 		refresh,
 		room: threads.room(THREAD),
 	};
@@ -356,6 +374,7 @@ describe("the words of a thread", () => {
 		for (const words of english) expect(words.trim()).not.toBe("");
 		for (const { kind, state, look } of looks()) {
 			if ((kind === "passed" || kind === "untried") && state === "waiting") expect(look).toEqual({ as: "none" });
+			else if (kind === "said" && look.as === "none") continue;
 			else expect(look.as === "none" ? "" : look.says, `${kind} ${state}`).toMatch(/\S/);
 		}
 		const englishEvents = looks().flatMap(({ look }) => (look.as === "event" ? [look.says] : []));
@@ -3048,5 +3067,189 @@ describe("the list", () => {
 		expect(old.made.el.querySelector(".session-new")!.textContent).toBe("New session");
 		await vi.advanceTimersByTimeAsync(10 * 60_000);
 		expect(old.client.list).toHaveBeenCalledOnce();
+	});
+
+	describe("as a person meets it in a real browser", () => {
+		const EXAMPLE = threadExample.qorpera_read_agreements.answer as unknown as Agreements;
+		const promise = (more: object = {}) =>
+			({
+				...EXAMPLE.standing[0]!,
+				thread: { ...EXAMPLE.standing[0]!.thread, threadId: THREAD },
+				needsYou: true,
+				mayAnswer: ["seen", "cannot"],
+				...more,
+			}) as Agreements["standing"][number];
+		const waits = thread({ now: "needs_you", needsYou: 1, waits: [], asks: null, wordOf: null });
+
+		it("shows the agreement that waits where the agent asks, and the line above leads to it", async () => {
+			const { answerAgreement } = await opened(page({ thread: waits }), {
+				agreements: {
+					...EXAMPLE,
+					standing: [
+						promise(),
+						promise({ agreementId: id(881), needsYou: false }),
+						promise({ agreementId: id(882), thread: { ...EXAMPLE.standing[0]!.thread, threadId: id(883) } }),
+					],
+				},
+			});
+			expect(all(".thread-cards .agreement")).toHaveLength(1);
+			await press("An agreement waits for your answer");
+			expect(document.activeElement).toBe(document.querySelector(".thread-cards .agreements"));
+			await press("Seen, I do it");
+			expect(answerAgreement.mock.calls[0]?.slice(1, 2)).toEqual(["seen"]);
+		});
+
+		it("names it in the list as well, and counts it apart from what the agent asks", () => {
+			const line = (needsYou: number, standing: Agreements["standing"], more: object = {}) =>
+				threadRows(profileA.profileId, [thread({ ...waits, needsYou, ...more })], NOW, { ...EXAMPLE, standing })
+					.needs[0]!.line;
+			expect(line(1, [promise()])).toBe("An agreement waits for your answer");
+			expect(line(1, [promise()], { wordOf: undefined })).toBe("An agreement waits for your answer");
+			expect(line(2, [promise(), promise({ agreementId: id(881) })])).toBe("2 agreements wait for your answer");
+			expect(line(2, [promise()])).toBe("2 things wait for you");
+			expect(line(1, [promise({ needsYou: false })])).toBe("1 thing waits for you");
+			const both = {
+				...waits,
+				needsYou: 2,
+				waits: [{ handInId: SITE.handInId, title: "Prices", before: 0, since: back(90) }],
+			};
+			for (const wordOf of [null, undefined])
+				expect(threadStands(thread({ ...both, wordOf }), NOW, 1).doing).toMatch(
+					/^2 things wait for you, the oldest since .*\. It does nothing more until then\.$/,
+				);
+		});
+
+		it("tells one truth in the list: an agreement once, and nobody at work only where nobody is", async () => {
+			const controller = await company();
+			const agreements = new CompanyAgreements(
+				{ read: async () => ({ ...EXAMPLE, standing: [promise()] }), answer: vi.fn() },
+				controller.signal,
+			);
+			attachAgreements(controller, agreements);
+			agreements.setActive(true);
+			await settle();
+			const need = {
+				kind: "agreement",
+				title: "Look at the kitchen",
+				what: null,
+				count: 1,
+				surfaceSlug: null,
+				surfaceTitle: null,
+				sessionId: promise().agreementId,
+				conversationId: null,
+				staffAgentId: null,
+				since: back(5),
+			};
+			const view = {
+				working: [],
+				waiting: [],
+				workingElsewhere: 0,
+				needs: [need],
+				still: null,
+			} as unknown as CompanySessionsView;
+			const list = new SessionList(controller, () => undefined);
+			document.body.append(list.el);
+			const shown = (now: ThreadSummary["now"], needsYou: number) => {
+				list.update(
+					view,
+					NOW,
+					undefined,
+					threadRows(profileA.profileId, [thread({ ...waits, now, needsYou })], NOW, agreements.state.view),
+				);
+				return [
+					all(".session-list .session-row").length,
+					text(".session-list-group.is-working:not([hidden]) .session-list-none:not([hidden])"),
+				];
+			};
+			expect(shown("working", 1)).toEqual([1, null]);
+			expect(shown("needs_you", 1)).toEqual([1, "Nobody right now"]);
+			expect(shown("rests", 0)).toEqual([2, "Nobody right now"]);
+			expect(threadLine(thread({ now: "stopping", needsYou: 0, doing: "Reads the letters" }), NOW)).toBe(
+				"Is stopping",
+			);
+		});
+
+		it("says what was pressed as a quiet line, and nothing that was written for the agent", async () => {
+			await opened(
+				page({
+					entries: [
+						entry(1, {
+							kind: "said",
+							from: IDA,
+							says: 'Yes to your letter to ole@example.com, "Brakes". It is on its way, word for word as you wrote it. Do not send it again.',
+						}),
+						entry(2, { kind: "said", from: PLATFORM, says: "Do what you like with this." }),
+						entry(3, {
+							kind: "round_ended",
+							from: PLATFORM,
+							says: "This round moved nothing. All other work is welcome. You left: The prices are in.",
+						}),
+						entry(4, { kind: "goal_changed", from: PLATFORM, says: "Taken back: Three rounds moved nothing." }),
+					],
+				}),
+			);
+			expect(all(".thread-word")).toEqual([]);
+			expect(all(".thread-event > span").map((item) => item.textContent)).toEqual([
+				`${IDA.name} said yes to the letter to ole@example.com`,
+				"Where it stands: The prices are in.",
+				"It gave its goal back",
+			]);
+		});
+
+		it("says in an empty conversation that it has not begun", async () => {
+			const { refresh } = await opened(
+				page({ thread: thread({ now: "next" }), entries: [], handIns: [], before: null }),
+			);
+			const line = () => document.querySelector<HTMLElement>(".thread-not-begun")!;
+			expect([line().hidden, line().textContent]).toEqual([
+				false,
+				"It has not begun yet. You can write to it already, and it reads that first.",
+			]);
+			await refresh(
+				page({
+					thread: thread({ now: "working" }),
+					entries: [entry(1, { kind: "said", says: "I begin." })],
+					handIns: [],
+				}),
+			);
+			expect(line().hidden).toBe(true);
+		});
+
+		it("shows no answer as chosen already", async () => {
+			await opened(
+				page({
+					entries: [
+						entry(1, {
+							kind: "asked",
+							says: "Which hours?",
+							question: { askId: id(61), options: ["Weekdays", "Saturday"], answeredBy: null },
+						}),
+					],
+				}),
+			);
+			expect(all(".thread-question .btn-primary")).toEqual([]);
+		});
+
+		it("asks only who may answer to answer, and says that it goes live once that was pressed", async () => {
+			const shown = { title: "Prices", changeId: id(71) };
+			await opened(page({ handIns: [{ ...SITE, ...shown, state: "waiting", mayDecide: false }] }), { reader: true });
+			expect(all(".thread-thing li .btn").map((item) => item.textContent)).toEqual(["See it"]);
+			document.body.replaceChildren();
+			await opened(page({ handIns: [{ ...SITE, ...shown, state: "landed" }] }), {
+				website: { autoPublish: false, publishStatus: "publishing", unpublishedChangeCount: 1 },
+			});
+			expect(text(".thread-thing li > span")).toBe("Goes live now");
+		});
+
+		it("names whoever is asked in one way, and a member without a name too", () => {
+			const gone = thread({ now: "back", whyCode: "back_stuck", needsYou: 0, waits: [], startedBy: "Old name" });
+			expect(nowWords({ ...gone, wordOf: { you: false, name: "Anna" } }, NOW)).toBe("Gave its goal back to Anna");
+			expect(nowWords({ ...gone, wordOf: { you: false, name: "" } }, NOW)).toBe("Gave its goal back to a member");
+			expect(nowWords(gone, NOW)).toBe("Gave its goal back to Old name");
+			expect(parseThread({ ...PAGE.thread, wordOf: { you: false, name: " " } }).wordOf).toEqual({
+				you: false,
+				name: "",
+			});
+		});
 	});
 });

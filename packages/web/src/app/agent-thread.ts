@@ -1,4 +1,6 @@
 import type {
+	Agreement,
+	AgreementAnswer,
 	SurfaceSummary,
 	ThreadCannotOpen,
 	ThreadHandIn,
@@ -11,6 +13,7 @@ import { h } from "../ui/dom.ts";
 import { t } from "../ui/preferences.ts";
 import { Answering } from "./answering.ts";
 import type { CompanyController } from "./company.ts";
+import { agreementsOf } from "./company-agreements.ts";
 import { companySessionsOf } from "./company-sessions.ts";
 import { clockWords } from "./company-words.ts";
 import { decidedWords } from "./decided-words.ts";
@@ -85,6 +88,7 @@ export interface AgentThreadHost {
 	letters(threadId: string, signal: AbortSignal): Promise<Letters>;
 	answerLetter(letter: Letter, yes: boolean): Promise<string | undefined>;
 	correctLetter(letter: Letter, sendId: string, subject: string, text: string): Promise<string | undefined>;
+	answerAgreement(agreement: Agreement, answer: AgreementAnswer, says?: string): Promise<string | undefined>;
 	gone(): void;
 }
 
@@ -155,9 +159,11 @@ export class AgentThread implements ThreadSource {
 			this.#headsSeen = heads;
 			this.#changed();
 		});
+		const stopAgreements = agreementsOf(company)?.store.subscribe(() => this.#changed());
 		this.#headsSeen = this.#heads();
 		this.#stop = () => {
 			stopRoom();
+			stopAgreements?.();
 			stopThings?.();
 		};
 		this.#room.setActive(true);
@@ -172,6 +178,7 @@ export class AgentThread implements ThreadSource {
 				surface.id,
 				surface.liveHeadSha,
 				surface.unpublishedChangeCount,
+				surface.publishStatus,
 			]),
 		);
 	}
@@ -344,11 +351,14 @@ export class AgentThread implements ThreadSource {
 			},
 		);
 		const stands = this.#standsCard(thread, page.mayWrite);
+		const agreements = agreementsOf(this.#company)?.state.view;
+		const promises =
+			agreements?.standing.filter((item) => item.needsYou && item.thread.threadId === thread.threadId) ?? [];
 		return {
 			title: thread.name,
 			figure,
 			state: {
-				...threadStands(thread, now),
+				...threadStands(thread, now, promises.length),
 				...(thread.needsYou > 0 || (thread.waits.length && thread.now === "needs_you")
 					? { go: () => this.#talk.toWhatWaits() }
 					: {}),
@@ -359,6 +369,14 @@ export class AgentThread implements ThreadSource {
 			...(thread.state !== "ended" && (page.mayWrite || this.#host.isOwner()) ? { manage } : {}),
 			...(stands ? { stands } : {}),
 			yes,
+			...(agreements && promises.length
+				? {
+						agreements: {
+							view: { ...agreements, standing: promises },
+							answer: (agreement, answer, says) => this.#host.answerAgreement(agreement, answer, says),
+						},
+					}
+				: {}),
 			things: this.#things(made),
 			...(this.#letters?.letters.length || this.#lettersFailed
 				? {
@@ -730,7 +748,8 @@ export class AgentThread implements ThreadSource {
 						acts: [...this.#putLive(surface), ...acts],
 						...note,
 					};
-				if (facts.goesLiveByYes) return { says: goes, good: true, acts, ...note };
+				if (facts.goesLiveByYes || surface?.publishStatus === "publishing")
+					return { says: goes, good: true, acts, ...note };
 				if (!facts.hasAddress)
 					return { says: t("Approved, and in use {time}", { time }), good: true, acts, ...note };
 				return {
@@ -773,6 +792,7 @@ export class AgentThread implements ThreadSource {
 			title: listed(piecesOf(handIn).map((piece) => piece.title)),
 			says,
 			good,
+			href: thingHash(this.#company.profile.profileId, handIn.thing.slug),
 			...(note ? { note } : {}),
 			...(act ? { act } : {}),
 		};
@@ -859,7 +879,10 @@ export class AgentThread implements ThreadSource {
 							]
 								.filter(Boolean)
 								.join(" ") || null,
-						state: resultState(handIn, facts, this.#room.state.page?.thread),
+						state:
+							handIn.state === "landed" && facts.hasAddress && surface?.publishStatus === "publishing"
+								? t("Goes live now")
+								: resultState(handIn, facts, this.#room.state.page?.thread),
 						...(back.asked || (handIn.answered && !waits)
 							? {
 									note: [back.asked, handIn.answered ? this.#whoSaid(handIn.answered) : ""]
@@ -870,7 +893,8 @@ export class AgentThread implements ThreadSource {
 						...(waits
 							? {
 									act: {
-										label: t("See it and answer"),
+										label: handIn.mayDecide ? t("See it and answer") : t("See it"),
+										primary: handIn.mayDecide,
 										busy: false,
 										press: () => this.#talk.toWhatWaits(handIn.handInId),
 									},

@@ -1,6 +1,6 @@
-import type { ThreadSummary } from "@qorpera/contracts";
+import type { Agreements, ThreadSummary } from "@qorpera/contracts";
 import { threadHash } from "../router.ts";
-import { nowTone, threadLine } from "../thread-words.ts";
+import { agreed, nowTone, threadLine } from "../thread-words.ts";
 import type { RowModel, Tone } from "./session-list.ts";
 
 export type ThreadRows = Readonly<Record<Exclude<Tone, "silent"> | "ended", readonly RowModel[]>>;
@@ -20,7 +20,12 @@ function groupOf(thread: ThreadSummary): keyof ThreadRows {
 	}
 }
 
-export function threadRows(profileId: string, threads: readonly ThreadSummary[], now: number): ThreadRows {
+export function threadRows(
+	profileId: string,
+	threads: readonly ThreadSummary[],
+	now: number,
+	agreements?: Agreements,
+): ThreadRows {
 	const rows: Record<keyof ThreadRows, RowModel[]> = { needs: [], working: [], waiting: [], resting: [], ended: [] };
 	for (const thread of [...threads].sort((a, b) => b.changedAt.localeCompare(a.changedAt))) {
 		const group = groupOf(thread);
@@ -30,7 +35,7 @@ export function threadRows(profileId: string, threads: readonly ThreadSummary[],
 			id: thread.threadId,
 			tone: group === "ended" ? "resting" : group,
 			name: thread.name,
-			line: threadLine(thread, now),
+			line: threadLine(thread, now, agreed(agreements, thread.threadId)),
 			mine: false,
 			quiet: group !== "needs" && !works,
 			alive: works,

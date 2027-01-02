@@ -226,8 +226,8 @@ function letterRow(letter: Letter, now: number, options: LetterOptions): Row {
 			answers.length ? t("answered") : "",
 			by && letter.by
 				? letter.sentBy
-					? t("written by {name}, sent by {sender}", { name: letter.by, sender: letter.sentBy })
-					: t("written by {name}", { name: letter.by })
+					? t("written by “{name}”, sent by {sender}", { name: letter.by, sender: letter.sentBy })
+					: t("written by “{name}”", { name: letter.by })
 				: "",
 		]
 			.filter(Boolean)

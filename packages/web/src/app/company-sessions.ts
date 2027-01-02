@@ -2,7 +2,14 @@ import type { CompanySessionsView } from "../cloud/company-sessions.ts";
 import type { RealtimeResource } from "../cloud/realtime.ts";
 import { SteadyRead, type SteadyState } from "./steady-read.ts";
 
-const HINTS: ReadonlySet<RealtimeResource> = new Set(["surfaces", "activity", "sessions", "staff", "company-file"]);
+const HINTS: ReadonlySet<RealtimeResource> = new Set([
+	"surfaces",
+	"activity",
+	"sessions",
+	"staff",
+	"company-file",
+	"threads",
+]);
 
 export type CompanySessionsState = SteadyState<CompanySessionsView>;
 

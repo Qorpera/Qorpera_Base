@@ -1,4 +1,5 @@
 import type {
+	Agreements,
 	ThreadCannotOpen,
 	ThreadCarries,
 	ThreadEntry,
@@ -11,6 +12,7 @@ import type {
 	ThreadWish,
 } from "@qorpera/contracts";
 import { presentationLocale, t } from "../ui/preferences.ts";
+import { goalSays, memberDid, platformSays, roundSays } from "./agent-words.ts";
 import { clockWords, whenWords } from "./company-words.ts";
 import { takeBackState } from "./take-back.ts";
 
@@ -39,6 +41,13 @@ type WordOf = Pick<ThreadSummary, "needsYou" | "waits"> & Partial<Pick<ThreadSum
 // WHY: an older database does not say whose word it is, and needsYou counts every yes that waits as well.
 function waitsForYourWord({ wordOf, needsYou, waits }: WordOf): boolean {
 	return wordOf === undefined ? needsYou > waits.length : wordOf?.you === true;
+}
+
+function askedName({
+	wordOf,
+	startedBy,
+}: Pick<ThreadSummary, "startedBy"> & Partial<Pick<ThreadSummary, "wordOf">>): string {
+	return wordOf ? wordOf.name || t("a member") : startedBy;
 }
 
 function askedOfYou({ asks, wordOf }: ThreadSummary): ThreadSummary["asks"] {
@@ -76,10 +85,10 @@ export function nowWords(
 			if (thread.whyCode === "back_not_starting")
 				return waitsForYourWord(thread)
 					? t("Waits for a word from you")
-					: t("Waits for a word from {name}", { name: thread.wordOf?.name ?? thread.startedBy });
+					: t("Waits for a word from {name}", { name: askedName(thread) });
 			return waitsForYourWord(thread)
 				? t("Gives its goal back to you")
-				: t("Gave its goal back to {name}", { name: thread.startedBy });
+				: t("Gave its goal back to {name}", { name: askedName(thread) });
 		case "ended":
 			return t("Ended");
 	}
@@ -108,7 +117,7 @@ export function whyWords(thread: ThreadSummary): string | null {
 	return thread.whyOwn ? [says, ownWords(thread.whyOwn)].filter(Boolean).join(" ") : says;
 }
 
-function whySays({ whyCode, nowWhy, startedBy }: ThreadSummary): string | null {
+function whySays({ whyCode, nowWhy, startedBy, wordOf }: ThreadSummary): string | null {
 	switch (whyCode) {
 		case "back_empty":
 			return t("Three times in a row its work moved nothing.");
@@ -134,7 +143,7 @@ function whySays({ whyCode, nowWhy, startedBy }: ThreadSummary): string | null {
 			return t("The company has no computer hours left.");
 		case "not_payer":
 			return t("{name}'s Claude plan does not pay for the company's own work now, so it only answers.", {
-				name: startedBy,
+				name: askedName({ wordOf, startedBy }),
 			});
 		case "used_up":
 			return t("The Claude plan that pays is used up for now.");
@@ -169,15 +178,23 @@ function waitShort({ title, before }: ThreadWait, yours: boolean): string {
 	return yours ? t("“{title}” waits for your yes", { title }) : t("“{title}” waits for a member's yes", { title });
 }
 
-export function asksSomething(thread: ThreadSummary): boolean {
+export function agreed(view: Agreements | undefined, threadId: string): number {
+	return view?.standing.filter(({ thread, needsYou }) => needsYou && thread.threadId === threadId).length ?? 0;
+}
+
+export function asksSomething(thread: ThreadSummary, promises = 0): boolean {
 	const back = thread.now === "back";
-	if (thread.wordOf === undefined) return thread.needsYou - (back ? 1 : 0) > thread.waits.length;
+	if (thread.wordOf === undefined) return thread.needsYou - promises - (back ? 1 : 0) > thread.waits.length;
 	return thread.wordOf?.you === true && (!back || thread.asks !== null);
 }
 
-export function waitsForYou(thread: ThreadSummary): string | undefined {
+export function waitsForYou(thread: ThreadSummary, promises = 0): string | undefined {
 	const { needsYou, waits, now, nowWhy } = thread;
 	if (needsYou === 0) return undefined;
+	if (promises && promises === needsYou)
+		return promises === 1
+			? t("An agreement waits for your answer")
+			: t("{count} agreements wait for your answer", { count: promises });
 	const [only] = waits;
 	const asks = askedOfYou(thread);
 	if (asks)
@@ -191,7 +208,7 @@ export function waitsForYou(thread: ThreadSummary): string | undefined {
 			return thread.whyCode === "back_not_starting"
 				? t("Needs a word from you. Its work does not start.")
 				: t("Gives its goal back to you");
-		if (asksSomething(thread)) return now === "needs_you" && nowWhy ? nowWhy : t("It asks you something");
+		if (asksSomething(thread, promises)) return now === "needs_you" && nowWhy ? nowWhy : t("It asks you something");
 		if (only) return waitShort(only, true);
 	}
 	return needsYou === 1 ? t("1 thing waits for you") : t("{count} things wait for you", { count: needsYou });
@@ -217,22 +234,22 @@ function restsWhy(thread: ThreadSummary): string | undefined {
 	return thread.whyCode === "on_its_way" ? t("What was approved is not in yet.") : undefined;
 }
 
-function waitsLong(thread: ThreadSummary, now: number): string | undefined {
+function waitsLong(thread: ThreadSummary, now: number, promises: number): string | undefined {
 	const { waits, needsYou, restsUntil } = thread;
 	const [first] = waits;
-	if (!first) return waitsForYou(thread);
+	if (!first) return waitsForYou(thread, promises);
 	const yours = needsYou > 0;
 	const since = waits.reduce((oldest, wait) => (wait.since < oldest ? wait.since : oldest), first.since);
 	const time = whenWords(since, now);
 	const what =
-		waits.length === 1 && !(yours && asksSomething(thread))
+		waits.length === 1 && !(yours && (promises > 0 || asksSomething(thread, promises)))
 			? t("{what}, since {time}.", { what: waitShort(first, yours), time })
 			: yours && askedOfYou(thread)
-				? `${waitsForYou(thread) ?? ""} ${t("The oldest since {time}.", { time })}`
+				? `${waitsForYou(thread, promises) ?? ""} ${t("The oldest since {time}.", { time })}`
 				: yours
-					? t("{what}, the oldest since {time}.", { what: waitsForYou(thread) ?? "", time })
+					? t("{what}, the oldest since {time}.", { what: waitsForYou(thread, promises) ?? "", time })
 					: t("{count} things wait for a member's yes, the oldest since {time}.", { count: waits.length, time });
-	if (thread.now !== "needs_you" || asksSomething(thread)) return what;
+	if (thread.now !== "needs_you" || asksSomething(thread, promises)) return what;
 	return restsUntil
 		? `${what} ${t("It goes on with something else {time}.", { time: whenWords(restsUntil, now) })}`
 		: `${what} ${t("It does nothing more until then.")}`;
@@ -241,19 +258,18 @@ function waitsLong(thread: ThreadSummary, now: number): string | undefined {
 export function threadStands(
 	thread: ThreadSummary,
 	now: number,
+	promises = 0,
 ): { readonly tone: ThreadTone; readonly says: string; readonly doing?: string } {
 	const works = thread.now === "working" || thread.now === "stopping";
 	if (thread.needsYou > 0)
 		return works
-			? { tone: "working", says: nowWords(thread, now), doing: waitsForYou(thread) ?? "" }
-			: { tone: "needs", says: t("Needs you"), doing: waitsLong(thread, now) ?? "" };
+			? { tone: "working", says: nowWords(thread, now), doing: waitsForYou(thread, promises) ?? "" }
+			: { tone: "needs", says: t("Needs you"), doing: waitsLong(thread, now, promises) ?? "" };
 	if (thread.now === "needs_you") {
-		const doing = waitsLong(thread, now);
+		const doing = waitsLong(thread, now, promises);
 		return {
 			tone: "plain",
-			says: thread.wordOf
-				? t("Waits for a word from {name}", { name: thread.wordOf.name })
-				: t("Waits for a member"),
+			says: thread.wordOf ? t("Waits for a word from {name}", { name: askedName(thread) }) : t("Waits for a member"),
 			...(doing ? { doing } : {}),
 		};
 	}
@@ -265,11 +281,11 @@ export function threadStands(
 	return { tone: nowTone(thread.now), says: nowWords(thread, now), ...(doing ? { doing } : {}) };
 }
 
-export function threadLine(thread: ThreadSummary, now: number): string {
-	const { says, doing } = threadStands(thread, now);
-	const waits = waitsForYou(thread);
+export function threadLine(thread: ThreadSummary, now: number, promises = 0): string {
+	const { says, doing } = threadStands(thread, now, promises);
+	const waits = waitsForYou(thread, promises);
 	if (waits) return thread.now === "working" || thread.now === "stopping" ? `${says} · ${waits}` : waits;
-	return doing && (thread.now !== "rests" || restsWhy(thread)) ? doing : says;
+	return doing && thread.now !== "stopping" && (thread.now !== "rests" || restsWhy(thread)) ? doing : says;
 }
 
 const A_NAME_ONLY = 4;
@@ -361,7 +377,7 @@ function notMending({ now, whyCode, needsYou, waits, wordOf, startedBy }: Mendin
 			if (whyCode === "back_not_starting")
 				return waitsForYourWord({ needsYou, waits, wordOf })
 					? t("Its agent waits for a word from you.")
-					: t("Its agent waits for a word from {name}.", { name: wordOf?.name ?? startedBy });
+					: t("Its agent waits for a word from {name}.", { name: askedName({ wordOf, startedBy }) });
 			return t("Nobody is at it just now.");
 		case "stopping":
 		case "stopped":
@@ -486,6 +502,14 @@ export function entryLook(
 			if (entry.agreement) return event(agreementLine(entry.agreement.kind, entry.agreement.number, from.name));
 			if (entry.withdraws !== null) return event(t("{name} took a wish back", { name: from.name }));
 			if (entry.standing?.over) return event(t("A word to everybody no longer holds"));
+			if (from.kind === "platform" && !entry.standing) {
+				const told = platformSays(says);
+				return told ? event(told) : { as: "none" };
+			}
+			if (from.kind === "member") {
+				const deed = memberDid(from.name, says);
+				if (deed) return { ...event(deed.says), ...(deed.saw ? { saw: deed.saw } : {}) };
+			}
 			return spoken();
 		}
 		case "asked":
@@ -568,9 +592,12 @@ export function entryLook(
 			return event(title ? t("Taken back: {title}", { title }) : t("Taken back"));
 		case "dropped":
 			return { ...event(title ? t("Not used: {title}", { title }) : t("Not used")), ...why };
-		case "round_ended":
-			return says ? event(t("Where it stands: {words}", { words: says })) : { as: "none" };
+		case "round_ended": {
+			const told = roundSays(says);
+			return told ? event(told) : { as: "none" };
+		}
 		case "goal_changed":
+			if (from.kind === "platform") return event(goalSays(says));
 			return event(t("{name} changed the goal: {goal}", { name: from.name, goal: says }));
 	}
 }

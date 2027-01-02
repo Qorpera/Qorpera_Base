@@ -32,7 +32,7 @@ export function surePress(act: PressThing, options: { readonly small?: boolean }
 			timer = setTimeout(rest, SURE_MS);
 			window.addEventListener("scroll", scrolled, true);
 		},
-		{ small: options.small ?? false, disabled: act.busy },
+		{ small: options.small ?? false, disabled: act.busy, primary: act.primary ?? false },
 	);
 	return el;
 }

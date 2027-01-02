@@ -280,6 +280,9 @@ a.company-thing:focus-visible { outline: 2px solid var(--ring); outline-offset: 
 .company-knows li::before { content: "· "; color: var(--text-muted); }
 .company-knows p { color: var(--text-muted); font-size: 14px; line-height: 20px; }
 .agreements { display: grid; gap: 10px; }
+.agreements[hidden], .company-knows[hidden] { display: none; }
+.company-home-sessions > .btn { justify-self: start; margin-top: 12px; }
+.company-home-head .btn { justify-self: start; }
 .agreements > h2 { margin: 0; }
 .agreements > div { display: grid; gap: 10px; }
 .agreement { display: grid; gap: 6px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 14px; font-size: 14px; line-height: 20px; outline: none; }

@@ -3,7 +3,8 @@ import { button, h, icon } from "../../ui/dom.ts";
 import { interfaceEmblem } from "../../ui/interface-emblem.ts";
 import { t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
-import { companySessionsOf } from "../company-sessions.ts";
+import { agreementsOf } from "../company-agreements.ts";
+import { companyNow } from "../company-now.ts";
 import { lettersHash, navigate, surfaceHash } from "../router.ts";
 import { surfaceKindEmblem, surfaceLookOf } from "../surface-kinds.ts";
 import { surfacesOf } from "../surfaces-store.ts";
@@ -106,7 +107,7 @@ export class SessionRail {
 		this.#unread.hidden = !threadsFailed(this.#company);
 		if (on) this.#drawPlain(place.slug, place.members);
 		const atHome = place.home;
-		const view = companySessionsOf(this.#company)?.state.view;
+		const view = companyNow(this.#company);
 		const fresh = on ? t("New agent") : t("New session");
 		this.el.setAttribute("aria-label", on ? t("Agents") : t("Sessions"));
 		this.#freshLabel.textContent = fresh;
@@ -122,7 +123,9 @@ export class SessionRail {
 			view,
 			now,
 			place.id,
-			on ? threadRows(this.#company.profile.profileId, threads.threads, now) : undefined,
+			on
+				? threadRows(this.#company.profile.profileId, threads.threads, now, agreementsOf(this.#company)?.state.view)
+				: undefined,
 		);
 		const sessions = (view?.working.length ?? 0) + (view?.workingElsewhere ?? 0);
 		const working = sessions + (on ? threads.threads.filter(({ now }) => nowTone(now) === "working").length : 0);

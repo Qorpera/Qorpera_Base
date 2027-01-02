@@ -221,7 +221,6 @@ export const COMPANY_HOME: Record<string, string> = {
 	"Can't read what the company is doing right now. Trying again…":
 		"Kan ikke læse, hvad virksomheden laver lige nu. Prøver igen…",
 	"Written {time}.": "Skrevet {time}.",
-	"It has not written what it is trying to do.": "Den har ikke skrevet, hvad den forsøger at opnå.",
 	"Show me {title}": "Vis mig {title}",
 	"Why does it stand still?": "Hvorfor står den stille?",
 	"What did you do today?": "Hvad har du lavet i dag?",
@@ -247,4 +246,38 @@ export const COMPANY_HOME: Record<string, string> = {
 	"The cloud refused this operation for your account.": "Det må din konto ikke.",
 	"Account usage could not be refreshed. Try again shortly.":
 		"Kontoens forbrug kunne ikke læses lige nu. Prøv igen om lidt.",
+	"Write what you want to achieve": "Skriv, hvad I vil opnå",
+	"This is what we want to achieve:": "Det her vil vi opnå:",
+	"You have not written yet what you want to achieve.": "I har ikke skrevet endnu, hvad I vil opnå.",
+	"Less than a minute": "Under et minut",
+	"An agreement waits for your answer": "En aftale venter på dit svar",
+	"{count} agreements wait for your answer": "{count} aftaler venter på dit svar",
+	"{name} said yes to the letter to {to}": "{name} sagde ja til brevet til {to}",
+	"{name} said no to the letter to {to}": "{name} sagde nej til brevet til {to}",
+	"{name} said yes to what it asked for": "{name} sagde ja til det, den bad om",
+	"{name} said no to what it asked for": "{name} sagde nej til det, den bad om",
+	"{name} changed the letter to {to} and sent it": "{name} rettede brevet til {to} og sendte det",
+	"{name} sends the letter to {to} once more": "{name} sender brevet til {to} igen",
+	"{name} left the letter to {to} as it is": "{name} gjorde ikke mere ved brevet til {to}",
+	"Nobody knows whether the letter to {to} arrived": "Ingen ved, om brevet til {to} nåede frem",
+	"The letter to {to} did not go out": "Brevet til {to} blev ikke sendt",
+	"The yes to the letter to {to} was never used and no longer holds":
+		"Jaet til brevet til {to} blev aldrig brugt og gælder ikke mere",
+	"The letter to {to} was not sent and no longer waits": "Brevet til {to} blev ikke sendt og venter ikke mere",
+	"{name} stopped it before it began": "{name} stoppede den, før den gik i gang",
+	"{name} stopped it in the middle.": "{name} stoppede den midt i arbejdet.",
+	Somebody: "Nogen",
+	"The Claude plan that pays was used up in the middle of it. It goes on when there is room again.":
+		"Claude-abonnementet, der betaler, blev brugt op undervejs. Den fortsætter, når der er plads igen.",
+	"Its work broke off in the middle.": "Arbejdet blev afbrudt undervejs.",
+	"Qorpera was restarted in the middle of it. It goes on from there.":
+		"Qorpera blev genstartet undervejs. Den fortsætter derfra.",
+	"It has ended": "Den er afsluttet",
+	"It gave its goal back": "Den gav sit mål tilbage",
+	"Goes live now": "Går live nu",
+	"It has not begun yet. You can write to it already, and it reads that first.":
+		"Den er ikke gået i gang endnu. Du kan allerede skrive til den, og det læser den først.",
+	"It has not begun yet.": "Den er ikke gået i gang endnu.",
+	"written by “{name}”": "skrevet af »{name}«",
+	"written by “{name}”, sent by {sender}": "skrevet af »{name}«, sendt af {sender}",
 };

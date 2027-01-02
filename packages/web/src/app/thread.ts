@@ -1,9 +1,17 @@
-import type { ThreadCarries, ThreadChange, ThreadState } from "@qorpera/contracts";
+import type {
+	Agreement,
+	AgreementAnswer,
+	Agreements,
+	ThreadCarries,
+	ThreadChange,
+	ThreadState,
+} from "@qorpera/contracts";
 import type { Letter } from "../cloud/letters.ts";
 import type { SentenceWords } from "./session-words.ts";
 import type { ThreadTone } from "./thread-words.ts";
 
 export interface PressThing {
+	readonly primary?: boolean;
 	readonly label: string;
 	readonly sure?: string;
 	readonly busy: boolean;
@@ -150,6 +158,10 @@ export interface OpenThread {
 	readonly things: readonly MadeThing[];
 	readonly nothing?: string;
 	readonly letters?: MadeLetters;
+	readonly agreements?: {
+		readonly view: Agreements;
+		answer(agreement: Agreement, answer: AgreementAnswer, says?: string): Promise<string | undefined>;
+	};
 	readonly problem?: string;
 }
 
@@ -170,6 +182,7 @@ export interface ResultCard {
 	readonly good: boolean;
 	readonly note?: string;
 	readonly act?: PressThing;
+	readonly href?: string;
 }
 
 export interface ThreadSource {
