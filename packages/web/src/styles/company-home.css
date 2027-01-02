@@ -335,3 +335,10 @@ a.company-thing:focus-visible { outline: 2px solid var(--ring); outline-offset: 
 .plans-bar { height: 6px; margin-top: 3px; overflow: hidden; border-radius: 999px; background: var(--hover); }
 .plans-bar i { display: block; height: 100%; border-radius: inherit; background: var(--success, #00795a); }
 .plans-bar.is-low i { background: #c77700; }
+.plans-work { margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--border); }
+.plans-work h3 { margin: 0 0 8px; font-size: 15px; font-weight: 620; line-height: 21px; }
+.plans-work ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.plans-work li { display: flex; justify-content: space-between; gap: 14px; font-size: 15px; line-height: 21px; }
+.plans-work a { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plans-work li > span { flex: none; color: var(--text-muted); }
+.plans-work p { margin: 10px 0 0; color: var(--text-muted); font-size: 14px; line-height: 19px; }

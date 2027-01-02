@@ -12,6 +12,7 @@ import type {
 import { fmtDuration } from "../ui/coding-session.ts";
 import { fmtTime, formatPresentationDate } from "../ui/dom.ts";
 import { presentationDay, presentationLocale, previousDay, t, timeZoneOption } from "../ui/preferences.ts";
+import { strangerName } from "./stranger.ts";
 
 const MINUTE = 60_000;
 const QUIET_AFTER_MS = 3 * MINUTE;
@@ -118,11 +119,11 @@ export function workLine(work: CompanyWork, names: CompanyNames, now: number): s
 }
 
 export function needName(need: CompanyNeed, names: CompanyNames): string {
-	if (need.kind === "letter") return t("A letter to {name}", { name: need.what ?? "" });
-	if (need.kind === "letter_failed") return t("Not sent: letter to {name}", { name: need.what ?? "" });
-	if (need.kind === "letter_unsure") return t("Maybe sent: letter to {name}", { name: need.what ?? "" });
+	if (need.kind === "letter") return t("A letter to {name}", { name: strangerName(need.what) });
+	if (need.kind === "letter_failed") return t("Not sent: letter to {name}", { name: strangerName(need.what) });
+	if (need.kind === "letter_unsure") return t("Maybe sent: letter to {name}", { name: strangerName(need.what) });
 	if (need.kind === "agreement") return need.title ?? t("Something we have promised");
-	if (need.kind === "letter_unanswered") return t("Letter from {name}", { name: need.title ?? t("Unknown sender") });
+	if (need.kind === "letter_unanswered") return t("Letter from {name}", { name: strangerName(need.title) });
 	if (need.staffAgentId) return names.agent(need.staffAgentId);
 	return need.title ?? need.surfaceTitle ?? t("A session");
 }

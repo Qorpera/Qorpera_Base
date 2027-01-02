@@ -1,3 +1,4 @@
+import { notSentWords } from "../app/letter-refused.ts";
 import { ACTION_REVIEW_SCHEMA, type ActionReviewAnswer, type ActionReviewCard } from "../cloud/review-rules.ts";
 import type { JsonValue } from "../cloud/types.ts";
 import { foldLong } from "./card-fold.ts";
@@ -175,7 +176,7 @@ function reviewHeadline(card: ActionReviewCard): string {
 }
 
 /** Sending an email: the card is the thread's email card (email-draft-card.ts), read-only. */
-const EMAIL_TOOLS = new Set(["gmail_send_message", "gmail_send_draft"]);
+const EMAIL_TOOLS = new Set(["gmail_send_message", "gmail_send_draft", "send_mail"]);
 
 /** The email exactly as the approval would send it, read from the call the card covers:
  * every recipient and the whole text. The card's short facts (shortened to one line,
@@ -186,6 +187,7 @@ function emailFields(card: ActionReviewCard): {
 	bcc: string;
 	subject?: string;
 	body?: string;
+	files: string;
 } {
 	let input: Record<string, unknown> = {};
 	try {
@@ -208,7 +210,13 @@ function emailFields(card: ActionReviewCard): {
 		cc: list(input.cc),
 		bcc: list(input.bcc),
 		subject: typeof input.subject === "string" ? input.subject : detail("subject"),
-		body: typeof input.body === "string" ? input.body : detail("body", "text"),
+		body:
+			typeof input.body === "string"
+				? input.body
+				: typeof input.text === "string"
+					? input.text
+					: detail("body", "text"),
+		files: list(input.attachments),
 	};
 }
 
@@ -228,6 +236,25 @@ function reviewReason(card: ActionReviewCard): string {
 	// The path with a leading slash or in its own quotes reads as the one quoted name. A
 	// function replacer, so a "$" in the name is never read as a replacement pattern.
 	return card.summary.replace(new RegExp(`["'“‘\`]?/?${path}["'”’\`]?`, "g"), () => name);
+}
+
+const LETTER_FACTS: ReadonlyMap<string, () => string> = new Map([
+	["also wrote", () => t("Somebody else here has written to them")],
+	["knows of it", () => t("Why it writes all the same")],
+	["counts", () => t("A yes counts")],
+]);
+
+function letterFacts(card: ActionReviewCard): HTMLElement | null {
+	const facts = [...LETTER_FACTS].flatMap(([key, label]) => {
+		const value = card.details.find(([name]) => name === key)?.[1];
+		if (!value) return [];
+		return [h("dt", null, label()), h("dd", null, key === "counts" ? countsWords(value) : value)];
+	});
+	return facts.length ? h("dl", { class: "decision-facts review-letter-facts" }, ...facts) : null;
+}
+
+function countsWords(value: string): string {
+	return value === "Once, within 7 days of the yes." ? t("Once, within 7 days of the yes.") : value;
 }
 
 /** The change itself: who or what it reaches, what it is called, and what it says.
@@ -253,7 +280,13 @@ function reviewChange(card: ActionReviewCard): HTMLElement | null {
 			? h(
 					"dl",
 					{ class: "decision-facts" },
-					...other.flatMap(([key, value]) => [h("dt", null, key), h("dd", null, value)]),
+					...other.flatMap(([key, value]) => {
+						const label = LETTER_FACTS.get(key);
+						return [
+							h("dt", null, label ? label() : key),
+							h("dd", null, key === "counts" ? countsWords(value) : value),
+						];
+					}),
 				)
 			: null,
 	];
@@ -305,6 +338,14 @@ export function renderActionReviewCard(
 			? resolved.answer.answer
 			: undefined;
 	const answeredBy = typeof resolved?.answeredBy === "string" ? options.memberName(resolved.answeredBy) : "";
+	const note =
+		resolved?.answer && typeof resolved.answer === "object" && !Array.isArray(resolved.answer)
+			? resolved.answer.note
+			: undefined;
+	const closed =
+		resolved && !answeredBy && typeof note === "string" && note.trim()
+			? (notSentWords(note) ?? note.trim())
+			: undefined;
 	const state = !resolved ? "pending" : decision === "approved" ? "approved" : "declined";
 	const waitingFor =
 		card.approverScope === "member"
@@ -378,7 +419,9 @@ export function renderActionReviewCard(
 						? exact === "always_allow"
 							? t("Always allowed by {name}.", { name: answeredBy || t("a member") })
 							: t("Allowed once by {name}.", { name: answeredBy || t("a member") })
-						: t("Declined by {name}.", { name: answeredBy || t("a member") }),
+						: closed
+							? closed
+							: t("Declined by {name}.", { name: answeredBy || t("a member") }),
 				),
 				" ",
 				h(
@@ -461,8 +504,10 @@ export function renderActionReviewCard(
 				email.cc ? row(t("Cc"), email.cc) : null,
 				email.bcc ? row(t("Bcc"), email.bcc) : null,
 				email.subject ? row(t("Subject"), email.subject) : null,
+				email.files ? row(t("Attached"), email.files) : null,
 				email.body ? h("div", { class: "review-email-body" }, email.body) : null,
 			),
+			letterFacts(card),
 			reasons,
 			failed,
 			stopped,

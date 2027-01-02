@@ -216,7 +216,7 @@ describe("what a session is doing", () => {
 				mailThread: "m".repeat(43),
 				...changes,
 			});
-		expect(needName(letter(), names)).toBe("Letter from Anna");
+		expect(needName(letter(), names)).toBe("Letter from “Anna”");
 		expect(needName(letter({ title: null }), names)).toBe("Letter from Unknown sender");
 		expect(needLine(letter(), NOW)).toMatch(/^Without an answer since yesterday [^.]+\.$/);
 		expect(needLine(letter({ count: 3, what: "The brakes" }), NOW)).toMatch(
@@ -763,7 +763,7 @@ describe("the company's page", () => {
 	it("says of a letter nobody knows about that it may have been sent", () => {
 		const names = { me: userA.id, agent: () => "An agent", member: () => "Anna" };
 		expect(needName(need({ kind: "letter_unsure", title: "Your bike", what: "Ole" }), names)).toBe(
-			"Maybe sent: letter to Ole",
+			"Maybe sent: letter to “Ole”",
 		);
 	});
 
@@ -974,7 +974,7 @@ describe("the sessions in the rail", () => {
 			`#/c/${profileA.profileId}/s/inbox/${mailThread}`,
 			`#/c/${profileA.profileId}/s/inbox/${"n".repeat(43)}`,
 		]);
-		expect(rows[0]!.querySelector("strong")!.textContent).toBe("Letter from Anna <b>Krog</b>");
+		expect(rows[0]!.querySelector("strong")!.textContent).toBe("Letter from “Anna <b>Krog</b>”");
 		expect(rows[0]!.querySelector(".session-row-letter")).not.toBeNull();
 		rows[0]!.click();
 		expect(location.hash).toBe(`#/c/${profileA.profileId}/s/inbox/${mailThread}`);

@@ -1,4 +1,5 @@
 import type { Cloud } from "./client.ts";
+import { type LetterOther, parseLetterOthers } from "./letters.ts";
 import { array, boundedInteger, CloudShapeError, cloudRecord, cloudUuid, timestamp } from "./parse.ts";
 import type { JsonValue } from "./types.ts";
 
@@ -153,8 +154,19 @@ export function actionReviewCard(data: Record<string, JsonValue>): ActionReviewC
 	};
 }
 
-export function answersActionReview(card: ActionReviewCard, userId: string, role: string): boolean {
-	return card.approverScope === "member" ? card.approverUserId === userId : role === "owner" || role === "admin";
+export function answersActionReview(
+	card: ActionReviewCard,
+	userId: string,
+	role: string,
+	members?: readonly { readonly userId: string; readonly role: string }[],
+): boolean {
+	const leads = role === "owner" || role === "admin";
+	if (card.approverScope !== "member") return leads;
+	if (card.approverUserId === userId) return true;
+	if (!leads || !members?.length) return false;
+	// WHY: whom a letter waits for may have left or may only read by now, and then the database takes the answer of an owner or admin.
+	const approver = members.find((member) => member.userId === card.approverUserId);
+	return !approver || approver.role === "viewer";
 }
 
 export interface WaitingApproval {
@@ -193,8 +205,20 @@ export interface ActionReviewReceipt {
 	woke: boolean;
 }
 
-export function parseActionReviewReceipt(value: unknown): ActionReviewReceipt {
+export interface ActionReviewHeld {
+	readonly reviewId: string;
+	readonly answer: null;
+	readonly others: readonly LetterOther[];
+}
+
+export function parseActionReviewReceipt(value: unknown): ActionReviewReceipt | ActionReviewHeld {
 	const receipt = object(value, "Approval receipt");
+	if (receipt.answer === null)
+		return {
+			reviewId: text(receipt.reviewId, "Approval id"),
+			answer: null,
+			others: parseLetterOthers(receipt.others ?? []),
+		};
 	const answer = text(receipt.answer, "Approval answer");
 	if (!["allow_once", "always_allow", "deny"].includes(answer)) throw new Error("Approval receipt is invalid.");
 	return {

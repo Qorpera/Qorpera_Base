@@ -343,7 +343,15 @@ export const AGREEMENT_STATES = ["waits", "cannot", "taken", "moved", "cancelled
 export type AgreementState = (typeof AGREEMENT_STATES)[number];
 export const AGREEMENT_ANSWERS = ["seen", "cannot", "done", "fell_through"] as const;
 export type AgreementAnswer = (typeof AGREEMENT_ANSWERS)[number];
-export const AGREEMENT_EVENTS = ["made", "moved", "cancelled", ...AGREEMENT_ANSWERS, "left"] as const;
+export const AGREEMENT_EVENTS = [
+	"made",
+	"moved",
+	"cancelled",
+	...AGREEMENT_ANSWERS,
+	"left",
+	"unreached",
+	"reached",
+] as const;
 export type AgreementEventKind = (typeof AGREEMENT_EVENTS)[number];
 
 export interface AgreementDetails {

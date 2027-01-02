@@ -3705,7 +3705,9 @@ export class ConversationView {
 						: undefined);
 				const answerFailed = item.answerFailed === true && !given;
 				const answers =
-					canWrite && session?.status === "open" && answersActionReview(review, this.#company.userId, role);
+					canWrite &&
+					session?.status === "open" &&
+					answersActionReview(review, this.#company.userId, role, members);
 				// The Always allow draft is not part of the key: a kept card keeps the member's editor as it
 				// is. The card shows no time.
 				nodes.push(

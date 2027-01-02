@@ -82,7 +82,7 @@ export interface AgentThreadHost {
 	canWrite(): boolean;
 	openLogins(): void;
 	letters(threadId: string, signal: AbortSignal): Promise<Letters>;
-	answerLetter(letter: Letter, yes: boolean): Promise<string | undefined>;
+	answerLetter(letter: Letter, yes: boolean, words?: string): Promise<string | undefined>;
 	correctLetter(letter: Letter, sendId: string, subject: string, text: string): Promise<string | undefined>;
 	gone(): void;
 }
@@ -367,7 +367,8 @@ export class AgentThread implements ThreadSource {
 								? { problem: t("Its letters could not be read just now. Trying again.") }
 								: {}),
 							answerAt: (sessionId) => sessionHash(this.#company.profile.profileId, sessionId),
-							answer: (letter, yes) => this.#answerLetter(() => this.#host.answerLetter(letter, yes)),
+							answer: (letter, yes, words) =>
+								this.#answerLetter(() => this.#host.answerLetter(letter, yes, words)),
 							correct: (letter, sendId, subject, text) =>
 								this.#answerLetter(() => this.#host.correctLetter(letter, sendId, subject, text)),
 							mine: (name) => isOwnName(this.#company, name),

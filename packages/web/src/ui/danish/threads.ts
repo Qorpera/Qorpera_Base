@@ -461,4 +461,8 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"Nothing answered on the app's address within the time.": "Der kom ikke noget svar på appens adresse i tide.",
 	"The built app is too large to start.": "Den byggede app er for stor til at starte.",
 	"The last time: {saw}": "Sidste gang: {saw}",
+	"Most at work in the last 7 days": "Mest på arbejde de seneste 7 dage",
+	ended: "afsluttet",
+	"How much of a plan each one used is not known. Longer at work is usually more.":
+		"Hvor meget af et abonnement hver enkelt har brugt, ved vi ikke. Længere tid på arbejde er som regel mere.",
 };

@@ -117,7 +117,7 @@
 .letter summary > span { grid-column: 1; font-weight: 400; }
 .letter summary > small { grid-column: 1 / -1; color: var(--text-muted); font-size: 12.5px; }
 .letter summary::after { content: "›"; grid-column: 2; grid-row: 1; color: var(--text-muted); transition: transform 120ms; }
-.letter[open] summary::after { transform: rotate(90deg); }
+.letter[open] > summary::after, .letter-received[open] > summary::after { transform: rotate(90deg); }
 .letter.is-waits summary > small { color: #8a5a00; }
 .letter.is-failed summary > small { color: var(--danger); }
 :root:not([data-theme="dark"]) :is(.letter.is-failed summary > small, .letter-acts .btn-danger) { color: #b33a2f; }
@@ -372,9 +372,12 @@
 .letters-first p { margin: 0; color: var(--text-muted); }
 .letters-first a { justify-self: start; margin-top: 4px; color: var(--text); font-weight: 560; }
 .letter-why { margin: 0; color: var(--text-muted); font-size: 13px; line-height: 19px; }
-.letter-received { padding: 9px 12px; border-radius: 11px; background: var(--hover); font-size: 13.5px; line-height: 19px; }
-.letter-received summary { cursor: pointer; font-weight: 560; }
-.letter-correct { display: grid; gap: 9px; }
+.letter-received { box-sizing: border-box; max-width: 100%; padding: 2px 12px; border-radius: 11px; background: var(--hover); font-size: 13.5px; line-height: 19px; }
+.letter-received summary { padding: 7px 0; cursor: pointer; font-weight: 500; }
+.letter-received > :not(summary) { margin: 0 0 9px; }
+.letter-others { display: grid; gap: 7px; width: 100%; }
+.letter-others > p { margin: 0; color: var(--text-muted); font-size: 13px; line-height: 18px; }
+.letter-correct, .letter-no { display: grid; gap: 9px; width: 100%; }
 .letter-body:has(.letter-correct) > .letter-text { display: none; }
 .letter-correct :is(input, textarea), .agreement textarea, .everybody-dialog textarea { box-sizing: border-box; width: 100%; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: 11px; background: var(--bg); color: var(--text); font: inherit; font-size: 15px; line-height: 21px; resize: vertical; }
 .letter-correct p { margin: 0; color: var(--text-muted); font-size: 13px; line-height: 19px; }
@@ -390,6 +393,7 @@
 	.letters-foot summary { min-height: 32px; align-content: center; }
 	:is(.letter-acts, .company-knows, .agreement) .btn { min-height: 44px; padding-inline: 16px; font-size: 15px; }
 	.letters-first p, .letter-why, .letters-note, .letter-correct p, .thing-page-pieces li > span { font-size: 14.5px; line-height: 21px; }
-	.letter-received { font-size: 15px; line-height: 21px; }
+	.letter-received, .letter-received summary { font-size: 15px; line-height: 21px; }
+	.letter-others > p, .letter-answers p { font-size: 14.5px; line-height: 20px; }
 	.letter-correct :is(input, textarea), .agreement textarea, .everybody-dialog textarea { font-size: 16px; line-height: 23px; }
 }

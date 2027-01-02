@@ -1,8 +1,10 @@
-import type { Letter, LetterAnswer, LetterReceived, LetterRetry } from "../../cloud/letters.ts";
+import type { Letter, LetterAnswer, LetterOther, LetterReceived, LetterRetry } from "../../cloud/letters.ts";
 import { button, h } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
 import { clockWords } from "../company-words.ts";
+import { otherLine } from "../letter-refused.ts";
 import { letterWhyWords } from "../letter-words.ts";
+import { strangerName } from "../stranger.ts";
 import { surePress } from "./sure-press.ts";
 
 function stateWords({ state, at, maybeSent }: Letter, now: number): string {
@@ -23,7 +25,7 @@ function answerRow({ at, from, text, cut }: LetterAnswer, now: number): HTMLElem
 	return h(
 		"div",
 		{ class: "letter-answer" },
-		h("strong", null, t("{name} answered {time}", { name: from, time: clockWords(at, now) })),
+		h("strong", null, t("{name} answered {time}", { name: strangerName(from), time: clockWords(at, now) })),
 		h("p", { class: "letter-text" }, text ?? t("The text can not be shown here.")),
 		cut
 			? h(
@@ -38,10 +40,14 @@ function answerRow({ at, from, text, cut }: LetterAnswer, now: number): HTMLElem
 export interface LetterOptions {
 	readonly by: boolean;
 	answerAt(sessionId: string): string;
-	answer?(letter: Letter, yes: boolean): Promise<string | undefined>;
+	answer?(letter: Letter, yes: boolean, words?: string): Promise<string | undefined>;
 	retry?(letter: Letter, sendId: string, retry: LetterRetry): Promise<string | undefined>;
 	correct?(letter: Letter, sendId: string, subject: string, text: string): Promise<string | undefined>;
 	mine(name: string): boolean;
+}
+
+interface RowOptions extends LetterOptions {
+	settled(): void;
 }
 
 interface Row {
@@ -49,7 +55,7 @@ interface Row {
 	said(words: string): void;
 }
 
-function settling(letter: Letter, elsewhere: string | undefined, said: (words: string) => void) {
+function settling(letter: Letter, elsewhere: string | undefined, said: (words: string) => void, settled: () => void) {
 	const says = h("p", { role: "status" });
 	const acts = h("div", { class: "letter-acts" });
 	const box = h("div", { class: "letter-answers" }, acts, says);
@@ -57,8 +63,10 @@ function settling(letter: Letter, elsewhere: string | undefined, said: (words: s
 		box.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLTextAreaElement>("button, input, textarea");
 	const settle = async (act: () => Promise<string | undefined>, done: string) => {
 		for (const field of fields()) field.disabled = true;
+		box.dataset.kept = "";
 		says.textContent = t("Your answer is being sent.");
 		const problem = await act();
+		delete box.dataset.kept;
 		if (!problem) {
 			box.replaceChildren(says);
 			says.textContent = done;
@@ -68,16 +76,17 @@ function settling(letter: Letter, elsewhere: string | undefined, said: (words: s
 		}
 		for (const field of fields()) field.disabled = false;
 		says.replaceChildren(problem, ...(elsewhere ? [" ", h("a", { href: elsewhere }, t("Open its card"))] : []));
+		settled();
 	};
 	return { letter, box, acts, settle, sendId: crypto.randomUUID() };
 }
 
 function retryPresses(
 	letter: Letter,
-	{ retry, mine }: LetterOptions & { readonly retry: NonNullable<LetterOptions["retry"]> },
+	{ retry, mine, settled }: RowOptions & { readonly retry: NonNullable<LetterOptions["retry"]> },
 	said: (words: string) => void,
 ): HTMLElement {
-	const { box, acts, settle, sendId } = settling(letter, undefined, said);
+	const { box, acts, settle, sendId } = settling(letter, undefined, said, settled);
 	const again = (way: LetterRetry) => void settle(() => retry(letter, sendId, way), t("It is being sent again."));
 	const name = letter.by && !mine(letter.by) ? letter.by : undefined;
 	if (name && letter.retry !== "gone")
@@ -129,11 +138,11 @@ function retryPresses(
 
 function answerPresses(
 	letter: Letter,
-	{ answer, correct }: LetterOptions & { readonly answer: NonNullable<LetterOptions["answer"]> },
+	{ answer, correct, settled }: RowOptions & { readonly answer: NonNullable<LetterOptions["answer"]> },
 	elsewhere: string,
 	said: (words: string) => void,
 ): HTMLElement {
-	const { box, acts, settle, sendId } = settling(letter, elsewhere, said);
+	const { box, acts, settle, sendId } = settling(letter, elsewhere, said, settled);
 	const form = () => {
 		const subject = h("input", {
 			type: "text",
@@ -147,6 +156,7 @@ function answerPresses(
 			"form",
 			{
 				class: "letter-correct",
+				"data-kept": "",
 				onsubmit: (event: SubmitEvent) => {
 					event.preventDefault();
 					if (!correct || !subject.value.trim() || !words.value.trim()) return;
@@ -182,15 +192,46 @@ function answerPresses(
 		acts.replaceWith(el);
 		words.focus();
 	};
+	const no = (words?: string) => settle(() => answer(letter, false, words), t("You said no. It is not sent."));
+	const refuse = () => {
+		const label = t("What is wrong with it? Its agent hears this.");
+		const words = h("textarea", { class: "thread-no-why", rows: 2, maxLength: 2000, "aria-label": label });
+		const el = h(
+			"form",
+			{
+				class: "thread-no letter-no",
+				"data-kept": "",
+				onsubmit: (event: SubmitEvent) => {
+					event.preventDefault();
+					void no(words.value.trim() || undefined);
+				},
+			},
+			h("span", { class: "thread-no-label" }, label),
+			words,
+			h(
+				"div",
+				{ class: "letter-acts" },
+				h("button", { type: "submit", class: "btn btn-small btn-primary" }, t("Do not send it")),
+				button(
+					t("Cancel"),
+					() => {
+						el.replaceWith(acts);
+						acts.querySelector("button")?.focus();
+					},
+					{ small: true },
+				),
+			),
+		);
+		acts.replaceWith(el);
+		words.focus();
+	};
 	acts.append(
 		button(t("Yes, send it"), () => void settle(() => answer(letter, true), t("You said yes. It is sent now.")), {
 			primary: true,
 			small: true,
 		}),
 		...(correct && letter.mayCorrect ? [button(t("Change it first"), form, { small: true })] : []),
-		button(t("No"), () => void settle(() => answer(letter, false), t("You said no. It is not sent.")), {
-			small: true,
-		}),
+		button(t("No"), () => (letter.threadId ? refuse() : void no()), { small: true }),
 	);
 	return box;
 }
@@ -202,8 +243,14 @@ function receivedRow(received: LetterReceived, now: number): HTMLElement {
 		h(
 			"summary",
 			null,
-			t("It answers what {name} wrote {time}", { name: received.from, time: clockWords(received.at, now) }),
+			t("It answers what {name} wrote {time}", {
+				name: strangerName(received.from),
+				time: clockWords(received.at, now),
+			}),
 		),
+		received.address && received.address !== received.from
+			? h("p", { class: "letter-cc" }, t("From {address}", { address: received.address }))
+			: null,
 		h("p", { class: "letter-text" }, received.text ?? t("The text can not be shown here.")),
 		received.cut
 			? h(
@@ -215,7 +262,23 @@ function receivedRow(received: LetterReceived, now: number): HTMLElement {
 	);
 }
 
-function letterRow(letter: Letter, now: number, options: LetterOptions): Row {
+function othersSince(others: readonly LetterOther[], now: number): HTMLElement {
+	return h(
+		"div",
+		{ class: "letter-others", role: "note" },
+		h("p", null, t("Since this letter waits, somebody else here has written to them:")),
+		others.map((other) =>
+			h(
+				"details",
+				{ class: "letter-received" },
+				h("summary", null, otherLine(other, now)),
+				h("p", { class: "letter-text" }, other.says || t("The text can not be shown here.")),
+			),
+		),
+	);
+}
+
+function letterRow(letter: Letter, now: number, options: RowOptions): Row {
 	const { by, answerAt, answer, mine } = options;
 	const { to, cc, bcc, subject, text, cut, answers, state, answerIn } = letter;
 	const stands = h(
@@ -267,6 +330,7 @@ function letterRow(letter: Letter, now: number, options: LetterOptions): Row {
 							: t("The letter is longer than what stands here."),
 					)
 				: null,
+			state === "waits" && letter.others.length ? othersSince(letter.others, now) : null,
 			letter.retry && options.retry
 				? retryPresses(letter, { ...options, retry: options.retry }, (words) => row.said(words))
 				: null,
@@ -294,7 +358,11 @@ function letterRow(letter: Letter, now: number, options: LetterOptions): Row {
 
 export class LetterList {
 	readonly el = h("div", { class: "letters" });
-	readonly #rows = new Map<string, { readonly el: HTMLElement; readonly key: string }>();
+	#again: () => void = () => undefined;
+	readonly #rows = new Map<
+		string,
+		{ readonly el: HTMLElement; readonly key: string; readonly state: Letter["state"] }
+	>();
 
 	open(letterId: string): boolean {
 		const row = this.#rows.get(letterId)?.el as HTMLDetailsElement | undefined;
@@ -306,10 +374,11 @@ export class LetterList {
 	}
 
 	update(letters: readonly Letter[], now: number, options: LetterOptions): void {
+		this.#again = () => this.update(letters, now, options);
 		const kept = new Set(letters.map((letter) => letter.letterId));
 		for (const [id, row] of this.#rows)
 			if (!kept.has(id)) {
-				const form = row.el.querySelector(".letter-correct");
+				const form = row.el.querySelector("form[data-kept]");
 				if (form) {
 					for (const press of form.querySelectorAll<HTMLButtonElement>("button")) press.disabled = true;
 					const says = row.el.querySelector(".letter-answers > [role=status]");
@@ -322,13 +391,15 @@ export class LetterList {
 		letters.forEach((letter, index) => {
 			const key = JSON.stringify([letter, clockWords(letter.at, now), letterWhyWords(letter, options.mine, now)]);
 			let row = this.#rows.get(letter.letterId);
-			if (row?.key !== key && !row?.el.querySelector(".letter-correct")) {
-				const { el } = letterRow(letter, now, options);
+			if (row?.key !== key && !row?.el.querySelector("[data-kept]")) {
+				const { el } = letterRow(letter, now, { ...options, settled: () => this.#again() });
 				if (row) {
 					el.open = (row.el as HTMLDetailsElement).open;
+					const [said, says] = [row.el, el].map((one) => one.querySelector(".letter-answers > [role=status]"));
+					if (said && row.state === letter.state) says?.replaceChildren(...said.childNodes);
 					row.el.replaceWith(el);
 				}
-				row = { el, key };
+				row = { el, key, state: letter.state };
 				this.#rows.set(letter.letterId, row);
 			}
 			if (row && this.el.children[index] !== row.el) this.el.insertBefore(row.el, this.el.children[index] ?? null);

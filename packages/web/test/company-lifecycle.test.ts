@@ -114,6 +114,45 @@ describe("answering an approval card of an agent's action (auto-review, v130)", 
 		expect(saved).toMatchObject({ outcome: "approved", answer: { answer: "allow_once" }, inputId: id(598) });
 	});
 
+	it("stays open when a yes to a letter is held because somebody else has written since, and the next one sends it", async () => {
+		const f = company();
+		const others = [
+			{
+				by: "Prices",
+				at: "2027-01-04T10:00:00Z",
+				to: "ole@example.invalid",
+				subject: "The paused brakes",
+				says: "",
+				state: "sent" as const,
+			},
+		];
+		vi.spyOn(f.api, "answerActionReview")
+			.mockResolvedValueOnce({ reviewId: id(597), answer: null, others })
+			.mockResolvedValueOnce(reviewed);
+		const store = f.controller.conversation(session.sessionId);
+		const yes = () => f.controller.answerActionReview(session.sessionId, id(597), "allow_once");
+		await expect(yes()).rejects.toThrow("somebody else here has written");
+		expect(store.get().interactionAnswers).toBeUndefined();
+		expect(store.get().interactionError).toMatch(
+			/^Not sent yet\. Since this letter waits, somebody else here has written to them\. Prices wrote to them .+: “The paused brakes”\. Say yes again if it is to go all the same\.$/,
+		);
+		await yes();
+		expect(store.get().interactionAnswers?.[id(597)]).toMatchObject({ outcome: "approved", inputId: id(598) });
+	});
+
+	it("says in the reader's language why a letter can not go any more, and keeps the card open", async () => {
+		const f = company();
+		vi.spyOn(f.api, "answerActionReview").mockRejectedValue(
+			new CloudRpcError("qorpera_answer_action_review", {
+				message: "Not sent. Agreement 4 was called off.",
+				code: "55000",
+			}),
+		);
+		await expect(f.controller.answerActionReview(session.sessionId, id(597), "allow_once")).rejects.toThrow();
+		const { interactionError, interactionAnswers } = f.controller.conversation(session.sessionId).get();
+		expect([interactionError, interactionAnswers]).toEqual(["Not sent. Agreement 4 was called off.", undefined]);
+	});
+
 	it("saves the edited rule with Always allow, and records Deny as declined", async () => {
 		const f = company();
 		const answer = vi.spyOn(f.api, "answerActionReview").mockResolvedValue({ ...reviewed, answer: "always_allow" });

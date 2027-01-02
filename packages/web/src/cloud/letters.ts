@@ -31,6 +31,7 @@ export interface LetterWhy {
 export interface LetterReceived {
 	readonly at: string;
 	readonly from: string;
+	readonly address: string | null;
 	readonly subject: string | null;
 	readonly text: string | null;
 	readonly cut: boolean;
@@ -48,6 +49,17 @@ export interface LetterAnswer {
 	readonly from: string;
 	readonly text: string | null;
 	readonly cut: boolean;
+}
+
+const OTHER_STATES = ["waits", "allowed", "on_its_way", "sent", "maybe_sent"] as const;
+
+export interface LetterOther {
+	readonly by: string;
+	readonly at: string;
+	readonly to: string;
+	readonly subject: string;
+	readonly says: string;
+	readonly state: (typeof OTHER_STATES)[number];
 }
 
 export interface Letter {
@@ -70,6 +82,7 @@ export interface Letter {
 	readonly maybeSent: boolean;
 	readonly retry: (typeof RETRY)[number] | null;
 	readonly sentBy: string | null;
+	readonly others: readonly LetterOther[];
 }
 
 export interface Letters {
@@ -79,6 +92,20 @@ export interface Letters {
 }
 
 const spoken = (value: unknown): string => (typeof value === "string" ? value : "");
+
+export function parseLetterOthers(value: unknown): LetterOther[] {
+	return each(value, "letter", (item) => {
+		const other = cloudRecord(item, "letter");
+		return {
+			by: words(other.by, "letter"),
+			at: timestamp(other.at, "letter"),
+			to: words(other.to, "letter"),
+			subject: spoken(other.subject),
+			says: spoken(other.says),
+			state: known(other.state, OTHER_STATES) ?? "sent",
+		};
+	});
+}
 
 export function parseLetters(value: unknown): Letters {
 	const input = cloudRecord(value, "letters");
@@ -122,6 +149,7 @@ export function parseLetters(value: unknown): Letters {
 					return {
 						at: timestamp(received.at, "letter"),
 						from: spoken(received.from),
+						address: text(received.address ?? null, "letter"),
 						subject: text(received.subject, "letter"),
 						text: received.text === null ? null : spoken(received.text),
 						cut: received.cut === true,
@@ -131,6 +159,7 @@ export function parseLetters(value: unknown): Letters {
 				maybeSent: letter.maybeSent === true,
 				retry: known(letter.retry, RETRY) ?? null,
 				sentBy: text(letter.sentBy ?? null, "letter"),
+				others: parseLetterOthers(letter.othersSince ?? []),
 			};
 		}),
 		more: yes(input.more, "letters"),
@@ -191,4 +220,8 @@ export async function answerFailedLetter(
 		p_again: retry !== "leave",
 		p_sure: retry === "sure",
 	});
+}
+
+export async function sawLettersOfOthers(cloud: Cloud, letterId: string, newestAt: string): Promise<void> {
+	await cloud.rpc("qorpera_letter_others_seen", { p_review_id: letterId, p_to: newestAt });
 }

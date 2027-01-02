@@ -164,4 +164,31 @@ export const LETTERS: Readonly<Record<string, string>> = {
 	"{name} said yes.": "{name} sagde ja.",
 	"If it has arrived, {name} does not get it twice.": "Er det nået frem, får {name} det ikke to gange.",
 	"If it has arrived, nobody gets it twice.": "Er det nået frem, får ingen det to gange.",
+	"{name} may have written to them {time}: “{subject}”": "{name} har måske skrevet til dem {time}: »{subject}«",
+	"{name} wrote to them {time}: “{subject}”": "{name} skrev til dem {time}: »{subject}«",
+	"Not sent yet. Since this letter waits, somebody else here has written to them.":
+		"Ikke sendt endnu. Mens brevet ventede, har en anden herfra skrevet til dem.",
+	"Say yes again if it is to go all the same.": "Sig ja igen, hvis det skal afsted alligevel.",
+	"Agreement {number} was called off.": "Aftale {number} er aflyst.",
+	"Agreement {number} is over.": "Aftale {number} er forbi.",
+	"Agreement {number} has been changed since this letter was written.":
+		"Aftale {number} er ændret, siden brevet blev skrevet.",
+	"{name} had taken agreement {number} and can't any more, so it is an offer again.":
+		"{name} havde taget aftale {number} og kan ikke mere, så den er et tilbud igen.",
+	"Not sent.": "Ikke sendt.",
+	"Nobody here is told of an agreement by mail at the moment, so no letter goes out.":
+		"Ingen her får mails om aftaler lige nu, så der går ikke noget brev ud.",
+	"What is wrong with it? Its agent hears this.": "Hvad er der galt med det? Agenten får det at vide.",
+	"Do not send it": "Send det ikke",
+	"Since this letter waits, somebody else here has written to them:":
+		"Mens brevet har ventet, har en anden herfra skrevet til dem:",
+	"Somebody else here has written to them": "En anden herfra har skrevet til dem",
+	"Why it writes all the same": "Derfor skriver den alligevel",
+	"A yes counts": "Et ja gælder",
+	"Once, within 7 days of the yes.": "Én gang, inden for 7 dage efter dit ja.",
+	"Whoever has agreement {number} gets no mail about it just now":
+		"Den, der har aftale {number}, får ingen mails om den lige nu",
+	"Whoever has agreement {number} gets mail about it again": "Den, der har aftale {number}, får mails om den igen",
+	Attached: "Vedhæftet",
+	"From {address}": "Fra {address}",
 };

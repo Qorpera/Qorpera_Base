@@ -12,6 +12,7 @@ import {
 } from "@qorpera/contracts";
 import type { User } from "@supabase/supabase-js";
 import { withAbortScopes } from "../cloud/abort-scope.ts";
+import { readAgentsAtWork } from "../cloud/agents-use.ts";
 import { createWebAgreements } from "../cloud/agreements.ts";
 import { CloudApi } from "../cloud/api.ts";
 import { forgetChatGptPlanSignIn, takeChatGptPlanReturn } from "../cloud/chatgpt-plan-sign-in.ts";
@@ -107,7 +108,7 @@ import { OpenQuestions } from "./open-questions.ts";
 import { isOwnName } from "./own-name.ts";
 import { COMPANY_PRESENCE_PLACE } from "./presence-place.ts";
 import { type CompanyReleaseReads, companyReleaseReads } from "./release-reads.ts";
-import { currentRoute, navigate, type Route, routeHash, sessionHash } from "./router.ts";
+import { currentRoute, navigate, type Route, routeHash, sessionHash, threadHash } from "./router.ts";
 import { createConversationStarter } from "./start-conversation.ts";
 import { debounce } from "./state.ts";
 import { isLayeredWebsite } from "./surface-kinds.ts";
@@ -951,6 +952,8 @@ export function mountApplication(
 		thingPage?.view.dispose();
 		thingPage?.view.el.remove();
 		thingPage = undefined;
+	}
+	function closeLettersPage(): void {
 		lettersPage?.view.dispose();
 		lettersPage?.view.el.remove();
 		lettersPage = undefined;
@@ -1208,7 +1211,13 @@ export function mountApplication(
 			manage();
 			return;
 		}
-		void new PlansDialog({ read: (signal) => listClaudeLogins(signal), manage }).open();
+		const { profileId } = controller.profile;
+		void new PlansDialog({
+			read: (signal) => listClaudeLogins(signal),
+			atWork: (signal) => readAgentsAtWork(cloud, profileId, signal),
+			agentHref: (threadId) => threadHash(profileId, threadId),
+			manage,
+		}).open();
 	}
 	function shellContext(user: User | null, route: Route): ShellContext {
 		return {
@@ -1292,6 +1301,7 @@ export function mountApplication(
 		closeCompanyHome();
 		closeThreadPage();
 		closeThingPage();
+		closeLettersPage();
 		siteView?.view.dispose();
 		siteView = undefined;
 		whatsNewPage?.view.dispose();
@@ -1331,6 +1341,7 @@ export function mountApplication(
 		closeCompanyHome();
 		closeThreadPage();
 		closeThingPage();
+		closeLettersPage();
 		appPage?.dispose();
 		for (const el of [
 			appPage?.el,
@@ -3301,11 +3312,7 @@ export function mountApplication(
 		)
 			closeThreadPage();
 		if (route.section !== "thread" || route.id !== "new" || newThread?.company !== controller) newThread = undefined;
-		if (route.section !== "letters" && lettersPage) {
-			lettersPage.view.dispose();
-			lettersPage.view.el.remove();
-			lettersPage = undefined;
-		}
+		if (route.section !== "letters" || lettersPage?.company !== controller) closeLettersPage();
 		if (route.section !== "thing" || thingPage?.company !== controller || thingPage.view.slug !== route.id)
 			closeThingPage();
 		if (route.section !== "site" || siteView?.company !== controller || siteView.slug !== route.id) {
@@ -3667,7 +3674,7 @@ export function mountApplication(
 					view: new LettersPage({
 						read: (signal) => readLetters(cloud, profileId, { hours: LETTERS_HOURS }, signal),
 						answerAt: (sessionId) => sessionHash(profileId, sessionId),
-						answer: (letter, yes) => answerLetter(controller, letter, yes),
+						answer: (letter, yes, words) => answerLetter(cloud, controller, letter, yes, words),
 						correct: (letter, sendId, subject, text) => correctLetter(cloud, letter, sendId, subject, text),
 						retry: (letter, sendId, retry) => retryLetter(cloud, letter, sendId, retry),
 						askFirst: (on) => askBeforeLetters(cloud, profileId, on),
@@ -4290,7 +4297,7 @@ export function mountApplication(
 									hasLive,
 									openLogins: () => openSettings("ai-subscriptions"),
 									letters: (threadId, signal) => readLetters(cloud, profileId, { threadId }, signal),
-									answerLetter: (letter, yes) => answerLetter(controller, letter, yes),
+									answerLetter: (letter, yes, words) => answerLetter(cloud, controller, letter, yes, words),
 									correctLetter: (letter, sendId, subject, text) =>
 										correctLetter(cloud, letter, sendId, subject, text),
 								})
