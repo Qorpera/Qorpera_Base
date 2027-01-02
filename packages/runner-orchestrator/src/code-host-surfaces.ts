@@ -1364,8 +1364,11 @@ export async function movedUnderSession(
 		for (const [at, { from, to }] of recent.entries()) {
 			const [before, after] = [await mergeBase(run, from, main), await mergeBase(run, to, main)];
 			if (!before || !after) continue;
+			// WHY: main can be as it was before and yet not hold what the session left: its own change was taken back. So what counts
+			// is what stands there now, without the session's own work on top of main.
 			const byMain = new Set(await changedPaths(run, before, after));
-			const files = (await changedPaths(run, from, to)).filter((path) => byMain.has(path));
+			const own = new Set(await changedPaths(run, after, to));
+			const files = (await changedPaths(run, from, to)).filter((path) => byMain.has(path) || !own.has(path));
 			if (files.length === 0) continue;
 			const until = recent[at + 1]?.from ?? tip;
 			const held =

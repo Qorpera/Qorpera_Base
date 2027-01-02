@@ -519,6 +519,35 @@ describe("code-host surfaces multi-change engine", () => {
 			expect(await f.asked(head)).toEqual([]);
 		});
 
+		it("names what was taken back of the session's own work, and finds it handed in once more", async () => {
+			const f = await moving();
+			const base = await f.git(f.s.worktree, "rev-parse", "HEAD");
+			const mine = await f.s.commit({ "theirs.txt": ten("MINE"), "mine.txt": "mine\n" }, "Mine");
+			await f.land(base, mine);
+			const main = await f.others({ "theirs.txt": ten("one"), "mine.txt": "not mine\n" });
+			const peer = await f.startSession(main);
+			await f.git(peer.worktree, "rm", "-q", "mine.txt");
+			await f.git(peer.worktree, "commit", "-q", "-m", "Taken back");
+			const to = await f.move(await f.land(main, await f.git(peer.worktree, "rev-parse", "HEAD")));
+			expect(await f.git(f.repo, "diff", "--stat", base, "main")).toBe("");
+			expect(await f.asked()).toEqual([{ to, files: ["mine.txt", "theirs.txt"], missing: [], unclear: [] }]);
+			const again = await f.s.commit({ "theirs.txt": ten("MINE", "TEN") }, "From what it remembers");
+			expect(await f.asked(again)).toEqual([
+				{ to, files: ["mine.txt", "theirs.txt"], missing: ["theirs.txt"], unclear: [] },
+			]);
+		});
+
+		it("names a file that main changed beside the session's own open work in it", async () => {
+			const f = await moving();
+			const parentSha = await f.git(f.s.worktree, "rev-parse", "HEAD");
+			const headSha = await f.s.commit({ "both.txt": ten("one", "TEN"), "own.txt": "own\n" }, "Open");
+			const to = await f.move(await f.others({ "both.txt": ten("ONE") }), [
+				{ changeId: randomUUID(), parentSha, headSha, title: "Open" },
+			]);
+			expect(await readFile(join(f.s.worktree, "both.txt"), "utf8")).toBe(ten("ONE", "TEN"));
+			expect(await f.asked()).toEqual([{ to, files: ["both.txt"], missing: [], unclear: [] }]);
+		});
+
 		it("follows a file the session renamed", async () => {
 			const f = await moving();
 			const to = await f.move(await f.others({ "theirs.txt": ten("ONE") }));
