@@ -105,6 +105,12 @@ export interface CodingFolderRepositories {
 		options?: { maximumBytes?: number },
 	): Promise<Buffer>;
 	verifyStaged?(session: CodingFolderRepositorySession, headSha: string, signal: AbortSignal): Promise<CodingStaged>;
+	differing?(
+		session: CodingFolderRepositorySession,
+		headSha: string,
+		paths: readonly string[],
+		signal: AbortSignal,
+	): Promise<readonly string[]>;
 }
 
 /** What a start needs: the claim, and its run authority (no base yet, no worktree, no token). */

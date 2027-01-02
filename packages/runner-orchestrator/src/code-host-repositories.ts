@@ -58,7 +58,11 @@ import {
 } from "./code-host-jobs.ts";
 import { attachCodeSession, type CodeAreaBroker } from "./code-host-seed.ts";
 import { pinCodeSiteTree } from "./code-host-sites.ts";
-import { ensureSurfaceStarterRepository, verifyStagedSurfaceBranch } from "./code-host-surfaces.ts";
+import {
+	ensureSurfaceStarterRepository,
+	pathsWrittenOverByCommit,
+	verifyStagedSurfaceBranch,
+} from "./code-host-surfaces.ts";
 import type { CodeHostJobs } from "./code-host-views.ts";
 import { codeImportShown } from "./code-import.ts";
 import {
@@ -462,6 +466,18 @@ export class CodeHostRepositories implements CodingFolderRepositories, CodingThr
 			affectedPaths: staged.affectedPaths ?? [],
 			diffStats: staged.diffStats ?? { filesChanged: staged.filesChanged, additions: 0, deletions: 0 },
 		};
+	}
+
+	async differing(
+		session: CodingFolderRepositorySession,
+		headSha: string,
+		paths: readonly string[],
+		signal: AbortSignal,
+	): Promise<readonly string[]> {
+		const { repository, workerId } = session.claim;
+		return await this.#job(session, signal, (job) =>
+			pathsWrittenOverByCommit(job, { repository, workerId, headSha, paths }),
+		);
 	}
 
 	async verifyStaged(

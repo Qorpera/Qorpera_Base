@@ -22,6 +22,7 @@ import {
 	discardSurfaceSessionWorktree,
 	ensureSurfaceStarterRepository,
 	inspectChangeRange,
+	pathsWrittenOverByCommit,
 	rebaseSessionChanges,
 	restoreSurfaceHistoryCommit,
 	verifyStagedSurfaceBranch,
@@ -186,6 +187,59 @@ describe("code-host surfaces multi-change engine", () => {
 		expect(await exists(join(f.code, "main/hero.css"))).toBe(false);
 		expect(await readFile(join(f.code, "main/faq.html"), "utf8")).toBe("<section>Danish FAQ</section>\n");
 	}, 20_000);
+
+	it("names the files whose commit has another text than the checkout, and no file that is in no commit", async () => {
+		const f = await keptFixture();
+		const first = await f.startSession();
+		const landed = await cherryPickChangeUnits(f.job, {
+			repository: f.repository,
+			expectMainSha: f.baseSha,
+			changes: [
+				{
+					changeId: randomUUID(),
+					parentSha: f.baseSha,
+					headSha: await first.commit({ "removed.txt": "theirs\n" }, "On main"),
+					title: "On main",
+				},
+			],
+		});
+		const s = await f.startSession(landed.mainAfter);
+		const files = {
+			"same.txt": "one\n",
+			"theirs.txt": "mine\n",
+			"gone.txt": "mine\n",
+			"dir/a b.txt": "mine\n",
+			"*.txt": "mine\n",
+		};
+		await s.commit(files, "Mine");
+		await f.git(s.worktree, "rm", "-q", "removed.txt");
+		await f.git(s.worktree, "commit", "-q", "-m", "Without it");
+		const headSha = await f.git(s.worktree, "rev-parse", "HEAD");
+		for (const path of ["theirs.txt", "dir/a b.txt", "removed.txt"])
+			await writeFile(join(s.worktree, path), "theirs\n");
+		await rm(join(s.worktree, "gone.txt"));
+		for (const path of ["new.txt", "built.js"]) await writeFile(join(s.worktree, path), "theirs\n");
+		await mkdir(join(f.repo, "info"), { recursive: true });
+		await writeFile(join(f.repo, "info/exclude"), "built.js\n");
+		const asked = (paths: string[]) =>
+			pathsWrittenOverByCommit(f.job, { repository: f.repository, workerId: s.workerId, headSha, paths });
+		expect(
+			await asked([
+				"same.txt",
+				"theirs.txt",
+				"gone.txt",
+				"dir/a b.txt",
+				"removed.txt",
+				"never.txt",
+				"new.txt",
+				"built.js",
+			]),
+		).toEqual(["theirs.txt", "gone.txt", "dir/a b.txt", "removed.txt"]);
+		expect(await asked(["*.txt"])).toEqual([]);
+		await f.git(s.worktree, "checkout", "-q", "HEAD", "--", "theirs.txt");
+		expect(await asked(["theirs.txt"])).toEqual([]);
+		await expect(asked([])).rejects.toThrow("INVALID_CODE_HOST_JOB");
+	});
 
 	it("rebases clean peer sessions and reports exact conflict paths on overlapping peer sessions", async () => {
 		const f = await keptFixture();

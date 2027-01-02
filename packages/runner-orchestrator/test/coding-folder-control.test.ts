@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	CODING_FOLDER_CONTROL_SOCKET,
 	type CodingFolderBoundaryView,
@@ -18,6 +18,7 @@ import {
 	codingFolderViewSaved,
 } from "../src/coding-folder-control.ts";
 import { CodingFolderSecretKey, type CodingFolderSecretSet } from "../src/coding-folder-secrets.ts";
+import type { CodingFolderReportPaths } from "../src/coding-unsaved-files.ts";
 
 /** Why a path waits for its save check (object-gateway's plan.ts `CHECK_RUNNING`). */
 const CHECK_RUNNING = "its check for secret values has not ended yet";
@@ -123,6 +124,90 @@ describe("the folder service's control socket", () => {
 		expect(f.connections()).toBe(2);
 	});
 
+	it("hands on which files a view's report saved and which had changed since they were read, also where nobody asked for them", async () => {
+		const [one, two] = [randomUUID(), randomUUID()];
+		const git = "code/surfaces/shop/repo.git/worktrees/one/logs/HEAD";
+		const views = [
+			{
+				viewId: one,
+				report: {
+					commitId: randomUUID(),
+					seq: 4,
+					paths: [
+						{ path: "a.txt", outcome: "conflict", reason: "version_changed", kept: true },
+						{ path: git, outcome: "conflict", reason: "version_changed" },
+						{ path: "b.txt", outcome: "saved" },
+						{ path: "c.txt", outcome: "refused", reason: "it carries a secret value", kept: true },
+					],
+				},
+			},
+			{ viewId: two, report: { commitId: null, seq: null, paths: [] } },
+			{ viewId: randomUUID(), error: { code: "BUSY", message: "The view is busy" } },
+		];
+		const onPaths = vi.fn((_view: string, _paths: CodingFolderReportPaths) => true);
+		const f = await control(reply(boundary({ views })));
+		const client = new CodingFolderControl({ path: f.path, onPaths });
+		const answer = await client.boundary(MACHINE, [], signal());
+		expect(onPaths.mock.calls).toEqual([
+			[one, { conflicts: ["a.txt"], denied: [], saved: ["b.txt"], whole: true }],
+			[two, { conflicts: [], denied: [], saved: [], whole: true }],
+		]);
+		expect(answer.views[0]).toEqual({
+			viewId: one,
+			unsaved: 3,
+			unsavedOutcome: "conflict",
+			conflicts: 1,
+			recorded: true,
+			secretRefused: 1,
+		});
+		expect(JSON.stringify(answer)).not.toContain(".txt");
+	});
+
+	it("counts the files for members in the repositories apart, and a report as whole only when it cannot have been cut", async () => {
+		const denied = (path: string) => ({ path, outcome: "denied", reason: "denied", kept: true });
+		const inside = "code/company/desk/worktrees/w/CLAUDE.md";
+		const reports = [
+			{
+				commitId: null,
+				seq: null,
+				paths: [denied("CLAUDE.md"), denied(inside), denied("code/company/desk/repo.git/x")],
+			},
+			{ commitId: null, seq: null, refused: "stopped", paths: [] },
+			{ commitId: null, seq: null, paths: Array.from({ length: 200 }, (_, n) => denied(`docs/${n}.md`)) },
+		];
+		const views = reports.map((report) => ({ viewId: randomUUID(), report }));
+		const onPaths = vi.fn((_view: string, _paths: CodingFolderReportPaths) => true);
+		const f = await control(reply(boundary({ views })));
+		const answer = await new CodingFolderControl({ path: f.path, onPaths }).boundary(MACHINE, [], signal());
+		expect(
+			answer.views.map((view) =>
+				"unsaved" in view ? [view.unsaved, view.denied, view.deniedInCheckouts, view.recorded] : [],
+			),
+		).toEqual([
+			[3, 2, 1, true],
+			[0, undefined, undefined, undefined],
+			[200, 200, undefined, true],
+		]);
+		expect(onPaths.mock.calls.map(([, paths]) => [paths.denied.length, paths.whole])).toEqual([
+			[2, true],
+			[0, false],
+			[200, false],
+		]);
+		expect(onPaths.mock.calls[0]?.[1].denied).toEqual(["CLAUDE.md", inside]);
+	});
+
+	it("calls a view recorded only when every path of it was written down", async () => {
+		const report = { commitId: null, seq: null, paths: [{ path: "a.txt", outcome: "conflict" }] };
+		const views = [randomUUID(), randomUUID()].map((viewId) => ({ viewId, report }));
+		const f = await control(reply(boundary({ views })));
+		const ask = (onPaths?: (viewId: string) => boolean) =>
+			new CodingFolderControl({ path: f.path, ...(onPaths ? { onPaths } : {}) }).boundary(MACHINE, [], signal());
+		const recorded = async (onPaths?: (viewId: string) => boolean) =>
+			(await ask(onPaths)).views.map((view) => "recorded" in view);
+		expect(await recorded((viewId) => viewId === views[1]?.viewId)).toEqual([false, true]);
+		expect(await recorded()).toEqual([false, false]);
+	});
+
 	it("reads what each view's report says of the save: paths not saved, and a change set refused whole", async () => {
 		const views = [
 			// A final that closed the view with every path saved.
@@ -219,11 +304,18 @@ describe("the folder service's control socket", () => {
 		const answer = await f.client.boundary(MACHINE, [], signal());
 		expect(answer.views).toEqual([
 			{ viewId: views[0].viewId, unsaved: 0 },
-			{ viewId: views[1].viewId, unsaved: 3, unsavedOutcome: "conflict" },
+			{ viewId: views[1].viewId, unsaved: 3, unsavedOutcome: "conflict", conflicts: 1, denied: 1 },
 			{ viewId: views[2].viewId, unsaved: 2, unsavedOutcome: "not_applied" },
 			{ viewId: views[3].viewId, unsaved: 1, unsavedOutcome: "refused", refused: "stopped" },
 			{ viewId: views[4].viewId, unsaved: 0, refused: "unproven" },
-			{ viewId: views[5].viewId, unsaved: 9, unsavedOutcome: "refused", secretRefused: 4, uncheckedRefused: 2 },
+			{
+				viewId: views[5].viewId,
+				unsaved: 9,
+				unsavedOutcome: "refused",
+				denied: 1,
+				secretRefused: 4,
+				uncheckedRefused: 2,
+			},
 			{ viewId: views[6].viewId, unsaved: 1, unsavedOutcome: "refused", secretRefused: 1 },
 			{ viewId: views[7].viewId, unsaved: 2, unsavedOutcome: "refused", uncheckedRefused: 2 },
 			{ viewId: views[8].viewId, unsaved: 2, unsavedOutcome: "refused", secretRefused: 1, uncheckedRefused: 1 },

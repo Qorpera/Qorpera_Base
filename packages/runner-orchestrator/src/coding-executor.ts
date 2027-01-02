@@ -25,6 +25,7 @@ import {
 	parseThreadHandInsToCheck,
 	thingsNotCheckedOut,
 } from "./coding-thread-repositories.ts";
+import { CodingFilesUnsaved } from "./coding-unsaved-files.ts";
 import type { CompanyMachineSecretsManager } from "./company-machine-secrets.ts";
 import type {
 	SurfacePreviewBuildOutcome,
@@ -268,7 +269,7 @@ const STRUCTURED_FAILURE_CODE = /^[A-Z][A-Z0-9_]{2,41}(?::[A-Z0-9_]{1,42})?$/;
 const STRUCTURED_FAILURE_CODE_TAG = /\[code=([A-Z][A-Z0-9_]{2,41}(?::[A-Z0-9_]{1,42})?)\]/;
 const STRUCTURED_FAILURE_SEGMENT = /^[A-Z][A-Z0-9_]{2,41}$/;
 
-function structuredFailureCode(error: unknown, fallback: string): string {
+export function structuredFailureCode(error: unknown, fallback: string): string {
 	let current: unknown = error;
 	for (let depth = 0; depth < 3 && current !== undefined && current !== null; depth += 1) {
 		const raw =
@@ -355,6 +356,7 @@ export function handInRefusal(baseBranch: string, error: unknown): string {
 	if (error instanceof CodingLandRefused) return error.summary;
 	if (error instanceof CodingLandConflict) return landConflict(baseBranch, error.paths, error.messages);
 	if (error instanceof CodingSaveRefused) return error.unchecked ? SAVE_UNCHECKED : SAVE_REFUSAL;
+	if (error instanceof CodingFilesUnsaved) return error.summary;
 	return folderRefused(error) ? PUBLICATION_FOLDER_REFUSED : publicationUnfinished(error);
 }
 
@@ -1563,6 +1565,11 @@ export class CloudCodingExecutor {
 									checks: { code: error.message, summary: withinBytes(error.summary, 1000) },
 								});
 							}
+							return "failed";
+						}
+						if (error instanceof CodingFilesUnsaved) {
+							this.#reported("publish", error);
+							await complete("failed", error.summary);
 							return "failed";
 						}
 						if (error instanceof CodingPushRefused || error instanceof CodingSaveRefused) {

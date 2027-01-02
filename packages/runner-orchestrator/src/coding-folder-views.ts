@@ -290,6 +290,11 @@ export class CodingFolderViews {
 		return view && { machineId: view.machineId, bootId: view.bootId, attachmentToken: view.attachmentToken };
 	}
 
+	workerOf(viewId: string): string | undefined {
+		for (const view of this.#byWorker.values()) if (view.viewId === viewId) return view.workerId;
+		return undefined;
+	}
+
 	async viewOf(workerId: string, signal: AbortSignal): Promise<string | undefined> {
 		const worker = normalizeUuid(workerId);
 		return worker ? (await this.#held(worker, signal))?.viewId : undefined;

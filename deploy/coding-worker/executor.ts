@@ -44,6 +44,7 @@ import { codingCommandExecution } from "../../packages/runner-orchestrator/src/c
 import { CodingFolderControl } from "../../packages/runner-orchestrator/src/coding-folder-control.ts";
 import { CodingFolderSecretKey } from "../../packages/runner-orchestrator/src/coding-folder-secrets.ts";
 import { CodingFolderViews } from "../../packages/runner-orchestrator/src/coding-folder-views.ts";
+import { CodingUnsavedFiles } from "../../packages/runner-orchestrator/src/coding-unsaved-files.ts";
 import { CodingSnapshotBuilder } from "../../packages/runner-orchestrator/src/coding-snapshots.ts";
 import { CODING_STANDBY_MAX_POOL_SIZE, CodingStandbyPool } from "../../packages/runner-orchestrator/src/coding-standby-pool.ts";
 import { createCodingNasStorage } from "../../packages/runner-orchestrator/src/coding-storage.ts";
@@ -693,10 +694,19 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 			else omitted.delete(machineId);
 			return set;
 		};
-		const folderControl = new CodingFolderControl({ ...(config.folder.controlSocket ? { path: config.folder.controlSocket } : {}), secrets });
+		// WHY: a storage object runs one check at a time and refuses a second. So each writer has its own, or one of two fails.
+		const unsavedStorage = createCodingNasStorage(config.storagePolicy);
+		const unsaved = new CodingUnsavedFiles({ root: posix.join(journalRoot, "folder-unsaved"), assert: (signal) => unsavedStorage.assertControl(signal), report: logCodeRecord });
+		await unsaved.load(AbortSignal.timeout(10_000)).catch(() => undefined);
+		const folderControl: CodingFolderControl = new CodingFolderControl({ ...(config.folder.controlSocket ? { path: config.folder.controlSocket } : {}), secrets,
+			onPaths: (viewId, paths) => {
+				const workerId = views.workerOf(viewId);
+				return workerId !== undefined && unsaved.note(workerId, paths);
+			} });
 		const records = { root: posix.join(journalRoot, "folder-views"), assert: (signal: AbortSignal) => storage.assertControl(signal) };
+		const views = new CodingFolderViews({ control, folder: folderControl, client: lxd, agent, program, records });
 		folder = {
-			views: new CodingFolderViews({ control, folder: folderControl, client: lxd, agent, program, records }), control: folderControl, client: lxd,
+			views, control: folderControl, client: lxd, unsaved,
 			...(codeHostJobs ? { repositories: new CodeHostRepositories(codeHostJobs, {
 				...(codeRecords ? { records: codeRecords } : {}), ...(codeSites ? { sites: codeSites } : {}), report: logCodeRecord }) } : {}),
 			onMount: (mount) => console.log(JSON.stringify({ event: "coding-folder-mount", ...mount })),

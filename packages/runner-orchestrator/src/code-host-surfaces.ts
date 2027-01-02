@@ -1237,6 +1237,44 @@ export interface VerifyStagedSurfaceBranchResult {
 	readonly restored: readonly string[];
 }
 
+// WHY: a file git ignores, or one never added, differs from the commit too, and is in none.
+export async function pathsWrittenOverByCommit(
+	job: CodeHostJob,
+	input: {
+		readonly repository: CloudCodingRepository;
+		readonly workerId: string;
+		readonly headSha: string;
+		readonly paths: readonly string[];
+	},
+): Promise<readonly string[]> {
+	if (!isUuid(input.workerId) || input.paths.length === 0) throw new Error("INVALID_CODE_HOST_JOB");
+	const headSha = assertSha(input.headSha);
+	const repository = keptRepositoryOf(input.repository);
+	return await withJob(job, repository, async (run) => {
+		await prepareKeptArea(run);
+		const names = async (args: readonly string[]) => {
+			const found = await run.gitOk(
+				`${run.repo}/worktrees/${input.workerId}`,
+				[`--work-tree=${run.code}/worktrees/${input.workerId}`, ...args, "--", ...input.paths],
+				"CODE_HOST_INSPECT_FAILED",
+				{ cwd: `${run.code}/worktrees/${input.workerId}` },
+			);
+			return found.toString("utf8").split("\0");
+		};
+		const how = ["--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"];
+		// WHY: a file the session removed is in neither its index nor its commit, so a comparison with the commit does not name it.
+		const differing = new Set([
+			...(await names(["diff", ...how, "-z", headSha])),
+			...(await names(["ls-files", "--others", "-z"])),
+		]);
+		const main = await run.ref(`refs/heads/${repository.baseBranch}`);
+		const base = main ? await run.git(run.repo, ["merge-base", headSha, main]) : undefined;
+		if (base?.status !== 0) return input.paths.filter((path) => differing.has(path));
+		const own = new Set(await names(["diff", ...how, "-z", base.stdout.toString("utf8").trim(), headSha]));
+		return input.paths.filter((path) => differing.has(path) && own.has(path));
+	});
+}
+
 export async function verifyStagedSurfaceBranch(
 	job: CodeHostJob,
 	input: VerifyStagedSurfaceBranchInput,

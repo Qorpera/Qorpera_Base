@@ -179,7 +179,16 @@ limit (`MAX_PAYLOAD`), the service compacts `paths` without changing the report'
 entries first and trimming routine `saved` entries to fit, so large multi-batch reports never drop the connection and
 always preserve non-`saved` outcomes. Then:
 - **a conflict** keeps this view's version on the receipt (P17's conflict copies, below), and the path shows the
-  live version;
+  live version. A report names it once. The coding executor writes the paths of its sessions' conflicts down
+  (`folder-unsaved/unsaved.json` beside its journals, mode 0600; git's own files left out), tells the session with the
+  end of its next command, and gives work with such a file in it back once before it is handed in. A later report that
+  saved the path takes it off, and so does a hand-in whose commit and checkout agree. A `denied` path, which comes with
+  every report for as long as it lies there, is written down and told once in the same way. Outside `code/` it holds no
+  hand-in back after that; in a checkout it does, because it would land with the commit. A hand-in passes only when every
+  path of the report is in the record, which holds 200 of a session, 1,000 sessions, 30 days and 4 MiB; past that the
+  sessions heard of least recently go. The record checks the storage through an object of its own, as every writer must:
+  that check refuses a second caller. A report that was not refused
+  whole and is too short to have been cut takes it off when it no longer names it;
 - **refused, denied, or not applied** (its folder was not made, the save did not get through) for a unit carrying new
   bytes: the change stays pending in this view, the report says why, and the next boundary tries it again. An agent
   fixes what was refused by changing it again (a structured file that does not parse), or by copying its bytes to a

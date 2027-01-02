@@ -105,6 +105,7 @@ import type { CodingSecretMask } from "../src/coding-secret-mask.ts";
 import { type ParsedCodingSetup, parseCodingSetup } from "../src/coding-setup.ts";
 import { CodingSetupLifecycle } from "../src/coding-setup-lifecycle.ts";
 import type { CodingThreadRepositories } from "../src/coding-thread-repositories.ts";
+import { CodingFilesUnsaved, CodingUnsavedFiles } from "../src/coding-unsaved-files.ts";
 import { type LxdCodingVmBinding, lxdCodingVmPlan } from "../src/coding-vm.ts";
 import {
 	type LxdExecPipeRequest,
@@ -4766,6 +4767,261 @@ describe("a coding session on the folder model", () => {
 			new Error("CODING_FOLDER_BOUNDARY_HELD:UNSAVED_NOT_APPLIED"),
 		);
 		expect(f.repositories.export).not.toHaveBeenCalled();
+	});
+	describe("with a file the folder did not take, because it had changed since the session read it", () => {
+		async function unread(more: { differing?: readonly string[] | Error } = {}) {
+			const f = await folderFixture();
+			f.claim.repository = { host: "qorpera", owner: "acme", name: "shop", baseBranch: "main" };
+			const checkout = `code/acme/shop/worktrees/${f.claim.workerId}`;
+			const unsaved = new CodingUnsavedFiles({
+				root: join(await realpath(await mkdtemp(join(tmpdir(), "unsaved-"))), "kept"),
+			});
+			const found = more.differing ?? ["a.txt"];
+			const differing = vi.fn<NonNullable<CodingFolderRepositories["differing"]>>(async () => {
+				if (found instanceof Error) throw found;
+				return found;
+			});
+			const landed = { state: "merged" as const, mainSha: "b".repeat(40), filesChanged: 1, change: null };
+			const land = vi.fn<NonNullable<CodingFolderRepositories["land"]>>(async () => landed);
+			const start = vi.fn<NonNullable<CodingFolderRepositories["start"]>>(async () => ({ baseSha: f.baseSha }));
+			const report = vi.fn();
+			Object.assign(f.views, { viewOf: vi.fn<CodingFolderViews["viewOf"]>(async () => f.viewId) });
+			const host = new LxdCodingExecutorHost({
+				...f.options,
+				folder: { ...f.folder, unsaved, report, repositories: { ...f.repositories, start, differing, land } },
+			});
+			await host.prepareWorkspace(f.claim, f.turn(), f.signal);
+			const conflict = (counts: Record<string, unknown> = {}) => {
+				f.boundary.mockResolvedValueOnce({
+					machine: f.machine.machineId,
+					reads: "released" as const,
+					views: [
+						{ viewId: f.viewId, unsaved: 1, unsavedOutcome: "conflict", conflicts: 1, recorded: true, ...counts },
+					],
+				});
+				unsaved.note(f.claim.workerId, { conflicts: [`${checkout}/a.txt`], denied: [], saved: [], whole: true });
+			};
+			const hands = () => host.publish(f.claim, f.submission, f.signal).catch((error: unknown) => error);
+			return { ...f, host, checkout, unsaved, start, differing, land, landed, report, conflict, hands };
+		}
+
+		it("gives the work back once, naming the file and the commit that has its text, and takes it the next time", async () => {
+			const f = await unread();
+			f.conflict();
+			const back = await f.hands();
+			expect(back).toBeInstanceOf(CodingFilesUnsaved);
+			expect((back as CodingFilesUnsaved).summary).toContain(
+				`Your text of "/company/${f.checkout}/a.txt" is in your commit ${f.submission.headSha.slice(0, 12)} and would replace theirs`,
+			);
+			expect(f.differing.mock.calls.map(([, head, paths]) => [head, paths])).toEqual([
+				[f.submission.headSha, ["a.txt"]],
+			]);
+			expect(f.land).not.toHaveBeenCalled();
+			expect(f.unsaved.words(f.claim.workerId)).toBeUndefined();
+			expect(await f.hands()).toMatchObject({ landed: f.landed });
+			expect(f.unsaved.of(f.claim.workerId)).toEqual([]);
+			expect(await f.hands()).toMatchObject({ landed: f.landed });
+			expect(f.differing).toHaveBeenCalledTimes(2);
+		});
+
+		it("says so when the text is in no commit either, and takes work whose commit and checkout agree once it was told", async () => {
+			const lost = await unread({ differing: [] });
+			lost.conflict();
+			expect(((await lost.hands()) as CodingFilesUnsaved).summary).toContain("it is not in your commit either");
+			const told = await unread({ differing: [] });
+			told.conflict();
+			told.unsaved.words(told.claim.workerId)?.said();
+			expect(await told.hands()).toMatchObject({ landed: told.landed });
+			expect(told.unsaved.of(told.claim.workerId)).toEqual([]);
+		});
+
+		it("gives back what was only told with a command, when its commit still has the unread text", async () => {
+			const f = await unread();
+			f.conflict();
+			f.unsaved.words(f.claim.workerId)?.said();
+			expect(await f.hands()).toBeInstanceOf(CodingFilesUnsaved);
+			expect(await f.hands()).toMatchObject({ landed: f.landed });
+		});
+
+		it("gives the work back when commit and checkout cannot be compared, and logs it without the path", async () => {
+			const f = await unread({ differing: new Error("CODE_HOST_INSPECT_FAILED") });
+			f.conflict();
+			expect(await f.hands()).toBeInstanceOf(CodingFilesUnsaved);
+			expect(f.report).toHaveBeenCalledWith({
+				event: "coding-unsaved-files",
+				step: "compare",
+				state: "failed",
+				workerId: f.claim.workerId,
+				code: "CODE_HOST_INSPECT_FAILED",
+			});
+		});
+
+		it("still holds the work back for any other path that is not saved", async () => {
+			const f = await unread();
+			f.conflict({ unsaved: 2 });
+			expect(await f.hands()).toEqual(new Error("CODING_FOLDER_BOUNDARY_HELD:UNSAVED_CONFLICT"));
+			expect(f.differing).not.toHaveBeenCalled();
+		});
+
+		it("gives work back once for a file for members that nobody told it of, and takes it with that file still unsaved", async () => {
+			const f = await unread();
+			const refused = () => {
+				f.boundary.mockResolvedValueOnce({
+					machine: f.machine.machineId,
+					reads: "released" as const,
+					views: [{ viewId: f.viewId, unsaved: 1, unsavedOutcome: "denied", denied: 1, recorded: true }],
+				});
+				f.unsaved.note(f.claim.workerId, { conflicts: [], denied: ["CLAUDE.md"], saved: [], whole: true });
+			};
+			refused();
+			const back = await f.hands();
+			expect(back).toBeInstanceOf(CodingFilesUnsaved);
+			expect((back as CodingFilesUnsaved).summary).toContain(
+				'"/company/CLAUDE.md" was not saved: this file is for members',
+			);
+			expect(f.land).not.toHaveBeenCalled();
+			refused();
+			expect(await f.hands()).toMatchObject({ landed: f.landed });
+			expect(f.differing).not.toHaveBeenCalled();
+
+			const told = await unread();
+			told.unsaved.note(told.claim.workerId, { conflicts: [], denied: ["CLAUDE.md"], saved: [], whole: true });
+			told.unsaved.words(told.claim.workerId)?.said();
+			expect(await told.hands()).toMatchObject({ landed: told.landed });
+		});
+
+		it("holds work back every time while a file for members lies changed in a checkout, and says which", async () => {
+			const f = await unread();
+			for (const _ of [1, 2]) {
+				f.boundary.mockResolvedValueOnce({
+					machine: f.machine.machineId,
+					reads: "released" as const,
+					views: [
+						{
+							viewId: f.viewId,
+							unsaved: 1,
+							unsavedOutcome: "denied",
+							denied: 1,
+							deniedInCheckouts: 1,
+							recorded: true,
+						},
+					],
+				});
+				f.unsaved.note(f.claim.workerId, {
+					conflicts: [],
+					denied: [`${f.checkout}/AGENTS.md`],
+					saved: [],
+					whole: true,
+				});
+				const back = await f.hands();
+				expect(back).toBeInstanceOf(CodingFilesUnsaved);
+				const { summary } = back as CodingFilesUnsaved;
+				expect(summary).toContain(`"/company/${f.checkout}/AGENTS.md" was not saved: this file is for members`);
+				expect(summary).toContain(
+					"out of your commits: until then nothing can be handed in. Then hand the work in again.",
+				);
+				expect(summary).not.toContain("only this once");
+			}
+			expect(f.land).not.toHaveBeenCalled();
+		});
+
+		it("holds work back as before when a file could not be written down", async () => {
+			const f = await unread();
+			f.conflict({ recorded: undefined });
+			expect(await f.hands()).toEqual(new Error("CODING_FOLDER_BOUNDARY_HELD:UNSAVED_CONFLICT"));
+			expect(f.land).not.toHaveBeenCalled();
+		});
+
+		it("names a changed file outside the repositories at the hand-in, once, and sends nothing back for it again", async () => {
+			const f = await unread();
+			f.unsaved.note(f.claim.workerId, { conflicts: ["docs/plan.md"], denied: [], saved: [], whole: true });
+			const back = await f.hands();
+			expect(back).toBeInstanceOf(CodingFilesUnsaved);
+			expect((back as CodingFilesUnsaved).summary).toContain('Your text of "/company/docs/plan.md" was not saved');
+			expect(f.differing).not.toHaveBeenCalled();
+			expect(await f.hands()).toMatchObject({ landed: f.landed });
+		});
+
+		it("sends work back once for more files than it can name, and the next command names the rest", async () => {
+			const names = Array.from({ length: 8 }, (_, n) => `${n}.txt`);
+			const f = await unread({ differing: names });
+			f.unsaved.note(f.claim.workerId, {
+				conflicts: names.map((name) => `${f.checkout}/${name}`),
+				denied: [],
+				saved: [],
+				whole: true,
+			});
+			expect(((await f.hands()) as CodingFilesUnsaved).summary).toContain(
+				"and 3 more, which your next commands name",
+			);
+			expect(await f.hands()).toMatchObject({ landed: f.landed });
+			expect(f.unsaved.words(f.claim.workerId)?.text).toContain(
+				`3 files you wrote were not saved: "/company/${f.checkout}/5.txt"`,
+			);
+		});
+
+		it("looks only at files of the repository that is handed in", async () => {
+			const f = await unread();
+			f.unsaved.note(f.claim.workerId, {
+				conflicts: [`${f.checkout}-old/b.txt`, `${f.checkout}-old/a.txt`],
+				denied: [],
+				saved: [],
+				whole: true,
+			});
+			expect(await f.hands()).toMatchObject({ landed: f.landed });
+			expect(f.differing).not.toHaveBeenCalled();
+			expect(f.unsaved.of(f.claim.workerId)).toHaveLength(2);
+		});
+
+		it("gives a thread's hand-in back in its own repository, and never its round", async () => {
+			const f = await unread();
+			const things = ["shop", "portal"].map((name) => ({
+				surfaceId: randomUUID(),
+				slug: name,
+				title: name,
+				repository: { host: "qorpera" as const, owner: "acme", name, baseBranch: "main" },
+				subpath: null,
+				started: true,
+				recorded: false,
+				settled: [],
+			}));
+			f.claim.thread = { threadId: randomUUID(), number: 1, round: 1, things };
+			const portal = `code/acme/portal/worktrees/${f.claim.workerId}/a.txt`;
+			const checkHandIn = vi.fn<CodingThreadRepositories["checkHandIn"]>(async () => ({ outcome: "unchanged" }));
+			const options = {
+				...f.options,
+				folder: {
+					...f.folder,
+					unsaved: f.unsaved,
+					repositories: { ...f.repositories, start: f.start, differing: f.differing, land: f.land, checkHandIn },
+				},
+			};
+			const host = new LxdCodingExecutorHost(options);
+			await host.prepareWorkspace(f.claim, f.turn(), f.signal);
+			f.unsaved.note(f.claim.workerId, {
+				conflicts: [portal, `${f.checkout}/home.md`],
+				denied: [],
+				saved: [],
+				whole: true,
+			});
+			const check = (one: (typeof things)[number]) =>
+				host
+					.checkHandIn(
+						f.claim,
+						{ handInId: randomUUID(), headSha: "c".repeat(40), checks: false, ...one },
+						0,
+						f.signal,
+					)
+					.catch((error: unknown) => error);
+			f.unsaved.note(f.claim.workerId, { conflicts: [], denied: [], saved: [`${f.checkout}/home.md`], whole: true });
+			expect(await check(things[0]!)).toEqual({ outcome: "unchanged" });
+			expect(await check(things[1]!)).toBeInstanceOf(CodingFilesUnsaved);
+			expect(checkHandIn).toHaveBeenCalledTimes(1);
+			expect(await check(things[1]!)).toEqual({ outcome: "unchanged" });
+			f.unsaved.note(f.claim.workerId, { conflicts: [`${f.checkout}/home.md`], denied: [], saved: [], whole: true });
+			expect(await host.publish(f.claim, f.submission, f.signal)).toMatchObject({ landed: f.landed });
+			expect(f.unsaved.words(f.claim.workerId)?.text).toContain("home.md");
+		});
 	});
 	it("checks a publication against the session's values and its environment asked again, the pull request first", async () => {
 		const f = await folderFixture();

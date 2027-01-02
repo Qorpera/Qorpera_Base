@@ -10,6 +10,7 @@ import {
 import type { CodingFolderControl } from "./coding-folder-control.ts";
 import { type CodingHostPrepared, codingFolderGitEnvironment, validGuestUid } from "./coding-host-utils.ts";
 import { type LxdCodingMachineBinding, lxdCodingMachineName } from "./coding-machine.ts";
+import type { CodingUnsavedWords } from "./coding-unsaved-files.ts";
 import type { LxdInstanceExecPipeClient } from "./lxd-client.ts";
 import { LINE_PIPE_BYTES, LinePipe, sftpBytes, sftpLines } from "./machine-exec-server.ts";
 import { HomeOutputGate } from "./machine-home-folder.ts";
@@ -244,6 +245,28 @@ export async function* withCommandWords(
 							chunk: Buffer.from(says).toString("base64"),
 						},
 					});
+			}
+		}
+		yield line;
+	}
+}
+
+// WHY: with the end of a command and not with any output, because a server that runs on writes where nobody may be reading.
+export async function* withUnsavedWords(
+	lines: AsyncIterable<string>,
+	unsaved: () => CodingUnsavedWords | undefined,
+): AsyncGenerator<string> {
+	for await (const line of lines) {
+		const words = line.includes('"process/exited"') ? unsaved() : undefined;
+		if (words) {
+			const event = codingChannelRecord(line);
+			const processId = event?.method === "process/exited" && isRecord(event.params) ? event.params.processId : null;
+			if (typeof processId === "string") {
+				yield JSON.stringify({
+					method: "process/output",
+					params: { processId, stream: "stderr", chunk: Buffer.from(words.text).toString("base64") },
+				});
+				words.said();
 			}
 		}
 		yield line;
@@ -511,6 +534,7 @@ export interface CodingChannelOpenContext {
 	readonly secretsPerCommand?: boolean;
 	readonly setupEnv?: Readonly<Record<string, string>>;
 	readonly packageCacheEnv: Readonly<Record<string, string>>;
+	readonly unsaved?: () => CodingUnsavedWords | undefined;
 	readonly folderBoundary: (
 		onUnreadable: () => void,
 	) => Pick<CodingFolderControl, "boundary"> & Partial<Pick<CodingFolderControl, "releaseReads">>;
@@ -738,9 +762,8 @@ export class CodingChannelProxy {
 		const maskFactory = perCommand ? perCommand.mask?.() : resolvedSecrets?.mask;
 		const readProcessById = new Map<string, string>();
 		const waitingWords = new Map<string, () => string>();
-		const masked = maskFactory
-			? maskCodingChannelExecLines(fromMachine.lines(), maskFactory, readProcessById)
-			: fromMachine.lines();
+		const said = context.unsaved ? withUnsavedWords(fromMachine.lines(), context.unsaved) : fromMachine.lines();
+		const masked = maskFactory ? maskCodingChannelExecLines(said, maskFactory, readProcessById) : said;
 		const lines =
 			kind === "sftp" ? sftpLines(fromMachine.read()) : perCommand ? withCommandWords(masked, waitingWords) : masked;
 		const send = (line: string, env: Readonly<Record<string, string>>): void =>

@@ -23,6 +23,7 @@ import type { LxdCodingCommandTransport } from "./coding-command-transport.ts";
 import type { CodingFolderControl } from "./coding-folder-control.ts";
 import { CodingGuestRefused, type LxdCodingGuestClient } from "./coding-guest-client.ts";
 import { type LxdCodingMachineBinding, lxdCodingMachinePlan } from "./coding-machine.ts";
+import type { CodingUnsavedWords } from "./coding-unsaved-files.ts";
 
 const SHA = /^[0-9a-f]{64}$/;
 const ENVIRONMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
@@ -639,6 +640,7 @@ export interface LxdCodingFolderCommandTransportOptions {
 	readonly authorize: Authorize;
 	readonly startWaitMs?: number;
 	readonly vaultEnvVersion?: string;
+	readonly unsaved?: () => CodingUnsavedWords | undefined;
 }
 
 export class LxdCodingFolderCommandTransport {
@@ -659,6 +661,7 @@ export class LxdCodingFolderCommandTransport {
 	readonly #authorize: Authorize;
 	readonly #startWaitMs: number;
 	readonly #vaultEnvVersion: string | undefined;
+	readonly #unsaved: NonNullable<LxdCodingFolderCommandTransportOptions["unsaved"]>;
 	constructor(options: LxdCodingFolderCommandTransportOptions) {
 		const machine = lxdCodingMachinePlan(options.machine).binding;
 		const { scope, session } = options;
@@ -709,6 +712,7 @@ export class LxdCodingFolderCommandTransport {
 		this.#authorize = options.authorize;
 		this.#startWaitMs = startWaitMs;
 		this.#vaultEnvVersion = options.vaultEnvVersion;
+		this.#unsaved = options.unsaved ?? (() => undefined);
 	}
 
 	async #gate(
@@ -1035,7 +1039,8 @@ export class LxdCodingFolderCommandTransport {
 		const kept: Uint8Array[] = [];
 		let gapBytes = progress.gapBytes,
 			pending = 0,
-			masked: number | null = null;
+			masked: number | null = null,
+			words: CodingUnsavedWords | undefined;
 		if (!masks) {
 			if (!skip) gapBytes += Math.max(0, at - covered);
 		} else {
@@ -1053,6 +1058,8 @@ export class LxdCodingFolderCommandTransport {
 			pending = mask.pending();
 			masked = mask.masked();
 			if (final && caughtUp) {
+				words = this.#unsaved();
+				if (words) kept.push(mask.push(Buffer.from(`\n${words.text}`)));
 				kept.push(mask.end());
 				pending = 0;
 				masked = null;
@@ -1083,6 +1090,7 @@ export class LxdCodingFolderCommandTransport {
 		if (!final || !(caughtUp || next.limitReached)) return { progress: next, shown: "running" };
 		const outcome: Outcome = { schema: "qorpera.coding-host-command-outcome/v1", ...final };
 		if (!(await linkOnce(folder, "outcome.json", outcome))) throw new Error(INVALID);
+		if (!next.limitReached) words?.said();
 		return { progress: next, outcome, shown: outcome.state };
 	}
 
