@@ -3096,6 +3096,13 @@ export class SurfaceCodeHostWorker {
 			);
 			return true;
 		};
+		// WHY: without a commit the branch's head is published, which only a page's first publish may ask for. A job that names
+		// one, or was pinned to one, publishes that or nothing.
+		const named = explicitHeadSha !== null || Boolean(pub.payload.pinnedHeadSha);
+		if (named && !GIT_SHA.test(explicitHeadSha ?? ""))
+			return await failPublish(
+				"The version to publish could not be read, so nothing was published. The page stays as it is.",
+			);
 		if (pub.publishTarget === "github_pr" || pub.publishTarget === "github_push") {
 			return await this.#publishToGitHub(
 				pub,
