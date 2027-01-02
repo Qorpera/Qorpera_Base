@@ -43,9 +43,11 @@ import {
 	listed,
 	madeAfter,
 	needsALogin,
+	noLongerFitted,
 	onlyName,
 	piecesOf,
 	resultState,
+	sawWords,
 	startedBy,
 	stillOpenAfter,
 	type ThingFacts,
@@ -238,7 +240,10 @@ export class AgentThread implements ThreadSource {
 	async #findQuestion(): Promise<void> {
 		const { page, entries, sent } = this.#room.state;
 		if (!page || this.#lookedBackFor === page.thread.changedAt || openQuestion(entries, sent)) return;
-		const yes = page.handIns.filter((item) => item.state === "waiting" && item.mayDecide).length;
+		const shut = new Set(page.thread.cannotOpen?.map(({ handInId }) => handInId));
+		const yes = page.handIns.filter(
+			(item) => item.state === "waiting" && item.mayDecide && !shut.has(item.handInId),
+		).length;
 		const back = page.thread.now === "back" ? 1 : 0;
 		if (page.thread.needsYou <= yes + back || sent.length) return;
 		this.#lookedBackFor = page.thread.changedAt;
@@ -752,9 +757,9 @@ export class AgentThread implements ThreadSource {
 			case "dropped":
 				return { says: t("Not used"), good: false, acts: [] };
 			case "sent_back":
-				return { says: t("It no longer fitted. The agent is mending it."), good: false, acts: [] };
+				return { says: noLongerFitted(this.#room.state.page?.thread), good: false, acts: [] };
 			default:
-				return { says: resultState(handIn, facts), good: false, acts: [] };
+				return { says: resultState(handIn, facts, this.#room.state.page?.thread), good: false, acts: [] };
 		}
 	}
 
@@ -848,11 +853,11 @@ export class AgentThread implements ThreadSource {
 							[
 								waits || (view.words && view.of === handIn.handInId) ? "" : handIn.summary,
 								togetherWith(piecesOf(handIn)) ?? "",
-								handIn.state === "sent_back" ? (handIn.cannotOpen?.saw ?? "") : "",
+								handIn.state === "sent_back" && handIn.cannotOpen?.saw ? sawWords(handIn.cannotOpen.saw) : "",
 							]
 								.filter(Boolean)
 								.join(" ") || null,
-						state: resultState(handIn, facts),
+						state: resultState(handIn, facts, this.#room.state.page?.thread),
 						...(back.asked || (handIn.answered && !waits)
 							? {
 									note: [back.asked, handIn.answered ? this.#whoSaid(handIn.answered) : ""]

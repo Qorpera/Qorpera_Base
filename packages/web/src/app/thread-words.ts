@@ -34,8 +34,14 @@ export function nowTone(now: ThreadNow): ThreadTone {
 	return TONES[now];
 }
 
+// WHY: needsYou counts every yes that waits as well, and those wait for members the agent does not wait for.
+function waitsForYourWord({ needsYou, waits }: Pick<ThreadSummary, "needsYou" | "waits">): boolean {
+	return needsYou > waits.length;
+}
+
 export function nowWords(
-	thread: Pick<ThreadSummary, "now" | "restsUntil" | "needsYou" | "startedBy">,
+	thread: Pick<ThreadSummary, "now" | "restsUntil" | "needsYou" | "waits" | "startedBy"> &
+		Partial<Pick<ThreadSummary, "whyCode">>,
 	now: number,
 ): string {
 	switch (thread.now) {
@@ -60,7 +66,11 @@ export function nowWords(
 		case "paused":
 			return t("Paused");
 		case "back":
-			return thread.needsYou > 0
+			if (thread.whyCode === "back_not_starting")
+				return waitsForYourWord(thread)
+					? t("Waits for a word from you")
+					: t("Waits for a word from {name}", { name: thread.startedBy });
+			return waitsForYourWord(thread)
 				? t("Gives its goal back to you")
 				: t("Gave its goal back to {name}", { name: thread.startedBy });
 		case "ended":
@@ -68,9 +78,27 @@ export function nowWords(
 	}
 }
 
+export function sawWords(saw: string): string {
+	const status = /^The app answers its health check with the status (\d{3}), and not with success\.$/.exec(saw)?.[1];
+	if (status) return t("The app answers its health check with the status {status}, and not with success.", { status });
+	switch (saw) {
+		case "Nothing answered on the app's address within the time.":
+			return t("Nothing answered on the app's address within the time.");
+		case "The built app is too large to start.":
+			return t("The built app is too large to start.");
+		default:
+			return saw;
+	}
+}
+
+function ownWords(words: string): string {
+	const saw = /^The last time: (.+)$/s.exec(words)?.[1];
+	return saw ? t("The last time: {saw}", { saw: sawWords(saw) }) : words;
+}
+
 export function whyWords(thread: ThreadSummary): string | null {
 	const says = whySays(thread);
-	return thread.whyOwn ? [says, thread.whyOwn].filter(Boolean).join(" ") : says;
+	return thread.whyOwn ? [says, ownWords(thread.whyOwn)].filter(Boolean).join(" ") : says;
 }
 
 function whySays({ whyCode, nowWhy, startedBy }: ThreadSummary): string | null {
@@ -149,14 +177,34 @@ export function waitsForYou(thread: ThreadSummary): string | undefined {
 				? t("{question} 1 more thing waits for you.", { question: thread.asks.says })
 				: t("{question} {count} more things wait for you.", { question: thread.asks.says, count: needsYou - 1 });
 	if (needsYou === 1) {
-		if (now === "back")
+		if (now === "back" && waitsForYourWord(thread))
 			return thread.whyCode === "back_not_starting"
-				? t("Its work does not start. It needs a word from you.")
+				? t("Needs a word from you. Its work does not start.")
 				: t("Gives its goal back to you");
 		if (asksSomething(thread)) return now === "needs_you" && nowWhy ? nowWhy : t("It asks you something");
 		if (only) return waitShort(only, true);
 	}
 	return needsYou === 1 ? t("1 thing waits for you") : t("{count} things wait for you", { count: needsYou });
+}
+
+function shutWords({ cannotOpen }: ThreadSummary): string | undefined {
+	const [only, ...more] = cannotOpen ?? [];
+	if (!only) return undefined;
+	if (more.length) return t("{count} things can not be opened yet.", { count: more.length + 1 });
+	const why: Readonly<Record<ThreadCannotOpen["kind"], () => string>> = {
+		does_not_start: () => t("Can not be opened yet: it does not start."),
+		no_hours: () => t("Can not be opened yet: no computer hours."),
+		no_machine: () => t("Can not be opened yet: no free machine."),
+		our_upload: () => t("Can not be opened yet: the fault is ours."),
+		our_server: () => t("Can not be opened yet: the fault is ours."),
+		unknown: () => t("Can not be opened yet: nobody knows why."),
+	};
+	return `${why[only.kind]()} ${t("“{words}”", { words: only.title })}`;
+}
+
+function restsWhy(thread: ThreadSummary): string | undefined {
+	if (thread.whyCode === "cannot_open") return shutWords(thread);
+	return thread.whyCode === "on_its_way" ? t("What was approved is not in yet.") : undefined;
 }
 
 function waitsLong(thread: ThreadSummary, now: number): string | undefined {
@@ -193,7 +241,11 @@ export function threadStands(
 		const doing = waitsLong(thread, now);
 		return { tone: "plain", says: t("Waits for a member"), ...(doing ? { doing } : {}) };
 	}
-	const doing = works ? thread.doing : thread.now === "rests" ? t("The last time moved nothing.") : whyWords(thread);
+	const doing = works
+		? thread.doing
+		: thread.now === "rests"
+			? (restsWhy(thread) ?? t("The last time moved nothing."))
+			: whyWords(thread);
 	return { tone: nowTone(thread.now), says: nowWords(thread, now), ...(doing ? { doing } : {}) };
 }
 
@@ -201,7 +253,7 @@ export function threadLine(thread: ThreadSummary, now: number): string {
 	const { says, doing } = threadStands(thread, now);
 	const waits = waitsForYou(thread);
 	if (waits) return thread.now === "working" || thread.now === "stopping" ? `${says} · ${waits}` : waits;
-	return doing && thread.now !== "rests" ? doing : says;
+	return doing && (thread.now !== "rests" || restsWhy(thread)) ? doing : says;
 }
 
 const A_NAME_ONLY = 4;
@@ -264,7 +316,7 @@ export function cannotOpenWords({ kind, saw }: ThreadCannotOpen): string {
 	const why: Readonly<Record<ThreadCannotOpen["kind"], () => string>> = {
 		does_not_start: () =>
 			saw
-				? t("It does not start: {saw} Its agent has been told.", { saw })
+				? t("It does not start: {saw} Its agent has been told.", { saw: sawWords(saw) })
 				: t("It does not start. Its agent has been told."),
 		no_hours: () => t("The company has no computer hours left, and putting it live needs them as well."),
 		no_machine: () => t("No machine could be had for it. Putting it live needs one as well. Try again in a while."),
@@ -275,10 +327,43 @@ export function cannotOpenWords({ kind, saw }: ThreadCannotOpen): string {
 	return [t("Nobody has been able to open this, so nobody can say yes to it yet."), why[kind]()].join(" ");
 }
 
+export type MendingThread = Pick<ThreadSummary, "now" | "whyCode" | "needsYou" | "waits" | "startedBy">;
+
+function notMending({ now, whyCode, needsYou, waits, startedBy }: MendingThread): string | undefined {
+	switch (now) {
+		case "working":
+		case "next":
+		case "waits_for_place":
+		case "being_tried":
+			return undefined;
+		case "rests":
+			return t("Its agent rests, and goes on with it afterwards.");
+		case "needs_you":
+			return t("Its agent waits for an answer first.");
+		case "back":
+			if (whyCode === "back_not_starting")
+				return waitsForYourWord({ needsYou, waits })
+					? t("Its agent waits for a word from you.")
+					: t("Its agent waits for a word from {name}.", { name: startedBy });
+			return t("Nobody is at it just now.");
+		case "stopping":
+		case "stopped":
+		case "paused":
+		case "ended":
+			return t("Nobody is at it just now.");
+	}
+}
+
+export function noLongerFitted(thread: MendingThread | undefined): string {
+	const idle = thread && notMending(thread);
+	return idle ? `${t("It no longer fitted.")} ${idle}` : t("It no longer fitted. The agent is mending it.");
+}
+
 export function resultState(
 	handIn: Pick<ThreadHandIn, "state" | "mayDecide"> &
 		Partial<Pick<ThreadHandIn, "changedAt" | "takeBack" | "cannotOpen">>,
 	thing: ThingFacts,
+	thread?: MendingThread,
 ): string {
 	const goes = handIn.state === "live" ? takeBackState(handIn.takeBack) : undefined;
 	if (goes) return goes;
@@ -287,9 +372,17 @@ export function resultState(
 		refused: () => t("Did not pass the check"),
 		unchanged: () => t("Changed nothing"),
 		trying: () => t("Another agent is trying it"),
-		sent_back: () =>
-			handIn.cannotOpen ? t("It does not start, and its agent is at it again") : t("Is being mended"),
-		waiting: () => (handIn.mayDecide ? t("Waits for your yes") : t("Waits for a member's yes")),
+		sent_back: () => {
+			const idle = thread && notMending(thread);
+			if (idle) return `${handIn.cannotOpen ? t("It does not start.") : t("It came back.")} ${idle}`;
+			return handIn.cannotOpen ? t("It does not start, and its agent is at it again") : t("Is being mended");
+		},
+		waiting: () =>
+			handIn.cannotOpen
+				? t("Can not be opened yet")
+				: handIn.mayDecide
+					? t("Waits for your yes")
+					: t("Waits for a member's yes"),
 		landing: () => t("On its way in"),
 		landed: () => (thing.hasAddress ? t("Approved, not live yet") : t("In use")),
 		live: () => {
@@ -363,7 +456,7 @@ export function entryLook(
 	const own = from.kind === "thread" && from.number === page.thread.number;
 	const handIn = page.handIns.find((item) => item.handInId === entry.handInId);
 	const title = entry.about?.title ?? titled ?? handIn?.title;
-	const why = entry.about?.saw ? { saw: entry.about.saw } : {};
+	const why = entry.about?.saw ? { saw: sawWords(entry.about.saw) } : {};
 	const event = (words: string, good = false) => ({ as: "event" as const, says: words, ...(good ? { good } : {}) });
 	const spoken = (): EntryLook =>
 		own
@@ -409,16 +502,24 @@ export function entryLook(
 				...event(title ? t("Sent back to be mended: {title}", { title }) : t("Sent back to be mended")),
 				...why,
 			};
-		case "moved":
-			return event(
-				handIn?.state === "sent_back" || handIn?.state === "asked"
-					? title
-						? t("{title} no longer fits what is live. The agent is mending it.", { title })
-						: t("It no longer fits what is live. The agent is mending it.")
-					: title
+		case "moved": {
+			if (handIn?.state !== "sent_back" && handIn?.state !== "asked")
+				return event(
+					title
 						? t("Something newer has come in beside it: {title}", { title })
 						: t("Something newer has come in beside it"),
+				);
+			const idle = notMending(page.thread);
+			if (idle)
+				return event(
+					`${title ? t("{title} no longer fits what is live.", { title }) : t("It no longer fits what is live.")} ${idle}`,
+				);
+			return event(
+				title
+					? t("{title} no longer fits what is live. The agent is mending it.", { title })
+					: t("It no longer fits what is live. The agent is mending it."),
 			);
+		}
 		case "not_landed":
 			return event(
 				title

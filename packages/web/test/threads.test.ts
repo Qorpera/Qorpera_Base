@@ -6,6 +6,7 @@ import {
 	THREAD_ENTRY_KINDS,
 	THREAD_HAND_IN_STATES,
 	THREAD_NOW,
+	type ThreadCannotOpen,
 	type ThreadEntry,
 	type ThreadHandIn,
 	type ThreadList,
@@ -20,16 +21,19 @@ import { attachCompanySessions, CompanySessions } from "../src/app/company-sessi
 import { parseRoute, routeHash, sessionHash, surfaceHash, threadItem } from "../src/app/router.ts";
 import { attachSurfaces, surfacesOf } from "../src/app/surfaces-store.ts";
 import {
+	cannotOpenWords,
 	carriesWords,
 	entryLook,
 	keysWords,
 	madeAfter,
 	mayNotWriteWords,
+	noLongerFitted,
 	nowWords,
 	piecesOf,
 	resultState,
 	threadLine,
 	threadStands,
+	whyWords,
 } from "../src/app/thread-words.ts";
 import { attachThreads, type ThreadSurfaces, Threads, threadsOn } from "../src/app/threads.ts";
 import { NewThread } from "../src/app/views/new-thread.ts";
@@ -41,7 +45,7 @@ import { AGENT_COLOUR_HEX } from "../src/cloud/agent-colours.ts";
 import { CloudRpcError } from "../src/cloud/client.ts";
 import type { CompanySessionsView } from "../src/cloud/company-sessions.ts";
 import { type Letter, type Letters, parseLetters } from "../src/cloud/letters.ts";
-import { parseThreadPage, parseThreads, type ThreadsClient } from "../src/cloud/threads.ts";
+import { parseThread, parseThreadPage, parseThreads, type ThreadsClient } from "../src/cloud/threads.ts";
 import { linkHref } from "../src/ui/dom.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
 import { fixture, id, profileA, stubFigureMotion, team, userA } from "./fixtures.ts";
@@ -323,8 +327,8 @@ describe("the words of a thread", () => {
 	];
 	const said = () => [
 		...THREAD_NOW.flatMap((now) => [
-			nowWords({ now, restsUntil: null, needsYou: 0, startedBy: "Dana" }, NOW),
-			nowWords({ now, restsUntil: back(-60), needsYou: 0, startedBy: "Dana" }, NOW),
+			nowWords({ now, restsUntil: null, needsYou: 0, waits: [], startedBy: "Dana" }, NOW),
+			nowWords({ now, restsUntil: back(-60), needsYou: 0, waits: [], startedBy: "Dana" }, NOW),
 		]),
 		...THREAD_HAND_IN_STATES.flatMap((state) =>
 			facts.flatMap((thing) => [true, false].map((mayDecide) => resultState({ state, mayDecide }, thing))),
@@ -1735,6 +1739,55 @@ describe("what needs a person", () => {
 			expect(text(".thread-yes-acts button")).toBe("Open it again");
 		});
 
+		it.each([
+			["working", {}, "", true],
+			["next", {}, "", true],
+			["waits_for_place", {}, "", true],
+			["being_tried", {}, "", true],
+			["rests", {}, "Its agent rests, and goes on with it afterwards.", false],
+			["needs_you", {}, "Its agent waits for an answer first.", false],
+			["back", { whyCode: "back_not_starting", needsYou: 1 }, "Its agent waits for a word from you.", false],
+			["back", { whyCode: "back_not_starting", needsYou: 0 }, "Its agent waits for a word from Ada.", false],
+			["back", { whyCode: "back_stuck", needsYou: 1 }, "Nobody is at it just now.", false],
+			["stopping", {}, "Nobody is at it just now.", false],
+			["stopped", {}, "Nobody is at it just now.", false],
+			["paused", {}, "Nobody is at it just now.", false],
+			["ended", {}, "Nobody is at it just now.", false],
+		] as const)("says that a piece is being mended only while somebody is at it: %s %o", (now, more, idle, mends) => {
+			const thread = { ...PAGE.thread, whyCode: null, needsYou: 0, startedBy: "Ada", now, ...more };
+			const facts = { hasAddress: true } as never;
+			const stopped = { ...stuck("does_not_start"), state: "sent_back" as const };
+			const back = { ...SITE, state: "sent_back" as const };
+			const moved = { ...PAGE.entries[0]!, kind: "moved", handInId: back.handInId, about: { title: "Prices" } };
+			const look = entryLook(moved as ThreadEntry, { thread, handIns: [back] }, new Set());
+			expect([
+				resultState(stopped, facts, thread),
+				resultState(back, facts, thread),
+				noLongerFitted(thread),
+			]).toEqual(
+				mends
+					? [
+							"It does not start, and its agent is at it again",
+							"Is being mended",
+							"It no longer fitted. The agent is mending it.",
+						]
+					: [`It does not start. ${idle}`, `It came back. ${idle}`, `It no longer fitted. ${idle}`],
+			);
+			expect(look).toEqual({
+				as: "event",
+				says: `Prices no longer fits what is live. ${mends ? "The agent is mending it." : idle}`,
+			});
+		});
+
+		it("says under what an agent made that it waits for a word, once three versions did not start", async () => {
+			const thread = { ...PAGE.thread, now: "back" as const, whyCode: "back_not_starting", needsYou: 1, asks: null };
+			await opened(page({ thread, handIns: [{ ...stuck("does_not_start"), state: "sent_back" }] }), {
+				state: "live",
+			});
+			expect(text(".thread-thing li")).toContain("It does not start. Its agent waits for a word from you.");
+			expect(text(".thread-thing li")).not.toContain("at it again");
+		});
+
 		it("offers no old version anyway, and says of one that went back that it does not start", async () => {
 			expect(resultState({ ...stuck("does_not_start"), state: "sent_back" }, { hasAddress: true } as never)).toBe(
 				"It does not start, and its agent is at it again",
@@ -1762,8 +1815,165 @@ describe("what needs a person", () => {
 			"It needs a word from youThree versions in a row were built and do not start. Write to it what it should try, and it goes on.",
 		);
 		expect(threadLine(thread({ now: "back", needsYou: 1, whyCode: "back_not_starting" }), NOW)).toContain(
-			"Its work does not start. It needs a word from you.",
+			"Needs a word from you. Its work does not start.",
 		);
+	});
+
+	describe("and a piece nobody can open", () => {
+		const shut = (kind: string, title = "Prices") => ({
+			handInId: id(700),
+			title,
+			kind: kind as ThreadCannotOpen["kind"],
+			since: back(5),
+		});
+		const stuckWith = (saw: string): ThreadHandIn => ({
+			...SITE,
+			cannotOpen: { kind: "does_not_start", since: back(5), saw },
+		});
+		const resting = (changes: Partial<ThreadSummary>) =>
+			thread({ now: "rests", needsYou: 0, waits: [], doing: null, restsUntil: null, ...changes });
+
+		it.each([
+			["does_not_start", "it does not start."],
+			["no_hours", "no computer hours."],
+			["no_machine", "no free machine."],
+			["our_upload", "the fault is ours."],
+			["our_server", "the fault is ours."],
+			["unknown", "nobody knows why."],
+		])("is no yes in the list, and says whose it is: %s", (kind, whose) => {
+			const one = resting({ whyCode: "cannot_open", cannotOpen: [shut(kind)] });
+			expect(threadLine(one, NOW)).toBe(`Can not be opened yet: ${whose} “Prices”`);
+			expect(threadStands(one, NOW)).toEqual({
+				tone: "plain",
+				says: "Rests for now",
+				doing: `Can not be opened yet: ${whose} “Prices”`,
+			});
+			expect(threadRows(id(1), [one], NOW).needs).toEqual([]);
+		});
+
+		it("counts several, and lets what does wait for a yes come first", () => {
+			const two = [shut("no_hours"), shut("unknown", "Hours")];
+			expect(threadLine(resting({ whyCode: "cannot_open", cannotOpen: two }), NOW)).toBe(
+				"2 things can not be opened yet.",
+			);
+			const waits = [{ handInId: id(701), title: "Menu", before: 0, since: back(3) }];
+			expect(threadLine(resting({ now: "needs_you", needsYou: 1, waits, cannotOpen: two }), NOW)).toBe(
+				"“Menu” waits for your yes",
+			);
+		});
+
+		it("is told from a yes that is on its way in, and from a round that moved nothing", () => {
+			expect(threadLine(resting({ whyCode: "on_its_way", cannotOpen: [] }), NOW)).toBe(
+				"What was approved is not in yet.",
+			);
+			expect(threadStands(resting({ whyCode: null, cannotOpen: [] }), NOW).doing).toBe(
+				"The last time moved nothing.",
+			);
+			expect(threadLine(resting({ whyCode: null }), NOW)).toBe("Rests for now");
+		});
+
+		it("is not called a yes under what the agent made either", () => {
+			const facts = { hasAddress: true } as never;
+			const cannotOpen = { kind: "no_hours" as const, since: back(5) };
+			expect(resultState({ ...SITE, cannotOpen }, facts)).toBe("Can not be opened yet");
+			expect(resultState({ ...SITE, mayDecide: false, cannotOpen }, facts)).toBe("Can not be opened yet");
+			expect(resultState(SITE, facts)).toBe("Waits for your yes");
+		});
+
+		it("does not hide a question that lies further up", async () => {
+			const stuck = { ...SITE, cannotOpen: { kind: "no_hours" as const, since: back(5) } };
+			const reads = async (cannotOpen?: ThreadSummary["cannotOpen"]) => {
+				const { client } = await opened(
+					page({
+						thread: thread({
+							now: "needs_you",
+							needsYou: 1,
+							waits: [],
+							asks: null,
+							...(cannotOpen ? { cannotOpen } : {}),
+						}),
+						handIns: [stuck],
+						entries: [],
+						before: 50,
+					} as never),
+				);
+				document.body.replaceChildren();
+				return client.page.mock.calls.length;
+			};
+			expect(await reads([{ ...shut("no_hours"), handInId: SITE.handInId }])).toBeGreaterThan(await reads());
+		});
+
+		it("waits for a word, and gives no goal back, once three versions did not start", () => {
+			const stands = (needsYou: number) =>
+				threadStands(resting({ now: "back", whyCode: "back_not_starting", needsYou, startedBy: "Ada" }), NOW).says;
+			expect([stands(1), stands(0)]).toEqual(["Needs you", "Waits for a word from Ada"]);
+			expect(nowWords(thread({ now: "back", whyCode: "back_not_starting", needsYou: 1 }), NOW)).toBe(
+				"Waits for a word from you",
+			);
+		});
+
+		it.each([
+			["back_not_starting", "Needs a word from you. Its work does not start.", "Waits for a word from Anna"],
+			["back_stuck", "Gives its goal back to you", "Gave its goal back to Anna"],
+		])(
+			"and its word is only for the member who pays, while another has just a yes waiting: %s",
+			(whyCode, own, whose) => {
+				const waits = [{ handInId: id(701), title: "Menu", before: 0, since: back(3) }];
+				const seen = (needsYou: number, waiting = waits) =>
+					resting({ now: "back", whyCode, needsYou, waits: waiting, startedBy: "Anna" });
+				const facts = { hasAddress: true } as never;
+				const stopped = { ...SITE, state: "sent_back" as const };
+				const word = (thread: ThreadSummary) => resultState(stopped, facts, thread);
+				const [anna, bo] = [seen(2), seen(1)];
+				expect([threadLine(anna, NOW), threadLine(bo, NOW)]).toEqual([
+					"2 things wait for you",
+					"“Menu” waits for your yes",
+				]);
+				expect([nowWords(anna, NOW), nowWords(bo, NOW)]).toEqual([expect.stringContaining("you"), whose]);
+				expect([threadLine(seen(1, []), NOW), threadStands(seen(0), NOW).says]).toEqual([own, whose]);
+				if (whyCode === "back_not_starting")
+					expect([word(anna), word(bo)]).toEqual([
+						"It came back. Its agent waits for a word from you.",
+						"It came back. Its agent waits for a word from Anna.",
+					]);
+			},
+		);
+
+		it.each([
+			[
+				"Nothing answered on the app's address within the time.",
+				"Der kom ikke noget svar på appens adresse i tide.",
+			],
+			["The built app is too large to start.", "Den byggede app er for stor til at starte."],
+			[
+				"The app answers its health check with the status 503, and not with success.",
+				"Appen svarer med status 503, når vi spørger, om den er oppe, og ikke med at alt er i orden.",
+			],
+			["Something only this app says.", "Something only this app says."],
+		])("says what was seen in the reader's language, and leaves what it does not know: %s", async (saw, danish) => {
+			setLanguagePreference("da");
+			try {
+				const own = `The last time: ${saw}`;
+				const back = thread({ now: "back", whyCode: "back_not_starting", needsYou: 1, whyOwn: own, nowWhy: own });
+				expect(whyWords(back)).toContain(`Sidste gang: ${danish}`);
+				expect(cannotOpenWords({ kind: "does_not_start", since: SITE.changedAt, saw })).toContain(
+					`Den starter ikke: ${danish}`,
+				);
+				await opened(page({ thread: back, handIns: [{ ...stuckWith(saw), state: "sent_back" }] }), {
+					state: "live",
+				});
+				expect(text(".thread-thing li")).toContain(danish);
+				if (saw !== danish) expect(document.body.textContent).not.toContain(saw);
+			} finally {
+				setLanguagePreference("en");
+			}
+		});
+
+		it("is read as the server sends it, with a kind this page does not know as unknown", () => {
+			const read = parseThread({ ...PAGE.thread, cannotOpen: [{ ...shut("on_the_moon"), saw: "Nothing." }] });
+			expect(read.cannotOpen).toEqual([{ ...shut("unknown"), saw: "Nothing." }]);
+			expect("cannotOpen" in parseThread(PAGE.thread)).toBe(false);
+		});
 	});
 
 	it("says how many changes the press puts live", async () => {
@@ -2555,7 +2765,7 @@ describe("changing a thread", () => {
 
 	it("tells stopping from paused, and both from what cannot work", () => {
 		const words = (now: ThreadSummary["now"]) =>
-			nowWords({ now, restsUntil: null, needsYou: 0, startedBy: "Dana" }, NOW);
+			nowWords({ now, restsUntil: null, needsYou: 0, waits: [], startedBy: "Dana" }, NOW);
 		expect([words("stopping"), words("paused"), words("stopped")]).toEqual([
 			"Is stopping",
 			"Paused",

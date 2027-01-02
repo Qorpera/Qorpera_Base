@@ -552,6 +552,7 @@ export interface ThreadSummary {
 	readonly whyCode: string | null;
 	readonly whyOwn: string | null;
 	readonly waits: readonly ThreadWait[];
+	readonly cannotOpen?: readonly ThreadShut[];
 	readonly asks: ThreadAsk | null;
 	readonly doing: string | null;
 	readonly round: number;
@@ -665,6 +666,11 @@ export interface ThreadCannotOpen {
 	readonly kind: "does_not_start" | "no_hours" | "no_machine" | "our_upload" | "our_server" | "unknown";
 	readonly saw?: string;
 	readonly since: string;
+}
+
+export interface ThreadShut extends ThreadCannotOpen {
+	readonly handInId: string;
+	readonly title: string;
 }
 
 export interface ThreadHandIn {

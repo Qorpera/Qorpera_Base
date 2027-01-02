@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- The list of agents tells what nobody can open yet apart from what waits for a yes, with whose it is (`cannotOpen` on a thread, `whyCode` `cannot_open` and `on_its_way`, `app/thread-words.ts`). A piece that came back is called being mended only while its agent is at it. Where a thread's change can't be combined with another waiting one, the app's page says what to do instead of saying that it is being mended (`threadClashWords` in `app/surface-clashes.ts`).
 - The card of a thread opens exactly what its yes puts live, and never a mix (`app/thread-preview.ts`): two cards of one app ask one after the other, it asks anew when the app has moved, and names what goes along where a person publishes. What nobody has been able to open (`cannotOpen`) has no yes and can be opened again (`app/agent-thread.ts`, `app/views/yes-card.ts`).
 - A thread says what it asks in its own words, also while it works (`app/thread-words.ts`), and a link can name the card: `#/c/{company}/thread/{thread}/{card}` (`threadItem` in `app/router.ts`). The work of a thread has its yes on the page of its agent alone (`approvalBlockOf` in `app/surfaces-store.ts`).
 - A hand-in's card says which keys the live page gets and who gave each, what a stranger could not try and for want of which key, and what its preview runs without (`app/thread-words.ts`, `app/views/yes-card.ts`; the preview itself in `app/views/surface-door.ts`). All of it is optional and said only where the database says it.
