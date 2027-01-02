@@ -420,7 +420,7 @@ export const threadExample = {
 		answer: {
 			schema: "qorpera.thread-letter/v1",
 			held: true,
-			says: 'Booking wrote to ann@example.com, 2 Jan 10:05 UTC: "Your flat tyre". Nothing of yours was sent. Read that first. If your letter is still needed, send it again and say in knowsOf what you know of theirs and why yours is needed.',
+			says: 'Nothing of yours was sent. Booking wrote to ann@example.com, 2 Jan 10:05 UTC: "Your flat tyre". Read that first. If your letter is still needed, send it again and say in knowsOf what you know of theirs and why yours is needed.',
 			others: [
 				{
 					by: "Booking",

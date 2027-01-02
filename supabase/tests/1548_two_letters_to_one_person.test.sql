@@ -37,6 +37,17 @@ begin
 	return v_review;
 end $$;
 create or replace function public.qorpera_agreement_mails_on() returns boolean language sql stable security definer set search_path = '' as 'select true';
+create function pg_temp.lp_presses(p_review uuid, p_answer text default 'allow_once') returns jsonb language plpgsql as $$
+begin
+	return pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_answer_action_review(%L, %L, %L, null, null, null)', p_review, extensions.gen_random_uuid(), p_answer));
+exception when others then return jsonb_build_object('error', sqlerrm);
+end $$;
+create function pg_temp.lp_since(p_review uuid) returns text language plpgsql as $$
+begin
+	perform pg_temp.lw_as(pg_temp.cis_dana());
+	return (select coalesce(string_agg((other.value ->> 'by') || ' to ' || (other.value ->> 'to') || ' "' || (other.value ->> 'subject') || '" ' || (other.value ->> 'says'), ', ' order by other.place), 'none') from jsonb_array_elements(pg_temp.lw_letters() -> 'letters') as letter(value)
+		cross join lateral jsonb_array_elements(letter.value -> 'othersSince') with ordinality as other(value, place) where letter.value ->> 'letterId' = p_review::text);
+end $$;
 savepoint lp_ready;
 
 do $$
@@ -45,7 +56,7 @@ begin
 	perform pg_temp.tl_is('1: nobody has written, so nothing is held', pg_temp.lp_asks(v_binding, 'ann@example.com')::text, '{"held": false, "says": null, "others": [], "schema": "qorpera.thread-letter/v1"}');
 	v_mail := pg_temp.tl_pressed(null, v_run, 'ann@example.com');
 	v := pg_temp.lp_asks(v_binding, 'Ann@Example.com');
-	perform pg_temp.base_assert(v ->> 'held' = 'true' and v ->> 'says' ~ '^Co-Founder wrote to ann@example\.com, \d+ [A-Z][a-z]{2} \d\d:\d\d UTC: "Your flat tyre"\. Nothing of yours was sent\. Read that first\. If your letter is still needed, send it again and say in knowsOf what you know of theirs and why yours is needed\.$'
+	perform pg_temp.base_assert(v ->> 'held' = 'true' and v ->> 'says' ~ '^Nothing of yours was sent\. Co-Founder wrote to ann@example\.com, \d+ [A-Z][a-z]{2} \d\d:\d\d UTC: "Your flat tyre"\. Read that first\. If your letter is still needed, send it again and say in knowsOf what you know of theirs and why yours is needed\.$'
 		and v #>> '{others,0,says}' = 'We come on Wednesday.' and v #>> '{others,0,to}' = 'ann@example.com', '1: somebody has, and the thread reads who, when and what: ' || v::text);
 	perform pg_temp.tl_is('2: without its sentence it is told again', pg_temp.lp_held(v_binding, 'ann@example.com') || ' | ' || pg_temp.lp_held(v_binding, 'ann@example.com', '  '), 'held Co-Founder on_its_way | held Co-Founder on_its_way');
 	perform pg_temp.tl_is('2: with it the letter goes', pg_temp.lp_held(v_binding, 'ann@example.com', 'They asked Ann for a time, I have the price.'), 'goes Co-Founder on_its_way');
@@ -156,7 +167,7 @@ begin
 	perform pg_temp.lp_moved(pg_temp.tl_pressed(null, extensions.gen_random_uuid(), 'ann@example.com'), interval '5 hours');
 	v_rows := (select count(*) from public.qorpera_company_mail_outbox);
 	v := pg_temp.tr_calls(v_binding, 'qorpera_send_agent_mail', jsonb_build_object('p_call_id', 's1', 'p_request', pg_temp.lp_request('ann@example.com')));
-	perform pg_temp.base_assert(v ->> 'schema' = 'qorpera.agent-mail-held/v1' and v ->> 'says' like 'Co-Founder wrote to ann@example.com%' and v ->> 'runId' = v_binding ->> 'runId' and jsonb_array_length(v -> 'others') = 1 and (select count(*) from public.qorpera_company_mail_outbox) = v_rows, '10: the sending holds it as well, as an answer, and nothing is queued: ' || v::text);
+	perform pg_temp.base_assert(v ->> 'schema' = 'qorpera.agent-mail-held/v1' and v ->> 'says' like 'Nothing of yours was sent. Co-Founder wrote to ann@example.com%' and v ->> 'runId' = v_binding ->> 'runId' and jsonb_array_length(v -> 'others') = 1 and (select count(*) from public.qorpera_company_mail_outbox) = v_rows, '10: the sending holds it as well, as an answer, and nothing is queued: ' || v::text);
 	v := pg_temp.tr_calls(v_binding, 'qorpera_send_agent_mail', jsonb_build_object('p_call_id', 's2', 'p_request', pg_temp.lp_request('ann@example.com', repeat('a', 301))));
 	perform pg_temp.base_assert(v ->> 'state' = '22023', '10: the sentence has its length: ' || v::text);
 	v_sent := pg_temp.tr_calls(v_binding, 'qorpera_send_agent_mail', jsonb_build_object('p_call_id', 's3', 'p_request', pg_temp.lp_request('ann@example.com', 'They offered a time, I have the price.')));
@@ -191,7 +202,7 @@ begin
 	perform pg_temp.tl_is('13: where nobody else wrote a review is what it was', v_review.decision || ' ' || v_review.reason || ' ' || coalesce(v_review.action ->> 'details', 'none'), 'allow It answers them. none');
 	perform pg_temp.tl_pressed(null, extensions.gen_random_uuid(), 'ann@example.com');
 	v_review := pg_temp.lp_reviews(v_binding, 'r2', pg_temp.lp_request('ann@example.com', null, '{"text":"Two."}'), 'ask');
-	perform pg_temp.base_assert(v_review.decision = 'deny' and v_review.card_session_id is null and v_review.reason like 'Co-Founder wrote to ann@example.com%say in knowsOf what you know of theirs and why yours is needed.', '13: no member is asked about a letter that is held: ' || v_review.decision || ' ' || v_review.reason);
+	perform pg_temp.base_assert(v_review.decision = 'deny' and v_review.card_session_id is null and v_review.reason like 'Nothing of yours was sent. Co-Founder wrote to ann@example.com%say in knowsOf what you know of theirs and why yours is needed.', '13: no member is asked about a letter that is held: ' || v_review.decision || ' ' || v_review.reason);
 	v_review := pg_temp.lp_reviews(v_binding, 'r3', pg_temp.lp_request('ann@example.com', ' They offered a time, I have the price. ', '{"text":"Two."}'), 'ask');
 	perform pg_temp.base_assert(v_review.decision = 'ask' and v_review.card_session_id is not null and v_review.action #>> '{details,knows of it}' = 'They offered a time, I have the price.' and v_review.action #>> '{details,also wrote}' like 'Co-Founder, %: Your flat tyre', '13: with its sentence it goes on, and who decides reads both: ' || to_jsonb(v_review)::text);
 	v_review := pg_temp.lp_reviews(v_binding, 'r4', pg_temp.lp_request('ann@example.com', null, '{"text":"Three."}'), 'deny');
@@ -202,15 +213,64 @@ end $$;
 rollback to savepoint lp_ready;
 
 do $$
-declare v_binding jsonb := pg_temp.tl_begins(); v_review public.qorpera_action_reviews; v_answer text;
+declare v_binding jsonb := pg_temp.tl_begins(); v_review public.qorpera_action_reviews; v_second public.qorpera_action_reviews; v jsonb; v_last bigint; v_news text; v_at timestamptz; v_other uuid;
 begin
-	v_review := pg_temp.lp_reviews(v_binding, 'y1', pg_temp.lp_request('new@example.com'));
+	perform pg_temp.lp_moved(pg_temp.tl_pressed(null, extensions.gen_random_uuid(), 'old@example.com'), interval '1 hour');
+	v_review := pg_temp.lp_reviews(v_binding, 'y1', pg_temp.lp_request('new@example.com', null, '{"cc":["cy@example.com"]}'));
+	v_second := pg_temp.lp_reviews(v_binding, 'y2', pg_temp.lp_request('di@example.com'));
 	perform pg_temp.tl_is('16: the first letter to somebody waits on its card', v_review.decision || ' ' || (v_review.card_session_id is not null), 'ask true');
-	perform pg_temp.tl_pressed(null, extensions.gen_random_uuid(), 'new@example.com');
-	perform pg_temp.tr_over(v_binding);
-	v_answer := pg_temp.cis_member_error(pg_temp.cis_dana(), format('select public.qorpera_answer_action_review(%L, %L, ''allow_once'', null, null, null)', v_review.id, extensions.gen_random_uuid()));
-	perform pg_temp.tl_is('16: and a member''s yes sends it, whoever has written since', v_answer || ' ' || (select count(*) from public.qorpera_company_mail_outbox as mail where mail.run_id = (v_binding ->> 'runId')::uuid and mail.call_id = 'y1'), 'ok 1');
-	perform pg_temp.tl_is('16: no note is left of it', (select count(*)::text from public.qorpera_thread_letters_told), '0');
+	perform pg_temp.tr_over(v_binding); perform pg_temp.tr_pass();
+	perform pg_temp.lp_moved(pg_temp.tl_pressed(null, extensions.gen_random_uuid(), 'new@example.com', 'Long ago'), interval '1 hour');
+	perform pg_temp.tl_is('16: nobody has written since', pg_temp.lp_since(v_review.id), 'none');
+	perform pg_temp.lp_waits('y3', 'new@example.com', jsonb_build_object('run_id', extensions.gen_random_uuid()));
+	perform pg_temp.tl_is('16: what waits itself is no news', pg_temp.lp_since(v_review.id), 'none');
+	perform pg_temp.tl_pressed(null, extensions.gen_random_uuid(), 'cy@example.com', 'Your lamp');
+	perform pg_temp.tl_is('16: somebody else here writes to one of them, and the page of letters shows it with the waiting one', pg_temp.lp_since(v_review.id) || ' | ' || pg_temp.lp_since(v_second.id), 'Co-Founder to cy@example.com "Your lamp" We come on Wednesday. | none');
+
+	v_last := pg_temp.tr_last();
+	perform public.qorpera_thread_questions_pass(clock_timestamp()); perform public.qorpera_thread_questions_pass(clock_timestamp());
+	select string_agg(entry.says || case when entry.wakes then '!' else '' end, ' // ') into v_news from public.qorpera_thread_entries as entry where entry.thread_id = (pg_temp.tr_thread()).id and entry.seq > v_last;
+	perform pg_temp.base_assert(v_news ~ '^While your letter to new@example\.com, cy@example\.com, "A time for your bike" waits for a yes: Co-Founder wrote to cy@example\.com, \d+ [A-Z][a-z]{2} \d\d:\d\d UTC: "Your lamp"\.$', '17: the thread reads of it once, and is not woken: ' || coalesce(v_news, 'nothing'));
+
+	v := pg_temp.lp_presses(v_review.id);
+	perform pg_temp.base_assert(v ->> 'reviewId' = v_review.id::text and v -> 'answer' = 'null' and v #>> '{others,0,subject}' = 'Your lamp' and jsonb_array_length(v -> 'others') = 1
+		and v ->> 'says' ~ '^Not sent yet\. Since this letter waits, somebody else here has written to them\. Co-Founder wrote to cy@example\.com, .* UTC: "Your lamp"\. Say yes again if it is to go all the same\.$', '18: a yes waits once, with the news: ' || v::text);
+	perform pg_temp.base_assert((select review.answer is null from public.qorpera_action_reviews as review where review.id = v_review.id) and not exists (select 1 from public.qorpera_company_mail_outbox as mail where mail.call_id = 'y1')
+		and not exists (select 1 from public.qorpera_session_inputs as input where input.body ->> 'interactionId' = v_review.id::text), '18: nothing has gone, and the card waits');
+	perform pg_temp.tl_pressed(null, extensions.gen_random_uuid(), 'new@example.com', 'And your bell');
+	v := pg_temp.lp_presses(v_review.id);
+	perform pg_temp.base_assert(v -> 'answer' = 'null' and v #>> '{others,0,subject}' = 'And your bell' and jsonb_array_length(v -> 'others') = 2, '18: what came in between is news again: ' || v::text);
+	perform pg_temp.tl_is('18: the next one sends it', pg_temp.lp_presses(v_review.id) ->> 'answer', 'allow_once');
+	perform pg_temp.tl_is('18: once', (select count(*)::text from public.qorpera_company_mail_outbox as mail where mail.run_id = (v_binding ->> 'runId')::uuid and mail.call_id = 'y1'), '1');
+	perform pg_temp.tl_is('18: no note for the thread''s own tries is left of it', (select count(*)::text from public.qorpera_thread_letters_told), '0');
+
+	perform pg_temp.tl_pressed(null, extensions.gen_random_uuid(), 'di@example.com', 'Your lamp');
+	select max(mail.created_at) into v_at from public.qorpera_company_mail_outbox as mail where 'di@example.com' = any (mail.recipients_to);
+	select member.user_id into v_other from public.qorpera_profile_members as member where member.profile_id = pg_temp.clp_company() and member.user_id <> pg_temp.cis_dana() limit 1;
+	perform pg_temp.tl_is('19: only who may answer says what they have seen', pg_temp.cis_member_error(v_other, format('select to_jsonb(public.qorpera_letter_others_seen(%L, %L)::text)', v_second.id, v_at)), 'P0002 There is no such letter');
+	perform pg_temp.cis_member_error(pg_temp.cis_dana(), format('select to_jsonb(public.qorpera_letter_others_seen(%L, %L)::text)', v_second.id, clock_timestamp() + interval '1 day'));
+	perform pg_temp.base_assert((select review.others_shown_to is null from public.qorpera_action_reviews as review where review.id = v_second.id), '19: and nobody has seen what is still to come');
+	perform pg_temp.tl_is('19: who has seen it on the page', pg_temp.cis_member_error(pg_temp.cis_dana(), format('select to_jsonb(public.qorpera_letter_others_seen(%L, %L)::text)', v_second.id, v_at)), 'ok');
+	perform pg_temp.cis_member_error(pg_temp.cis_dana(), format('select to_jsonb(public.qorpera_letter_others_seen(%L, %L)::text)', v_second.id, v_at - interval '1 hour'));
+	perform pg_temp.tl_is('19: says yes once', pg_temp.lp_presses(v_second.id) ->> 'answer', 'allow_once');
+end $$;
+rollback to savepoint lp_ready;
+
+do $$
+declare v_binding jsonb := pg_temp.tl_begins(); v_no public.qorpera_action_reviews; v_changed public.qorpera_action_reviews; v_ordinary public.qorpera_action_reviews; v_own public.qorpera_action_reviews;
+begin
+	v_no := pg_temp.lp_reviews(v_binding, 'z1', pg_temp.lp_request('no@example.com')); v_changed := pg_temp.lp_reviews(v_binding, 'z2', pg_temp.lp_request('own@example.com')); v_ordinary := pg_temp.lp_reviews(v_binding, 'z3', pg_temp.lp_request('or@example.com'));
+	v_own := pg_temp.lp_reviews(v_binding, 'z4', pg_temp.lp_request('no@example.com', null, '{"text":"Two."}'));
+	perform pg_temp.tl_pressed(null, extensions.gen_random_uuid(), 'no@example.com'); perform pg_temp.tl_pressed(null, extensions.gen_random_uuid(), 'own@example.com'); perform pg_temp.tl_pressed(null, extensions.gen_random_uuid(), 'or@example.com');
+	perform pg_temp.tl_is('20: a no never waits', pg_temp.lp_presses(v_no.id, 'deny') ->> 'answer', 'deny');
+	perform pg_temp.tl_is('20: nor do a member''s own words', pg_temp.cis_member_error(pg_temp.cis_dana(), format('select public.qorpera_send_letter_corrected(%L, %L, ''Your bike'', ''We come.'')', v_changed.id, extensions.gen_random_uuid())), 'ok');
+	delete from public.qorpera_company_mail_outbox as mail where 'no@example.com' = any (mail.recipients_to);
+	perform pg_temp.tl_pressed(pg_temp.lp_waits('z5', 'no@example.com', jsonb_build_object('run_id', v_binding ->> 'runId')), extensions.gen_random_uuid(), 'no@example.com');
+	perform pg_temp.tl_is('20: nor is the thread''s own letter news', pg_temp.lp_since(v_own.id), 'none');
+	set local session_replication_role = replica;
+	update public.qorpera_threads set worker_id = null where number = 1;
+	set local session_replication_role = origin;
+	perform pg_temp.tl_is('20: and a card that is no thread''s answers as ever', pg_temp.lp_since(v_ordinary.id) || ' ' || (pg_temp.lp_presses(v_ordinary.id) ->> 'answer'), 'none allow_once');
 end $$;
 rollback to savepoint lp_ready;
 
@@ -223,8 +283,9 @@ begin
 	set local session_replication_role = origin;
 	perform pg_temp.tl_is('14: who is no thread is held by nothing', coalesce(public.qorpera_thread_letter_held((v_binding ->> 'runId')::uuid, pg_temp.lp_request('ann@example.com'))::text, 'nothing') || (select count(*) from public.qorpera_thread_letters_told), 'nothing0');
 	foreach v_role in array array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker'] loop
-		foreach v_call in array array['qorpera_letter_thread(public.qorpera_company_mail_outbox)', 'qorpera_letters_to(uuid,text,timestamptz,boolean)', 'qorpera_thread_letters_lock(uuid)', 'qorpera_thread_letter_held(uuid,jsonb)'] loop
+		foreach v_call in array array['qorpera_letter_thread(public.qorpera_company_mail_outbox)', 'qorpera_letters_to(uuid,text,timestamptz,boolean)', 'qorpera_thread_letters_lock(uuid)', 'qorpera_thread_letter_held(uuid,jsonb)', 'qorpera_letter_others(public.qorpera_action_reviews)', 'qorpera_letter_others_say(jsonb)', 'qorpera_letter_yes_waits(public.qorpera_action_reviews)', 'qorpera_letter_others_pass()'] loop
 			perform pg_temp.base_assert(not has_function_privilege(v_role, 'public.' || v_call, 'execute'), '15: ' || v_role || ' may call ' || v_call); end loop;
+		perform pg_temp.base_assert(has_function_privilege(v_role, 'public.qorpera_letter_others_seen(uuid,timestamptz)', 'execute') = (v_role = 'authenticated'), '15: only a member says what they have seen: ' || v_role);
 		perform pg_temp.base_assert(has_function_privilege(v_role, 'public.qorpera_thread_letter_asks(jsonb,jsonb)', 'execute') = (v_role = 'service_role'), '15: only the platform asks for a thread: ' || v_role);
 		perform pg_temp.base_assert(not has_table_privilege(v_role, 'public.qorpera_thread_letters_told', 'select, insert, update, delete'), '15: ' || v_role || ' reaches the list');
 	end loop;
