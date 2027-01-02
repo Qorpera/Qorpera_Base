@@ -41,6 +41,7 @@ COUNTS = re.compile(r"^counts-(\d{4}-\d{2}-\d{2})\.json$")
 TEMPORARY = re.compile(r"^\..+\.tmp$")
 DAY_NAME = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 HOST_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+NAS_PATH = re.compile(r"^/[A-Za-z0-9/._-]*$")
 
 NAS_MARKER = ".qorpera-agent-exit-logs"
 SHIPPED = "shipped"
@@ -48,6 +49,7 @@ LOCAL_DAYS = 7
 WAIT_LIMIT = DAY
 STATUS_EVERY = 60
 NO_NAS = "no NAS folder is set (QORPERA_AGENT_EXIT_NAS_DIR in /etc/default/qorpera-agent-exit)"
+NO_PATH = "the NAS folder that is set is not an absolute path (QORPERA_AGENT_EXIT_NAS_DIR)"
 SILENCE = 180
 
 
@@ -944,7 +946,8 @@ def overdue(waiting, now, errors):
 def ship_locked(log_dir, nas_dir, status, host, now, mount_check=True):
     now = time.time() if now is None else now
     result = {"schema": "qorpera.agent-exit-ship/v1", "ranAt": iso(time.time()), "host": host, "nasDir": nas_dir,
-              "shipped": 0}
+              "logs": "on this host and the NAS" if nas_dir else "on this host only", "shipped": 0}
+    usable = bool(NAS_PATH.match(nas_dir))
     errors = []
     try:
         with open(status, encoding="utf-8") as f:
@@ -957,9 +960,9 @@ def ship_locked(log_dir, nas_dir, status, host, now, mount_check=True):
         for name in regular_files(folder):
             if TEMPORARY.match(name):
                 os.unlink(os.path.join(folder, name))
-    waiting = waiting_files(log_dir, now)
+    waiting = waiting_files(log_dir, now) if nas_dir else []
     pending = not_shipped(log_dir, now, waiting=False)
-    problems = overdue(waiting, now, errors) if nas_dir else [NO_NAS]
+    problems = [NO_PATH] if nas_dir and not usable else overdue(waiting, now, errors)
     last_status = time.monotonic()
 
     def interim():
@@ -968,7 +971,7 @@ def ship_locked(log_dir, nas_dir, status, host, now, mount_check=True):
                                      "problems": problems}, 0o644)
         last_status = time.monotonic()
 
-    if nas_dir:
+    if usable:
         interim()
         fds = {}
 
@@ -1653,7 +1656,7 @@ def main():
     args = parser.parse_args()
     if not HOST_NAME.match(args.host):
         parser.error(f"--host {args.host!r} is not a host name")
-    if args.nas_dir and not os.path.isabs(args.nas_dir):
+    if args.command != "ship" and args.nas_dir and not os.path.isabs(args.nas_dir):
         parser.error("--nas-dir must be an absolute path")
     if args.command == "ship":
         if not args.status:

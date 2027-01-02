@@ -148,7 +148,7 @@ with E3; a node that already runs the exit takes E3 as in "Adding E3 to a node t
 1. `apt-get install --no-install-recommends dnsmasq-base conntrack python3` (and `nfs-common`, already on the nodes
    for their other NAS mounts).
 2. `groupadd --system qorpera-agent-plug` (before the first `up`, which gives the client map directories to it).
-3. The NAS: the share and its marker (once, for both nodes), this node's mount and its `QORPERA_AGENT_EXIT_NAS_DIR`
+3. The NAS, for nodes that send their logs there: the share and its marker (once, for both nodes), this node's mount and its `QORPERA_AGENT_EXIT_NAS_DIR`
    line ("The logs on the NAS", below). `findmnt /srv/qorpera/agent-exit-logs` shows `192.168.1.40`, and the marker
    is there.
 4. From a checkout at the merged head, with its dependencies installed (`npm ci --ignore-scripts`):
@@ -161,14 +161,14 @@ with E3; a node that already runs the exit takes E3 as in "Adding E3 to a node t
    qorpera-agent-exit-logs.timer qorpera-agent-exit-ship.timer`, then
    `systemctl start qorpera-agent-exit-logs.service qorpera-agent-exit-ship.service` for a first pass of each at once
    (the logs' and the shipper's timers are not optional: one keeps the logs off the node's disk, the other gets them
-   onto the NAS, and `verify` fails without either).
+   onto the NAS or says that they stay on the node, and `verify` fails without either).
 6. Until the rules reader runs, `X verify` fails with two `names:` lines and nothing else: no rules file yet, and the
    rules reader not running. A node takes no machine before its reader runs (one would have no DNS), so its login
    comes next, for both nodes in one go ("The rules reader (E8b)", below). Then:
    `X verify` says `healthy`; `X status` shows the addresses and an empty client map;
    `/run/qorpera-agent-exit/health.json` says `"healthy": true`; `/run/qorpera-agent-exit/logs.json` and
    `/run/qorpera-agent-exit/ship.json` name no problem, and `ship.json` no error;
-   `/srv/qorpera/agent-exit-logs/$(hostname)/status.json` is there.
+   `/srv/qorpera/agent-exit-logs/$(hostname)/status.json` is there, where a share is set.
 7. Undo, only with an empty client map (`X status`):
    `systemctl disable --now qorpera-agent-exit-health.timer qorpera-agent-exit-logs.timer qorpera-agent-exit-ship.timer
    qorpera-agent-exit.service`, then `systemctl disable qorpera-agent-exit-dns.service qorpera-agent-exit-log.service
@@ -286,6 +286,11 @@ is there.
 
 ## The logs on the NAS (E3)
 
+The share is optional. A node without a `QORPERA_AGENT_EXIT_NAS_DIR` line keeps its logs itself, under the cap and the 90
+days above. `ship.json` (`"logs"`) and `X status` then say "on this host only", the exit is healthy, and a lookup says that
+the other nodes were not searched. A folder that is set and cannot be used is a fault: at once when it is not an absolute
+path, and once a file has waited more than 24 hours when the share does not answer. The shipper's timer runs either way.
+
 Every 5 minutes the shipper (`X ship`, the ship timer) copies to the NAS what the tender sealed: the connection log's
 and the client history's parts, the DNS record's parts, the counts and the deletion records, oldest day first. Each copy
 is written beside its name, synced, renamed into place, then read back from the NAS (not from the node's cache) and
@@ -359,7 +364,8 @@ read-back and tried again next pass.
 minute while it runs. Errors do not make the exit unhealthy by themselves: the NAS not mounted (no mount point there, or
 no marker in it), a file on
 the NAS with other content, a copy that read back wrong, the NAS not answering, a pass that did not finish. Problems
-do: no NAS folder set, or a file that has waited more than 24 hours (with the last error).
+do: a NAS folder that is set but is not an absolute path, or a file that has waited more than 24 hours (with the last
+error).
 
 ### Who used this address
 

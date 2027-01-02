@@ -31,7 +31,7 @@ setting() {
 }
 path_setting() {
 	[[ -r $settings ]] || return 0
-	sed -n "s|^$1=\(/[A-Za-z0-9/._-]*\)\$|\1|p" "$settings" | tail -1
+	sed -n "s|^$1=\(.*\)\$|\1|p" "$settings" | tail -1
 }
 log_cap=${QORPERA_AGENT_EXIT_LOG_CAP_BYTES:-$(setting QORPERA_AGENT_EXIT_LOG_CAP_BYTES)}
 log_cap=${log_cap:-2147483648}
@@ -487,6 +487,7 @@ status() {
 	in_exit nft list set $EXIT_TABLE dropped
 	[[ ! -e $run_dir/brake.json ]] || cat "$run_dir/brake.json"
 	in_exit nft list map $EXIT_TABLE dns_port
+	echo "logs: on this host $([[ -n $nas_dir ]] && echo "and the NAS ($nas_dir)" || echo "only"), at most $log_cap bytes and 90 days"
 }
 
 login_tmp=

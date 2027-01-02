@@ -27,7 +27,7 @@ Each check changes nothing. Every one must hold on both nodes before step 1.
 | The group does not exist yet, or is a system group | `getent group qorpera-agent-plug` | nothing, or a gid below 1000 |
 | The node's connection table | `cat /proc/sys/net/netfilter/nf_conntrack_max` | 262144 (as read on 2 October) |
 | Room on the root disk for the exit's logs (in `/var/log/qorpera-agent-exit`, at most 2 GiB; the exit turns unhealthy with less than 10% of the disk free) | `df --output=size,avail,pcent /` | under 85% used (node 2 read 83% on 4 October; at 85% the logs keep only today, at 90% the exit is unhealthy) |
-| The NAS share for the exit's logs (E3; once, for both nodes: `README.md`, "The share"): `qorpera-agent-exit-logs` on volume 1, NFS rules for 192.168.1.27 and 192.168.1.42 only, each read/write, Squash "No mapping", security `sys`, "Enable asynchronous" off | in DSM, Control Panel → Shared Folder → `qorpera-agent-exit-logs` → Edit → NFS Permissions | the two rules as listed, and no other host (step 1's mount proves the share from each node) |
+| Only for nodes that send their logs to a NAS: the share for the exit's logs (E3; once, for both nodes: `README.md`, "The share"): `qorpera-agent-exit-logs` on volume 1, NFS rules for 192.168.1.27 and 192.168.1.42 only, each read/write, Squash "No mapping", security `sys`, "Enable asynchronous" off | in DSM, Control Panel → Shared Folder → `qorpera-agent-exit-logs` → Edit → NFS Permissions | the two rules as listed, and no other host (step 1's mount proves the share from each node) |
 | No agents' or coding machines from before (the new executor refuses to stop or delete one that is not on `qagent0`) | `lxc list --project machines --format csv -c n; lxc list --project coding --format csv -c n` (the projects the machine and coding VM policies name; these are their defaults) | nothing (or `Project not found`): production's companies were wiped on 3 October |
 | The machine and coding projects allow the agent card: a bridged NIC whose parent is `qagent0`, not a network. LXD refuses it in a restricted project unless the project allows every NIC and its network list is empty or names `qagent0` (`lxd/project/permissions.go`), and only at the create; no gate checks it before | `for p in machines coding; do echo "$p: $(lxc project get $p restricted) $(lxc project get $p restricted.devices.nic) [$(lxc project get $p restricted.networks.access)]"; done` | `restricted` empty or false (`false`, `0`, `no`, `off`), or `allow` with `[]` or a list naming `qagent0` (or `Project not found`; `deploy/machine/README.md` makes `machines` unrestricted). Both nodes' `coding` read `true managed []` on 8 October: run `lxc project set coding restricted.devices.nic=allow` (this row alone may wait until right before step 5, the first create with the card). No policy digests these projects' config |
 
@@ -41,7 +41,7 @@ step, its brake off (step 4c), the rules reader, off until its login is placed (
 E8b-2 and E8c-1, which gives each company with rules its own resolver once the reader runs and holds a company in
 "only listed" mode to its list (step 10 says when that company's resolver restarts).
 
-First the NAS for the logs (E3): the mount unit of `README.md`, "The mount", written to
+First the NAS for the logs (E3), or nothing of this block where the logs stay on the node (`README.md`, "The logs on the NAS"): the mount unit of `README.md`, "The mount", written to
 `/etc/systemd/system/srv-qorpera-agent\x2dexit\x2dlogs.mount`, then:
 
 ```bash
@@ -89,7 +89,7 @@ Check, within 30 seconds:
   `qorpera-agent-exit: healthy`;
 - `cat /run/qorpera-agent-exit/logs.json` shows `"problems":[]`, a `capBytes` of 2147483648 and the disk's
   `freePercent`;
-- `cat /run/qorpera-agent-exit/ship.json` shows `"problems":[]` and `"errors":[]`, and
+- `cat /run/qorpera-agent-exit/ship.json` shows `"problems":[]` and `"errors":[]`, and, where a share is set,
   `cat /srv/qorpera/agent-exit-logs/$(hostname)/status.json` shows this node's `host` and a `through` of the pass;
 - `cat /run/qorpera-agent-exit/health.json` shows a `checkedAt` under 20 seconds old (the check runs every 10 seconds),
   and `"healthy": true` after step 8;
