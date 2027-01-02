@@ -7,15 +7,15 @@ import {
 	type MailResult,
 	type MailStore,
 	mailAddress,
-	mailShell,
 	mailRecord,
+	mailShell,
 	mailUuid,
 	nameShown,
 	type PlatformMail,
 	readMails,
 	sendMails,
 } from "../_shared/platform-mail.ts";
-import { escapeHtml, FONT, shownName, SUBJECT_LENGTH } from "../_shared/profile-invitation-email.ts";
+import { escapeHtml, FONT, SUBJECT_LENGTH, shownName } from "../_shared/profile-invitation-email.ts";
 import type { ResendAnswer } from "../_shared/resend-email.ts";
 
 const KINDS = [
@@ -87,7 +87,10 @@ const WORDS = {
 		yesterday: (time: string) => `yesterday at ${time}`,
 		weekday: (weekday: string, time: string) => `${weekday} at ${time}`,
 		date: (day: number, month: string, time: string) => `${day} ${month} at ${time}`,
-		stands: { still: "It stands still until you answer.", goes_on: "It works on something else meanwhile." },
+		stands: {
+			still: (name: string) => `${name} stands still until you answer.`,
+			goes_on: (name: string) => `${name} works on something else meanwhile.`,
+		},
 		open: "Open it in Qorpera",
 		rest: (number: number) => `And ${number} more in Qorpera.`,
 		why: (link: string) =>
@@ -120,7 +123,10 @@ const WORDS = {
 		yesterday: (time: string) => `i går kl. ${time}`,
 		weekday: (weekday: string, time: string) => `${weekday} kl. ${time}`,
 		date: (day: number, month: string, time: string) => `den ${day}. ${month} kl. ${time}`,
-		stands: { still: "Det står stille, til du svarer.", goes_on: "Der arbejdes videre med andet imens." },
+		stands: {
+			still: (name: string) => `${name} står stille, til du svarer.`,
+			goes_on: (name: string) => `${name} arbejder videre med andet.`,
+		},
 		open: "Åbn det i Qorpera",
 		rest: (number: number) => `Og ${number} mere i Qorpera.`,
 		why: (link: string) =>
@@ -131,7 +137,8 @@ const WORDS = {
 
 // WHY: an agent may repeat what a stranger wrote, and a mail program makes a link of everything that looks like one.
 function unlinked(word: string): string {
-	if (hasNoAddress(word) || /^[\p{P}\p{S}]*\d[\d.,:]*[\p{P}\p{S}]*$/u.test(word) && !/\d+(?:\.\d+){3}/.test(word)) return word;
+	if (hasNoAddress(word) || (/^[\p{P}\p{S}]*\d[\d.,:]*[\p{P}\p{S}]*$/u.test(word) && !/\d+(?:\.\d+){3}/.test(word)))
+		return word;
 	const shown = word
 		.replace(/^(\P{L}*)[a-z][a-z0-9+.-]*:\/\//iu, "$1")
 		.replaceAll("@", "(at)")
@@ -142,7 +149,11 @@ function unlinked(word: string): string {
 function ownWords(value: unknown, maximum: number): string | null {
 	if (value === null || value === undefined) return null;
 	if (typeof value !== "string") throw new Error("Invalid waiting mail");
-	const words = value.normalize("NFC").replace(/[\p{Cc}\p{Cf}\p{DI}]/gu, (sign) => (/\s/.test(sign) ? " " : "")).split(/\s+/).filter(Boolean);
+	const words = value
+		.normalize("NFC")
+		.replace(/[\p{Cc}\p{Cf}\p{DI}]/gu, (sign) => (/\s/.test(sign) ? " " : ""))
+		.split(/\s+/)
+		.filter(Boolean);
 	return words.length === 0 ? null : nameShown(words.map(unlinked).join(" "), maximum);
 }
 
@@ -179,7 +190,8 @@ function waitingThing(value: unknown): WaitingThing {
 
 function waitingMailJob(value: unknown): WaitingMailJob {
 	const raw = mailRecord(value);
-	if (!Array.isArray(raw.things) || raw.things.length === 0 || raw.things.length > MOST_THINGS) throw new Error("Invalid waiting mail");
+	if (!Array.isArray(raw.things) || raw.things.length === 0 || raw.things.length > MOST_THINGS)
+		throw new Error("Invalid waiting mail");
 	const timeZone = typeof raw.time_zone === "string" ? raw.time_zone : "";
 	new Intl.DateTimeFormat("en-GB", { timeZone });
 	return {
@@ -219,6 +231,7 @@ export function buildWaitingMail(job: WaitingMailJob, appUrl: string, now: numbe
 	const account = `${origin}/#/account`;
 	const several = new Set(job.things.map((thing) => thing.profileId)).size > 1;
 	const nameOf = (thing: WaitingThing) => thing.name ?? say.somebody;
+	const saidAbove = job.count === 1 && job.still === 1;
 	const told = job.things.map((thing) => ({
 		head: say.head[thing.kind](nameOf(thing), thing.says),
 		says: !thing.says || thing.kind.startsWith("letter") ? null : quoted(thing.says),
@@ -226,7 +239,7 @@ export function buildWaitingMail(job: WaitingMailJob, appUrl: string, now: numbe
 			several && `${thing.company}.`,
 			thing.number > 1 && say.more(thing.number),
 			say.since(when(job.language, thing.since, now, job.timeZone)),
-			thing.stands && say.stands[thing.stands],
+			thing.stands && !saidAbove && say.stands[thing.stands](nameOf(thing)),
 		]
 			.filter(Boolean)
 			.join(" "),
@@ -234,7 +247,11 @@ export function buildWaitingMail(job: WaitingMailJob, appUrl: string, now: numbe
 	}));
 	const [only] = job.things;
 	const first =
-		job.count > 1 || !only ? say.many(job.count, job.still) : job.still > 0 ? say.oneStill(nameOf(only)) : (told[0]?.head ?? say.many(1, 0));
+		job.count > 1 || !only
+			? say.many(job.count, job.still)
+			: job.still > 0
+				? say.oneStill(nameOf(only))
+				: (told[0]?.head ?? say.many(1, 0));
 	const more = job.count - told.length;
 	const line = (size: number, color: string, margin: string) =>
 		`margin:${margin};font-family:${FONT};font-size:${size}px;line-height:1.55;color:${color}`;
@@ -250,7 +267,9 @@ export function buildWaitingMail(job: WaitingMailJob, appUrl: string, now: numbe
 		subject: shownName(first, SUBJECT_LENGTH),
 		text: [
 			`${first}.`,
-			...told.map((thing) => [thing.head, thing.says, thing.rest, `${say.open}: ${thing.link}`].filter(Boolean).join("\n")),
+			...told.map((thing) =>
+				[thing.head, thing.says, thing.rest, `${say.open}: ${thing.link}`].filter(Boolean).join("\n"),
+			),
 			more > 0 && say.rest(more),
 			say.why(account),
 		]
@@ -271,5 +290,12 @@ export function sendWaitingMails(
 	store: MailStore,
 	options: { readonly budgetMs: number; readonly paceMs: number; readonly now?: () => number },
 ): Promise<MailResult> {
-	return sendMails(claimed, (job) => buildWaitingMail(job, appUrl, Date.now()), "qorpera-waiting-mail", send, store, options);
+	return sendMails(
+		claimed,
+		(job) => buildWaitingMail(job, appUrl, Date.now()),
+		"qorpera-waiting-mail",
+		send,
+		store,
+		options,
+	);
 }

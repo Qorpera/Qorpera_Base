@@ -50,7 +50,10 @@ export function nameShown(value: string, maximum?: number): string {
 	return shownName(value.replace(TURNS_THE_TEXT, ""), maximum);
 }
 export function hasNoAddress(name: string): boolean {
-	const seen = name.normalize("NFKC").replace(/[\p{Cf}\p{DI}]/gu, "").trim();
+	const seen = name
+		.normalize("NFKC")
+		.replace(/[\p{Cf}\p{DI}]/gu, "")
+		.trim();
 	return seen !== "" && !LOOKS_LIKE_AN_ADDRESS.test(seen);
 }
 
@@ -123,7 +126,8 @@ export async function sendMails<Job extends MailLease>(
 			result.unrecorded += 1;
 		}
 	};
-	for (const lease of claimed.unusable) await finish(lease, { error: "The mail could not be read", retryable: false, refused: true });
+	for (const lease of claimed.unusable)
+		await finish(lease, { error: "The mail could not be read", retryable: false, refused: true });
 	for (const [index, job] of claimed.jobs.entries()) {
 		if (now() >= deadline) {
 			result.deferred += 1;
@@ -136,7 +140,11 @@ export async function sendMails<Job extends MailLease>(
 		try {
 			answer = await send(build(job), `${key}/${job.mailId}`);
 		} catch (error) {
-			answer = { error: error instanceof Error ? error.message : "The mail failed", retryable: true, refused: false };
+			answer = {
+				error: error instanceof Error ? error.message : "The mail failed",
+				retryable: true,
+				refused: false,
+			};
 		}
 		await finish(job, answer);
 	}

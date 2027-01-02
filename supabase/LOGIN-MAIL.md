@@ -108,3 +108,41 @@ sends no letters by itself. Before it is turned on, `login-mail` has to be live 
 select occasion, count(*) as told, count(sent_at) as mailed, count(*) filter (where over and sent_at is null) as not_sent, max(last_error)
 from public.qorpera_agreement_news group by 1 order by 1;
 ```
+
+# The mail about what waits for somebody
+
+An agent asks something, or has finished something and needs a yes, and nobody looks at the app (`20261001548000`). The same
+function `login-mail` sends this mail, at the same tick, with the same settings.
+
+## When
+
+- **After an hour** unanswered, and some minutes more: everybody is looked at in turn, every ten minutes, 25 in a tick.
+- **One a day at most** for a person, by their own clock, for all of their companies together. None between 22 and 7; what waited
+  in the night comes in the morning.
+- **Everything that waits stands in it**, ten at most, first what stands still, then the oldest. What is older than 14 days does not.
+- **Nothing twice:** a thing that a mail has named causes no other mail. It is named again beside something new.
+- Looked at again when it is handed over: what somebody has answered since is not in it, and if nothing new is left, no mail goes.
+
+**What:** what "Needs you" shows that member (`qorpera_company_needs`, asked as the member would ask), and from the threads a
+question to the one whose plan pays and work that waits for a yes. An agreement has its own mail. A viewer gets none.
+
+**What it says:** who, in the agent's own words what, since when, and whether the agent stands still or works on something else,
+where the platform knows it. A link for each thing to its card; no yes by mail. In the words of an agent, nothing stays that a mail
+program would make a link of: `shop.dk` is written `shop·dk`. What a stranger called their letter is left out.
+
+## Switch
+
+Off by default:
+
+```sql
+update public.qorpera_login_mail_settings set waiting_from = clock_timestamp(), updated_at = clock_timestamp();
+```
+
+Only what begins to wait from then on causes a mail, so nobody gets one for what has lain for weeks. Empty (`null`) stops it at once.
+Before it is turned on, `login-mail` has to be live from this version on, **and the app's pages for threads and sessions**, because the
+links go there. A member switches it off for themself on their account page, and the mail says so.
+
+```sql
+select day, count(*) as mails, count(sent_at) as sent, count(*) filter (where over and sent_at is null) as not_sent, avg(cardinality(told))::numeric(5,1) as things, max(last_error)
+from public.qorpera_waiting_mails group by 1 order by 1 desc limit 14;
+```

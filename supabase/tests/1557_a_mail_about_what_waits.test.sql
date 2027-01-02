@@ -132,6 +132,7 @@ begin
 	perform pg_temp.tr_two_wait();
 	perform pg_temp.mw_later('2 hours');
 	perform pg_temp.mw_is('9: finished work goes to everybody who may say yes to it', pg_temp.mw_look(), 'Dana, Ida, Olga');
+	perform pg_temp.mw_is('9: and to no viewer', public.qorpera_waiting_for(pg_temp.ag_rita(), clock_timestamp())::text, '[]');
 	v := pg_temp.mw_claims();
 	v_shop := pg_temp.tr_hand_in('shop');
 	perform pg_temp.mw_is('9: each in one mail', pg_temp.mw_says(v, 'ida39'), 'changes, Booking, Work 2, goes_on; changes, Booking, Work 3, goes_on');
@@ -163,4 +164,26 @@ begin
 		'count', 2, 'sessionId', null, 'mailThread', repeat('x', 43), 'since', clock_timestamp()))) as thing), 'Anna, Prices, 2, s/inbox/' || repeat('x', 43));
 	perform pg_temp.mw_is('13: a stranger to all this', pg_temp.cis_error('select public.qorpera_read_mail_choices()') || ' ' || pg_temp.cis_member_error(pg_temp.cis_dana(), 'select public.qorpera_set_mail_choice(''login'', true)') || ' ' || pg_temp.cis_member_error(pg_temp.cis_dana(), 'select to_jsonb(public.qorpera_tell_app_time_zone(''Mars/Base'')::text)'),
 		'42501 Sign in to choose your mails 22023 There is no such mail to choose 22023 Time zone is unknown');
+end $$;
+rollback to savepoint mw_ready;
+
+do $$
+declare v_binding jsonb := pg_temp.tr_starts(); v jsonb; v_what record;
+begin
+	perform pg_temp.mw_on();
+	perform pg_temp.mw_asks(v_binding, 'a', 'Which hours are right?');
+	perform pg_temp.mw_later('2 hours');
+	perform pg_temp.mw_look();
+	v := pg_temp.mw_claims();
+	perform pg_temp.mw_ends(v -> 0, 'busy', true);
+	for v_what in select * from (values ('she switches it off', 'update public.qorpera_waiting_mail_people set wants = false'), ('an operator does', 'update public.qorpera_login_mail_settings set waiting_from = null'), ('nothing', 'select 1')) as listed(what, change) loop
+		begin
+			execute v_what.change;
+			update public.qorpera_waiting_mails set next_try_at = clock_timestamp();
+			v := jsonb_build_object('goes', pg_temp.mw_to(pg_temp.mw_claims()) <> 'nobody');
+			v := v || jsonb_build_object('over', (select mail.over from public.qorpera_waiting_mails as mail));
+			raise exception using errcode = 'PT001';
+		exception when sqlstate 'PT001' then null; end;
+		perform pg_temp.mw_is('14: one that is to be tried again, and ' || v_what.what, v::text, case v_what.what when 'nothing' then '{"goes": true, "over": false}' else '{"goes": false, "over": true}' end);
+	end loop;
 end $$;
