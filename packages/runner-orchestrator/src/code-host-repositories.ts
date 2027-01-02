@@ -60,6 +60,7 @@ import { attachCodeSession, type CodeAreaBroker } from "./code-host-seed.ts";
 import { pinCodeSiteTree } from "./code-host-sites.ts";
 import {
 	ensureSurfaceStarterRepository,
+	movedUnderSession,
 	pathsWrittenOverByCommit,
 	verifyStagedSurfaceBranch,
 } from "./code-host-surfaces.ts";
@@ -83,6 +84,7 @@ import {
 	type CodingFolderRepositorySession,
 	type CodingFolderStart,
 	type CodingLanded,
+	type CodingMoves,
 	type CodingStaged,
 } from "./coding-folder-repositories.ts";
 import {
@@ -466,6 +468,23 @@ export class CodeHostRepositories implements CodingFolderRepositories, CodingThr
 			affectedPaths: staged.affectedPaths ?? [],
 			diffStats: staged.diffStats ?? { filesChanged: staged.filesChanged, additions: 0, deletions: 0 },
 		};
+	}
+
+	async moved(
+		session: CodingFolderStart & { readonly baseSha?: string },
+		headSha: string | undefined,
+		signal: AbortSignal,
+	): Promise<CodingMoves> {
+		const { repository, workerId } = session.claim;
+		if (repository.host !== "qorpera") return { tip: null, logged: false, moves: [] };
+		return await this.#job(session, signal, (job) =>
+			movedUnderSession(job, {
+				repository,
+				workerId,
+				...(session.baseSha === undefined ? {} : { baseSha: session.baseSha }),
+				...(headSha === undefined ? {} : { headSha }),
+			}),
+		);
 	}
 
 	async differing(

@@ -26,6 +26,8 @@ import {
 } from "./code-host-jobs.ts";
 
 const PREVIEW_ID = /^[a-z0-9]{8}$/;
+const HEAD_LOG_BYTES = 256 * 1024;
+const HEAD_LOG_MOVES = 5;
 const PLATFORM_COMMITTER = ["-c", "user.name=Qorpera", "-c", "user.email=qorpera@users.noreply.qorpera.com"] as const;
 
 export interface CodeHostChangeRange {
@@ -1291,6 +1293,122 @@ export async function pathsWrittenOverByCommit(
 		const own = new Set(await names(["diff", ...how, "-z", base.stdout.toString("utf8").trim(), headSha]));
 		return input.paths.filter((path) => differing.has(path) && own.has(path));
 	});
+}
+
+export interface MovedUnderSession {
+	readonly to: string;
+	readonly files: readonly string[];
+	readonly missing: readonly string[];
+	readonly unclear: readonly string[];
+}
+
+export interface MovesUnderSession {
+	readonly tip: string | null;
+	readonly logged: boolean;
+	readonly moves: readonly MovedUnderSession[];
+}
+
+// WHY: a checkout's own HEAD log gets a line only from the session's machine, never from a move of its branch by the code
+// host. So where one line does not begin at the commit the line before it ended at, the branch was moved in between.
+export async function movedUnderSession(
+	job: CodeHostJob,
+	input: {
+		readonly repository: CloudCodingRepository;
+		readonly workerId: string;
+		readonly baseSha?: string;
+		readonly headSha?: string;
+	},
+): Promise<MovesUnderSession> {
+	const repository = keptRepositoryOf(input.repository);
+	if (!isUuid(input.workerId)) throw new Error("INVALID_CODE_HOST_JOB");
+	const headSha = input.headSha === undefined ? undefined : assertSha(input.headSha);
+	const baseSha = input.baseSha === undefined ? undefined : assertSha(input.baseSha);
+	return await withJob(job, repository, async (run) => {
+		await prepareKeptArea(run);
+		const log = `${run.repo}/worktrees/${input.workerId}/logs/HEAD`;
+		let text = Buffer.alloc(0);
+		if ((await run.types([log]))[0] === "file") {
+			const read = await run.command(["/usr/bin/tail", "-c", String(HEAD_LOG_BYTES), "--", log], {
+				maximumOutputBytes: HEAD_LOG_BYTES,
+			});
+			if (read.status !== 0) throw new CodeHostJobFailure("CODE_HOST_INSPECT_FAILED", tail(read.stderr));
+			text = Buffer.from(read.stdout);
+		}
+		const whole = text.length < HEAD_LOG_BYTES;
+		const steps = text
+			.toString("utf8")
+			.split("\n")
+			.flatMap((line) => {
+				const step = /^([0-9a-f]{40}) ([0-9a-f]{40}) /.exec(line);
+				return step ? [{ old: step[1] as string, now: step[2] as string }] : [];
+			});
+		const logged = steps.length > 0;
+		// WHY: a session that has not committed yet has no line. It began at its base.
+		if (baseSha && whole) steps.unshift({ old: baseSha, now: baseSha });
+		const last = steps.at(-1);
+		const tip = headSha ?? (await run.ref(`refs/heads/qorpera/coding/${input.workerId}`));
+		const main = await run.ref(`refs/heads/${repository.baseBranch}`);
+		if (!last || !tip || !main) return { tip, logged, moves: [] };
+		const since = headSha === undefined ? [last] : steps;
+		const moves = [...since.slice(1), { old: tip, now: tip }].flatMap((step, at) => {
+			const from = (since[at] as { now: string }).now;
+			return from === step.old || from === ZERO || step.old === ZERO ? [] : [{ from, to: step.old }];
+		});
+		const latest = moves.slice(-HEAD_LOG_MOVES);
+		const known = await run.areCommits(
+			run.repo,
+			latest.flatMap(({ from, to }) => [from, to]),
+		);
+		const recent = latest.filter((_, at) => known[at * 2] && known[at * 2 + 1]);
+		const found: MovedUnderSession[] = [];
+		for (const [at, { from, to }] of recent.entries()) {
+			const [before, after] = [await mergeBase(run, from, main), await mergeBase(run, to, main)];
+			if (!before || !after) continue;
+			// WHY: main can be as it was before and yet not hold what the session left: its own change was taken back. So what counts
+			// is what stands there now, without the session's own work on top of main.
+			const byMain = new Set(await changedPaths(run, before, after));
+			const own = new Set(await changedPaths(run, after, to));
+			const files = (await changedPaths(run, from, to)).filter((path) => byMain.has(path) || !own.has(path));
+			if (files.length === 0) continue;
+			const until = recent[at + 1]?.from ?? tip;
+			const held =
+				headSha !== undefined && until !== to
+					? await mainsChangeIn(run, from, until, to)
+					: { missing: [], unclear: [] };
+			found.push({ to, files, ...held });
+		}
+		return { tip, logged, moves: found };
+	});
+}
+
+async function mergeBase(run: Run, one: string, other: string): Promise<string | null> {
+	const base = await run.git(run.repo, ["merge-base", one, other]);
+	return base.status === 0 ? assertSha(base.stdout.toString("utf8").trim()) : null;
+}
+
+async function changedPaths(run: Run, from: string, to: string): Promise<readonly string[]> {
+	const names = await run.gitOk(
+		run.repo,
+		["diff-tree", "-r", "--name-only", "-z", "--no-renames", "--ignore-submodules=all", from, to],
+		"CODE_HOST_INSPECT_FAILED",
+		{ maximumOutputBytes: MAX_READ },
+	);
+	return names.toString("utf8").split("\0").filter(Boolean);
+}
+
+// WHY: work that holds main's change is what git makes of it and main's from what stood before both. Where that differs the
+// change is missing. Where both touched the same lines, git cannot tell.
+async function mainsChangeIn(run: Run, from: string, own: string, to: string) {
+	const merged = await run.git(
+		run.repo,
+		["merge-tree", "--write-tree", "--no-messages", "--name-only", "-z", `--merge-base=${from}`, own, to],
+		{ maximumOutputBytes: MAX_READ },
+	);
+	const [tree, ...conflicts] = merged.stdout.toString("utf8").split("\0").filter(Boolean);
+	if (merged.status > 1 || !tree || !SHA.test(tree))
+		throw new CodeHostJobFailure("CODE_HOST_INSPECT_FAILED", tail(merged.stderr));
+	const unclear = [...new Set(conflicts)];
+	return { missing: (await changedPaths(run, own, tree)).filter((path) => !unclear.includes(path)), unclear };
 }
 
 export async function verifyStagedSurfaceBranch(
