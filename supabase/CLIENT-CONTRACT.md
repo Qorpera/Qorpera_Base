@@ -2898,7 +2898,7 @@ Members of the company only, signed in; everyone else gets the same refusal as f
   a group address (an `info@` kept as a list) looks like a newsletter and does not stand here; in a conversation the company has written in, they do. (Not for a letter
   that was more than a week old when this came: what its headers said was cleared by then.)
 - **The mail about what waits** (`20261001548000`, `supabase/LOGIN-MAIL.md`). A member is told by mail, at most once a day, of what `needs[]` and the threads show
-  them. Three calls for the one who is signed in: `qorpera_read_mail_choices()` answers `{schema: "qorpera.mail-choices/v1", waiting}`, `qorpera_set_mail_choice("waiting", on)`
+  them. Three calls for the one who is signed in: `qorpera_read_mail_choices()` answers `{schema: "qorpera.mail-choices/v1", waiting, sends}` (`sends` is false while the platform sends nobody this mail), `qorpera_set_mail_choice("waiting", on)`
   the same after the change, for all of their companies, and `qorpera_tell_app_time_zone(timeZone)` keeps the zone of their browser, so that no mail comes between
   22 and 7 by their own clock. Without it the zone of their oldest company counts. The mail links to `#/account`, to `#/c/{company}/thread/{thread}/{hand-in or question}`,
   `#/c/{company}/session/{session}`, `#/c/{company}/letters/{letter}`, `#/c/{company}/chat/{conversation}` and `#/c/{company}/s/inbox/{mailThread}`.
