@@ -29,6 +29,11 @@ export const SQL_TEST_DATABASES = [
 	["qorpera_test_6", "965"],
 	["qorpera_test_7", "1211"],
 	["qorpera_test_8", "1251"],
+	["qorpera_test_9", "1524"],
+	["qorpera_test_10", "1525"],
+	["qorpera_test_11", "1526"],
+	["qorpera_test_12", "1528"],
+	["qorpera_test_13", "1529"],
 ];
 
 export function compareTestNames(a, b) {

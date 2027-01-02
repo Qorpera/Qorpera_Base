@@ -362,6 +362,11 @@ export function claudeBudgetArguments(maxBudgetUsd: number | undefined): string[
 	return ["--max-budget-usd", maxBudgetUsd.toFixed(6)];
 }
 
+// WHY: Claude Code runs a message that starts with a slash as one of its own commands; behind a line break it is read like any other.
+export function claudeMessage(text: string): string {
+	return `\n${text}`;
+}
+
 export function giveClaudeBoxSecret(pipe: Writable, secret: string): void {
 	pipe.on("error", () => undefined);
 	pipe.end(secret);
@@ -406,12 +411,14 @@ export function claudeBoxEnvironment(options: {
 		CLAUDE_CODE_NO_MODEL_FALLBACK: "1",
 		...(options.mcp ? { ENABLE_TOOL_SEARCH: "false" } : {}),
 		...(options.tmpDir ? { CLAUDE_CODE_TMPDIR: options.tmpDir } : {}),
+		// WHY: whether Claude Code takes instruction files from the folders it works in hangs on its start options and can change with its version. Here it never does.
+		CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+		CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
 		// WHY: Claude Code reads any file a message names after an @ into the model's context, even with no tools.
 		// It also adds an organisation's instructions and memory, which it fetches for the account.
 		...(options.ownContextOnly
 			? {
 					CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
-					CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
 				}
 			: {}),
 		...(options.ownContextOnly || options.noAccountMemory ? { CLAUDE_CODE_DISABLE_ORG_MEMORY: "1" } : {}),
@@ -1542,7 +1549,7 @@ export class WarmClaudeReviewer {
 				wasReused = true;
 			}
 			const session = this.#session;
-			const turnLine = `${JSON.stringify({ type: "user", message: { role: "user", content: input.prompt } })}\n`;
+			const turnLine = `${JSON.stringify({ type: "user", message: { role: "user", content: claudeMessage(input.prompt) } })}\n`;
 			await new Promise<void>((resolve, reject) => {
 				const onAbort = () => reject(signal.reason);
 				signal.addEventListener("abort", onAbort, { once: true });
@@ -1718,7 +1725,7 @@ async function runClaudeReviewerOnce(
 		if (secret !== undefined) giveClaudeBoxSecret(stdio[3] as Writable, secret);
 		const stdin = stdio[0] as Writable;
 		stdin.on("error", () => undefined);
-		stdin.end(input.prompt);
+		stdin.end(claudeMessage(input.prompt));
 		let out = "";
 		let err = "";
 		const stderr = stdio[2] as Readable;
@@ -2429,7 +2436,7 @@ async function startBox(
 				finish: () => talking.finish(),
 				saveMemory: (conversationId, saving) => memory.save(conversationId, saving, talking.lastRow),
 			};
-		} else stdin.end(options.prompt);
+		} else stdin.end(claudeMessage(options.prompt));
 		return {
 			lines,
 			...(spoken ? { talk: spoken } : {}),

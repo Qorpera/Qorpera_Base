@@ -263,11 +263,13 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 				return originalEnd(...args);
 			}) as typeof toMount.end;
 
+			const told: string[] = [];
 			let fakeChild: EventEmitter | undefined;
 			const fakeSpawn: typeof spawn = (() => {
 				const child = new EventEmitter() as unknown as Record<string, unknown>;
 				fakeChild = child as unknown as EventEmitter;
 				const stdin = new PassThrough();
+				stdin.setEncoding("utf8").on("data", (words: string) => told.push(words));
 				const stdout = new PassThrough();
 				const stderr = new PassThrough();
 				const tokenPipe = new PassThrough();
@@ -333,6 +335,7 @@ describe.skipIf(process.platform !== "linux")("the box's start", () => {
 			);
 			try {
 				await vi.waitFor(() => expect(wrote).toBe(true));
+				await vi.waitFor(() => expect(told.join("")).toBe("\nhi"));
 				expect(toMount.writableNeedDrain).toBe(true);
 				toMount.destroy();
 				await vi.waitFor(() => expect(endedMount).toBe(true));

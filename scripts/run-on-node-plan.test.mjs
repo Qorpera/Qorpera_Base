@@ -1104,6 +1104,21 @@ test("deploy-node and deploy-agent-exit-proof run every Node test file under dep
 	assert.ok(!names(["deploy/node-agent/qorpera-node-launch.py"]).includes("deploy-agent-exit-proof"));
 });
 
+test("a new pin of Claude Code, and a change to how its boxes start, run the proof that it takes no instructions it finds", () => {
+	const step = "claude-instructions-proof";
+	for (const file of [
+		"deploy/first-node/native-claude/linux-x64-artifact.json",
+		"deploy/claude-box/test/instructions-proof.sh",
+		"deploy/claude-box/test/instructions-proof.ts",
+		"deploy/claude-box/test/pin.sh",
+		"packages/runtime/src/cloud-claude-box.ts",
+		"packages/runtime/src/cloud-claude-conversation-box.ts",
+	])
+		assert.ok(names([file]).includes(step), file);
+	assert.ok(!names(["packages/runtime/src/cloud-claude-worker.ts"]).includes(step));
+	assert.match(STEPS.find(({ name }) => name === step).commands.join(), /instructions-proof\.sh$/);
+});
+
 test("parallelCommands and concurrent readOnlyAlone steps run in parallel and preserve ordered output", () => {
 	const cwd = mkdtempSync(join(tmpdir(), "plan-parallel-alone-"));
 	try {

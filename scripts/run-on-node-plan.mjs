@@ -277,6 +277,19 @@ export const STEPS = [
 		commands: ["node --test deploy/agent-exit/qorpera-agent-exit-proof.test.mjs"],
 	},
 	{
+		name: "claude-instructions-proof",
+		why: "the pinned Claude Code takes no instructions from the folders it works in",
+		seconds: 20,
+		paths: [
+			/^deploy\/first-node\/native-claude\//,
+			/^deploy\/claude-box\/test\/(instructions-proof\.(sh|ts)|pin\.sh)$/,
+			/^packages\/runtime\/src\/cloud-claude-(conversation-)?box\.ts$/,
+		],
+		cores: 1,
+		width: 1,
+		commands: ["bash deploy/claude-box/test/instructions-proof.sh"],
+	},
+	{
 		name: "deploy-shell",
 		why: "every deployment shell script parses (step2-lxd.yml)",
 		paths: [/^deploy\/.*\.sh$/],
