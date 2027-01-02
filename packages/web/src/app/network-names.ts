@@ -73,7 +73,7 @@ export const READY_NAMES: readonly ReadyNames[] = [
 	},
 	{
 		id: "github",
-		names: ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"],
+		names: ["github.com", "release-assets.githubusercontent.com", "raw.githubusercontent.com"],
 		title: () => t("GitHub"),
 		without: () => t("Without it they can not fetch code and programs that others have put there."),
 	},

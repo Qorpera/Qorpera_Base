@@ -561,7 +561,7 @@
 .settings-network-list ul { display: grid; max-height: 320px; margin: 0; padding: 0; overflow-y: auto; border: 1px solid var(--border); border-radius: 12px; list-style: none; }
 .settings-network-list li { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 2px 6px 2px 14px; font-size: 14px; }
 .settings-network-list li + li { border-top: 1px solid var(--border); }
-.settings-network-list li > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.settings-network-list li > span { flex: 1; min-width: 0; overflow-wrap: break-word; }
 .settings-network-list li > small, .settings-network-ready small { color: var(--text-muted); font-size: 12.5px; }
 .settings-network-add { display: flex; gap: 8px; }
 .settings-network-add input { flex: 1; min-width: 0; }

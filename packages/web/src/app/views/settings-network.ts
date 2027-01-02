@@ -307,7 +307,14 @@ export class NetworkRulesView {
 							h(
 								"li",
 								null,
-								h("span", null, name),
+								h(
+									"span",
+									null,
+									...name
+										.split(/(?<=\.)/)
+										.flatMap((part) => [part, h("wbr")])
+										.slice(0, -1),
+								),
 								name.startsWith("*.") ? h("small", null, t("only what is under it")) : null,
 								manages
 									? h(
@@ -380,7 +387,13 @@ export class NetworkRulesView {
 				"ul",
 				null,
 				h("li", null, t("The agents can open no other pages and fetch nothing from them.")),
-				h("li", null, t("Only https works. What needs something else stops, also on a website on the list.")),
+				h(
+					"li",
+					null,
+					t(
+						"Only https works. Git over SSH and packages over plain http, as apt often fetches them, stop also on a website on the list.",
+					),
+				),
 				h(
 					"li",
 					null,
@@ -388,6 +401,7 @@ export class NetworkRulesView {
 						"Searching the web still works, because the AI's provider does it. So do mail and the accounts you have connected: the list does not hold them back.",
 					),
 				),
+				h("li", null, t("A website that shares its address with one on the list can still be reached.")),
 				h("li", null, t("A page where anybody can write is still a way out, GitHub and npm too.")),
 			),
 		);

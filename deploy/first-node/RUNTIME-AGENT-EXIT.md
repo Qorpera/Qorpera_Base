@@ -365,13 +365,15 @@ server name check.
     once in each exit table it has not seen (one the exit's reload made again); on start it reloads every resolver
     that runs. All resolvers log to the exit's one `dns.log`. `verify` fails when the reconciler's
     status is stale or names a problem: no usable rules, a resolver not answering, a map it cannot read or set.
-- **Whether it is held (20261001558000).** An exit from before E8b ignores the file and can still be healthy. So an
-  exit that holds the rules says so itself: `"holdsRules": true` in its health answer, passed on by the node observer as
-  `holdsRules` in its report (optional; missing is no). `qorpera_read_network_rules_state(company)` tells a company's
-  members `hosts` (every host holds such rules at all), `held` (the saved version, checked at least 20 seconds after the
-  save) and `soon`. Every enabled host counts, and one that is switched off for as long as its exit reports. The
-  function and the database's field come first, then the exit and the observer that send the word: until then
-  Settings says that a saved rule is not in force.
+- **Whether it is held (20261001558000).** An exit from before E8b ignores the file and can still be healthy, and one
+  whose rules reader cannot read the database stays healthy for a while with the old rules. So an exit that holds the
+  rules says until when: every company's rules saved by that time are in force on this host. The node observer passes
+  it on as `rulesHeldAt` in its report, a time or null; missing is null. The exit writes it in a file of its own,
+  never as a new key in `health.json`: an observer from before refuses a file with a key it does not know.
+  `qorpera_read_network_rules_state(company)` tells a company's members `hosts` (every host that counts holds such
+  rules at all), `held` (the saved version is in force, with 5 seconds for two clocks) and `soon`. Every enabled host
+  counts, and any other with a machine of the company, asleep too. The migration comes before the observer that sends
+  the time. Until then Settings says that a saved rule is not in force.
 - **Block list:** the exit's DNS refuses a blocked name for that company's machines. No address is blocked, so other
   sites behind the same CDN are untouched. A machine that reaches a site by address, or through its own encrypted
   DNS, gets past a block list.

@@ -1016,8 +1016,8 @@ export const SETTINGS: Record<string, string> = {
 	"What that means": "Det betyder",
 	"The agents can open no other pages and fetch nothing from them.":
 		"Agenterne kan ikke åbne andre sider og ikke hente noget fra dem.",
-	"Only https works. What needs something else stops, also on a website on the list.":
-		"Kun https virker. Det, der bruger andet, stopper, også på et websted på listen.",
+	"Only https works. Git over SSH and packages over plain http, as apt often fetches them, stop also on a website on the list.":
+		"Kun https virker. Git over SSH og pakker over almindelig http, som apt tit henter dem, stopper også på et websted på listen.",
 	"Searching the web still works, because the AI's provider does it. So do mail and the accounts you have connected: the list does not hold them back.":
 		"Søgning på nettet virker stadig, for den laver AI-leverandøren. Det gør mail og de konti, I har forbundet, også: Listen holder dem ikke tilbage.",
 	"A page where anybody can write is still a way out, GitHub and npm too.":
@@ -1043,4 +1043,6 @@ export const SETTINGS: Record<string, string> = {
 	npm: "npm",
 	Python: "Python",
 	Docker: "Docker",
+	"A website that shares its address with one on the list can still be reached.":
+		"Et websted, der deler adresse med et på listen, kan stadig nås.",
 };

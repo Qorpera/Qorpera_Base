@@ -331,6 +331,11 @@ describe("the websites in Settings", () => {
 		const { says } = await opened(shown("only-listed"), HOLDS);
 		expect(says()).toContain("A page where anybody can write is still a way out, GitHub and npm too.");
 		expect(says()).toContain("Searching the web still works");
+		expect(says()).toContain("shares its address with one on the list can still be reached");
+		const long = await opened(shown("only-listed", ["release-assets.githubusercontent.com"]), HOLDS);
+		expect(long.all(".settings-network-list li > span")[0]!.innerHTML).toBe(
+			"release-assets.<wbr>githubusercontent.<wbr>com",
+		);
 		const { folder } = folderWith('mode = "shut"\n');
 		const broken = await opened(shown("open"), HOLDS);
 		broken.host.read.mockImplementation((signal) => readNetworkRules(folder, signal));
