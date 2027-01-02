@@ -63,7 +63,8 @@ import { openQuestion, ThreadTalk } from "./views/thread-talk.ts";
 
 const LOOK_BACK_PAGES = 20;
 const BETWEEN_ANSWERS_MS = 1_000;
-const PICTURE_MS = 10 * 60_000;
+const READ_MS = 60_000;
+const ANSWER_MS = 60_000;
 const PICTURE_COMES = () => t("The picture is on its way. You can say yes once you have seen it.");
 const LETTERS_AGAIN_MS = 60_000;
 const HIDDEN: ReadonlySet<string> = new Set(["unchanged", "dropped"]);
@@ -82,6 +83,22 @@ export interface AgentThreadHost {
 	answerLetter(letter: Letter, yes: boolean): Promise<string | undefined>;
 	correctLetter(letter: Letter, sendId: string, subject: string, text: string): Promise<string | undefined>;
 	gone(): void;
+}
+
+// WHY: the cloud's client has no limit of its own, and a press that never hears back would leave the card shut until somebody reloads.
+async function answered(act: Promise<string | undefined>): Promise<string | undefined> {
+	let end: ReturnType<typeof setTimeout> | undefined;
+	const late = new Promise<string>((done) => {
+		end = setTimeout(
+			() => done(t("No answer came within a minute. Look whether it went through before you try again.")),
+			ANSWER_MS,
+		);
+	});
+	try {
+		return await Promise.race([act, late]);
+	} finally {
+		clearTimeout(end);
+	}
 }
 
 export class AgentThread implements ThreadSource {
@@ -104,7 +121,6 @@ export class AgentThread implements ThreadSource {
 	#answeredAt = Number.NEGATIVE_INFINITY;
 	#restTimer: ReturnType<typeof setTimeout> | undefined;
 	#lookedBackFor = "";
-	readonly #pictureFrom = new Map<string, number>();
 	readonly #openedAgain = new Set<string>();
 	readonly #abort = new AbortController();
 	#letters: Letters | undefined;
@@ -113,6 +129,8 @@ export class AgentThread implements ThreadSource {
 	#lettersAt = Number.NEGATIVE_INFINITY;
 	#disposed = false;
 	#headsSeen = "";
+	readonly #began = Date.now();
+	#handInsSeen = "";
 
 	constructor(company: CompanyController, threads: Threads, threadId: string, host: AgentThreadHost) {
 		this.#company = company;
@@ -256,6 +274,9 @@ export class AgentThread implements ThreadSource {
 				this.#facts(this.#surface(item.thing.surfaceId)).hasAddress,
 		);
 		const wanted = new Set(pictured.map(previewKey));
+		const seen = JSON.stringify(this.#room.state.page?.handIns.map(({ handInId, state }) => [handInId, state]) ?? []);
+		if (seen !== this.#handInsSeen) for (const preview of this.#previews.values()) preview.lookAtOthers();
+		this.#handInsSeen = seen;
 		for (const [key, preview] of this.#previews)
 			if (!wanted.has(key) && !this.#answered.has(preview.handInId) && !this.#answering.keeps(key)) {
 				preview.dispose();
@@ -263,7 +284,7 @@ export class AgentThread implements ThreadSource {
 			}
 		for (const handIn of pictured) {
 			const key = previewKey(handIn);
-			if (this.#previews.get(key)?.mainIs(this.#surface(handIn.thing.surfaceId)?.liveHeadSha)) this.#picturing(key);
+			this.#previews.get(key)?.mainIs(this.#surface(handIn.thing.surfaceId)?.liveHeadSha);
 			if (this.#previews.has(key)) continue;
 			this.#previews.set(
 				key,
@@ -272,13 +293,7 @@ export class AgentThread implements ThreadSource {
 					void this.#opened(handIn);
 				}),
 			);
-			if (!this.#pictureFrom.has(key)) this.#picturing(key);
 		}
-	}
-
-	#picturing(key: string): void {
-		this.#pictureFrom.set(key, Date.now());
-		setTimeout(() => this.#changed(), PICTURE_MS);
 	}
 
 	#stuck(handIn: ThreadHandIn): ThreadCannotOpen | undefined {
@@ -290,7 +305,6 @@ export class AgentThread implements ThreadSource {
 		this.#openedAgain.add(handIn.handInId);
 		this.#previews.get(key)?.dispose();
 		this.#previews.delete(key);
-		this.#picturing(key);
 		this.#changed();
 	}
 
@@ -499,17 +513,31 @@ export class AgentThread implements ThreadSource {
 		];
 	}
 
-	#pictureComes(handIn: ThreadHandIn): boolean {
-		const preview = this.#previews.get(previewKey(handIn));
-		const from = this.#pictureFrom.get(previewKey(handIn)) ?? Number.NEGATIVE_INFINITY;
-		return Boolean(preview && !preview.shown && preview.building && Date.now() - from < PICTURE_MS);
+	#unread(handIn: ThreadHandIn): Pick<AskedYes, "hold" | "cannotOpen"> {
+		if (Date.now() - this.#began < READ_MS) return { hold: PICTURE_COMES() };
+		return {
+			cannotOpen: {
+				says: t("{title} could not be read, so this can not be answered yet.", { title: handIn.thing.title }),
+				again: {
+					label: t("Try again"),
+					busy: this.#busy.has("things"),
+					press: () =>
+						void this.#act("things", async () => {
+							await surfacesOf(this.#company)?.refreshSurfaces();
+							return undefined;
+						}),
+				},
+			},
+		};
 	}
 
 	#without(
 		handIn: ThreadHandIn,
 	): { readonly hold?: string; readonly nothing?: string } & Pick<AskedYes, "cannotOpen"> {
 		const surface = this.#surface(handIn.thing.surfaceId);
-		if (!surface && surfacesOf(this.#company)?.state.surfaces.length === 0) return { hold: PICTURE_COMES() };
+		if (!surface) return this.#unread(handIn);
+		if (!handIn.changeId)
+			return { hold: t("Its change is not there, so it can be neither shown nor answered. Ask for it again.") };
 		if (!this.#facts(surface).hasAddress) return { nothing: t("There is nothing to look at in this one.") };
 		const again: PressThing = {
 			label: t("Open it again"),
@@ -522,7 +550,7 @@ export class AgentThread implements ThreadSource {
 		const preview = this.#previews.get(previewKey(handIn));
 		if (preview?.shown) return {};
 		if (preview?.buildsOn) return { hold: preview.buildsOn };
-		if (!preview || this.#pictureComes(handIn)) return { hold: PICTURE_COMES() };
+		if (!preview || preview.comes) return { hold: PICTURE_COMES() };
 		return { cannotOpen: { says: t("There is no picture of this version, so there is no yes to it yet."), again } };
 	}
 
@@ -762,7 +790,7 @@ export class AgentThread implements ThreadSource {
 		this.#busy.add(key);
 		this.#problems.delete(key);
 		this.#changed();
-		const problem = await act();
+		const problem = await answered(act());
 		this.#busy.delete(key);
 		if (problem) this.#problems.set(key, problem);
 		this.#changed();

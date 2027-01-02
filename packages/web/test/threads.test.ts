@@ -1325,6 +1325,69 @@ describe("what needs a person", () => {
 		expect(text(".thread-yes-acts > p")).toContain("The picture is on its way.");
 	});
 
+	describe("waits for nothing without an end", () => {
+		const acts = () => all(".thread-yes-acts button").map((item) => item.textContent);
+		const hold = () => text(".thread-yes-acts > p");
+		const never = (() => new Promise(() => {})) as never;
+
+		it("says of a version without its change what is wrong, and never that a picture is on its way", async () => {
+			const { surfaces } = await opened(page({ handIns: [{ ...SITE, changeId: null }] }), { state: "live" });
+			expect(hold()).toBe("Its change is not there, so it can be neither shown nor answered. Ask for it again.");
+			expect(acts()).toEqual(["Yes, put it live", "Ask for a change", "No"]);
+			expect(surfaces.setPreviewSelection).not.toHaveBeenCalled();
+		});
+
+		it("lets the next card ask when the one before it never hears back", async () => {
+			const second = { ...SITE, handInId: id(620), sessionId: id(621), changeId: id(622), title: "Hours" };
+			const { surfaces } = await opened(page({ handIns: [SITE, second] }), {
+				state: "live",
+				open: { ...shownOnly, [second.sessionId]: [{ id: second.changeId, headSha: HEAD }] },
+				prepare: (fake) => fake.setPreviewSelection.mockImplementationOnce(never),
+			});
+			expect(surfaces.setPreviewSelection).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(65_000);
+			await settle();
+			expect(surfaces.setPreviewSelection.mock.calls.map(([, one]) => one.toggledChangeIds)).toEqual([
+				[SITE.changeId],
+				[second.changeId],
+			]);
+		});
+
+		it("says after a minute that the app could not be read, and reads it again", async () => {
+			const open = await opened(page({ handIns: [] }), { state: "live" });
+			const store = surfacesOf(open.controller)!;
+			const surfaces = store.state.surfaces;
+			store.store.set({ surfaces: [] });
+			await open.refresh(page({ handIns: [SITE] }));
+			expect(hold()).toBe("The picture is on its way. You can say yes once you have seen it.");
+			await vi.advanceTimersByTimeAsync(61_000);
+			expect(text(".thread-yes-note")).toBe(
+				`${SITE.thing.title} could not be read, so this can not be answered yet.`,
+			);
+			const again = vi.spyOn(store, "refreshSurfaces").mockImplementation(async () => {
+				store.store.set({ surfaces });
+			});
+			await press("Try again");
+			expect(again).toHaveBeenCalledOnce();
+			await settle();
+			expect(acts()[0]).toBe("Yes, put it live");
+		});
+
+		it("opens the card again when a press never hears back, and says so", async () => {
+			const { surfaces } = await opened(page({ handIns: [SITE] }), { state: "live" });
+			surfaces.answerShownWork.mockImplementationOnce(never);
+			await press("Yes, put it live");
+			await vi.advanceTimersByTimeAsync(59_000);
+			expect(text(".thread-yes-problem")).toBeNull();
+			await vi.advanceTimersByTimeAsync(3_000);
+			await settle();
+			expect(text(".thread-yes-problem")).toBe(
+				"No answer came within a minute. Look whether it went through before you try again.",
+			);
+			expect((all(".thread-yes-acts button")[0] as HTMLButtonElement).disabled).toBe(false);
+		});
+	});
+
 	it("lets the yes stand where there is nothing to look at, and says so", async () => {
 		await opened(page({ handIns: [SITE] }), {
 			website: { archetype: "studio", sourceKind: "folder", liveUrl: null },
@@ -1522,6 +1585,32 @@ describe("what needs a person", () => {
 				expect(surfaces.setPreviewSelection).not.toHaveBeenCalled();
 				expect(hold()).toBe("It builds on another change. Say yes to “Opening hours” first.");
 				expect(yes()!.disabled).toBe(true);
+			});
+
+			it.each([
+				["twenty seconds later", async () => void (await vi.advanceTimersByTimeAsync(20_000))],
+				[
+					"as soon as something else on the page changes",
+					async (open: Awaited<ReturnType<typeof opened>>) =>
+						open.refresh(page({ handIns: [SITE, { ...APP, state: "dropped", mayDecide: false }] })),
+				],
+			])("is shown once the other one is gone, without anybody loading the page anew: %s", async (_when, later) => {
+				const base = { state: "ready" };
+				const open = await opened(page({ handIns: [SITE] }), stands(["src/a.ts"], base));
+				expect(hold()).toContain("Say yes to “Opening hours” first.");
+				Object.assign(base, { changes: [{ id: other, status: "discarded", affectedPaths: ["src/a.ts"] }] });
+				const real = open.surfaces.getSurfaceWorkspace.getMockImplementation()!;
+				open.surfaces.getSurfaceWorkspace.mockImplementation(async (surfaceId: string) => {
+					const space = await real(surfaceId);
+					return {
+						...space,
+						activeSessions: space.activeSessions.filter((one) => one.id !== id(641)),
+					} as SurfaceWorkspace;
+				});
+				await later(open as never);
+				await settle();
+				expect(asked(open.surfaces)).toEqual([[SITE.changeId]]);
+				expect([door(), yes()!.disabled, hold()]).toEqual([true, false, null]);
 			});
 
 			it("is shown alone where the two share no file, or the other one is being put in", async () => {

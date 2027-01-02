@@ -428,4 +428,10 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"It can be seen once {titles} is finished.": "Den kan ses, når {titles} er færdig.",
 	"{titles} has to be fixed first.": "{titles} skal rettes først.",
 	"It cannot be seen yet, because of {titles}.": "Den kan ikke ses endnu på grund af {titles}.",
+	"Its change is not there, so it can be neither shown nor answered. Ask for it again.":
+		"Ændringen er der ikke, så den kan hverken vises eller besvares. Bed om den igen.",
+	"{title} could not be read, so this can not be answered yet.":
+		"{title} kunne ikke læses, så det her kan ikke besvares endnu.",
+	"No answer came within a minute. Look whether it went through before you try again.":
+		"Der kom ikke noget svar inden for et minut. Se, om det gik igennem, før du prøver igen.",
 };

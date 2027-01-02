@@ -5,6 +5,8 @@ import { SurfaceDoorStage } from "./views/surface-door.ts";
 
 const LOOK_AGAIN_MS = 4_000;
 const TURN_MS = 60_000;
+const BUILD_MS = 10 * 60_000;
+const OTHERS_MS = 20_000;
 const BUILDING: ReadonlySet<string> = new Set(["composing", "reconciling", "building"]);
 const TURNS = new WeakMap<ThreadSurfaces, Map<string, Promise<void>>>();
 
@@ -22,6 +24,7 @@ async function takeTurn(surfaces: ThreadSurfaces, surfaceId: string): Promise<()
 		before.then(() => mine),
 	);
 	await before;
+	setTimeout(leave, TURN_MS + LOOK_AGAIN_MS);
 	return leave;
 }
 
@@ -43,6 +46,7 @@ export class ThreadPreview {
 	readonly #used = new Set<string>();
 	#timer: ReturnType<typeof setTimeout> | undefined;
 	#asked = 0;
+	#from = 0;
 
 	constructor(surfaces: ThreadSurfaces, handIn: ThreadHandIn, changed: () => void) {
 		this.#surfaces = surfaces;
@@ -55,6 +59,7 @@ export class ThreadPreview {
 			onPassSent: (previewId, pass) => this.#used.add(`${previewId}:${pass}`),
 			onNeedFreshPass: (previewId, stalePass) => this.#freshPass(previewId, stalePass),
 		});
+		this.#begin();
 		void this.#show();
 	}
 
@@ -74,7 +79,20 @@ export class ThreadPreview {
 		return !this.failed && !this.buildsOn && (this.frame === undefined || BUILDING.has(this.frame.status));
 	}
 
+	get comes(): boolean {
+		return this.building && !this.shown && Date.now() - this.#from < BUILD_MS;
+	}
+
+	#begin(): void {
+		this.#from = Date.now();
+	}
+
+	lookAtOthers(): void {
+		if (this.buildsOn) void this.#show();
+	}
+
 	again(): void {
+		this.#begin();
 		this.frame = undefined;
 		this.#changed();
 		void this.#show();
@@ -85,6 +103,7 @@ export class ThreadPreview {
 		const first = this.#toldMain === undefined;
 		this.#toldMain = head;
 		if (first || !this.#main || head === this.#main) return false;
+		this.#begin();
 		this.frame = undefined;
 		void this.#show();
 		return true;
@@ -155,13 +174,17 @@ export class ThreadPreview {
 		const { signal } = this.#abort;
 		try {
 			const workspace = await this.#surfaces.getSurfaceWorkspace(thing.surfaceId, signal);
+			const before = this.buildsOn;
 			this.buildsOn = buildsOnWords(waitingBases(workspace, changeId ?? ""));
+			if (before && !this.buildsOn) this.#begin();
 			this.#read(workspace);
 		} catch {
-			return signal.aborted;
+			if (signal.aborted) return true;
 		}
-		if (this.buildsOn) this.#changed();
-		return this.buildsOn !== "";
+		if (!this.buildsOn) return false;
+		this.#changed();
+		this.#timer = setTimeout(() => void this.#show(), OTHERS_MS);
+		return true;
 	}
 
 	#pause(): Promise<boolean> {
