@@ -2199,19 +2199,22 @@ async fn wake_and_record(
     traceparent: Option<String>,
 ) -> Result<String, String> {
     let dep_id = req.deployment_id.clone();
-    let addr = state.waker.wake_with_trace(req, traceparent).await?;
-    state.routes.update(|table| {
-        table.set_upstream_override(dep_id.clone(), Some(addr.clone()));
-    });
-    if let Some(ref db_url) = state.database_url {
-        let url = db_url.clone();
-        let slot = Arc::clone(&state.db_slot);
-        let persisted = Some(addr.clone());
-        tokio::spawn(async move {
-            persist_upstream_to_db(&url, &slot, &dep_id, &persisted).await;
+    let known = || state.routes.load().current_upstream(&dep_id);
+    let recorder = Arc::clone(state);
+    let recorded_id = dep_id.clone();
+    let record = move |addr: &str| {
+        recorder.routes.update(|table| {
+            table.set_upstream_override(recorded_id.clone(), Some(addr.to_string()));
         });
-    }
-    Ok(addr)
+        if let Some(url) = recorder.database_url.clone() {
+            let slot = Arc::clone(&recorder.db_slot);
+            let persisted = Some(addr.to_string());
+            tokio::spawn(async move {
+                persist_upstream_to_db(&url, &slot, &recorded_id, &persisted).await;
+            });
+        }
+    };
+    state.waker.wake_unless_known(req, traceparent, known, record).await
 }
 
 async fn handle_preview_enter(
