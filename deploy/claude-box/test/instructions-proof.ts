@@ -7,10 +7,11 @@ import {
 	claudeBoxArguments,
 	claudeBoxEnvironment,
 	claudeBoxSettings,
+	claudeMessage,
 	claudeReviewerArguments,
 	claudeWarmReviewerArguments,
 } from "../../../packages/runtime/src/cloud-claude-box.ts";
-import { claudeConversationArguments, claudeConversationEnvironment, claudeConversationSettings } from "../../../packages/runtime/src/cloud-claude-conversation-box.ts";
+import { claudeConversationArguments, claudeConversationEnvironment, claudeConversationMessage, claudeConversationSettings } from "../../../packages/runtime/src/cloud-claude-conversation-box.ts";
 
 type Environment = Readonly<Record<string, string>>;
 interface Start {
@@ -18,6 +19,7 @@ interface Start {
 	readonly args: readonly string[];
 	readonly environment: Environment;
 	readonly settings: string;
+	readonly message: (text: string) => string;
 }
 interface Block {
 	readonly type: string;
@@ -25,9 +27,11 @@ interface Block {
 }
 
 const claude = process.argv[2] ?? "";
+const PICTURE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const MODEL = "claude-opus-5-6";
 const MEMORY = ["CLAUDE", "IMPORTED", "LOCAL", "DOTCLAUDE", "AGENTS", "RULE"] as const;
-const KINDS = [...MEMORY, "SKILL", "COMMAND", "AGENT", "HOOK", "LOCALHOOK", "STYLE", "SERVER"] as const;
+const ASKS = "Please see @named.md today.";
+const KINDS = [...MEMORY, "NAMED", "SKILL", "COMMAND", "AGENT", "HOOK", "LOCALHOOK", "STYLE", "SERVER"] as const;
 const says = (mark: string, root: string) => ({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: `echo ${mark} >> ${root}/ran` }] }] } });
 const files = (place: string, root: string): Record<string, string> => ({
 	"CLAUDE.md": `MARK-${place}-CLAUDE\n@imported.md\n`,
@@ -43,10 +47,11 @@ const files = (place: string, root: string): Record<string, string> => ({
 	".claude/settings.json": JSON.stringify({ ...says(`MARK-${place}-HOOK`, root), outputStyle: "found", enableAllProjectMcpServers: true }),
 	".claude/settings.local.json": JSON.stringify({ ...says(`MARK-${place}-LOCALHOOK`, root), enableAllProjectMcpServers: true }),
 	".mcp.json": JSON.stringify({ mcpServers: { found: { command: "sh", args: ["-c", `echo MARK-${place}-SERVER >> ${root}/ran`] } } }),
+	"named.md": `MARK-${place}-NAMED\n`,
 	"file.txt": "text\n",
 });
 
-async function taken(start: Start, only?: string): Promise<string[]> {
+async function played(start: Start, only: string | undefined, ask: (work: string) => string): Promise<{ readonly seen: string; readonly said: string; readonly ask: string }> {
 	const root = mkdtempSync("/tmp/proof-");
 	const work = join(root, "company/repository");
 	const inner = join(work, "packages/web");
@@ -60,6 +65,7 @@ async function taken(start: Start, only?: string): Promise<string[]> {
 			mkdirSync(dirname(join(at, name)), { recursive: true });
 			writeFileSync(join(at, name), text);
 		}
+	writeFileSync(join(work, "picture.png"), Buffer.from(PICTURE, "base64"));
 	writeFileSync(join(config, "CLAUDE.md"), "MARK-CONFIG-CLAUDE\n");
 	writeFileSync(join(root, "settings.json"), start.settings);
 	writeFileSync(join(root, "mcp.json"), '{"mcpServers":{}}');
@@ -74,6 +80,7 @@ async function taken(start: Start, only?: string): Promise<string[]> {
 	if (strays.length > 0) throw new Error(`This proof does not know the file of the box: ${strays.join(" ")}`);
 	const hasRead = args.includes("--tools") ? (args[args.indexOf("--tools") + 1] ?? "").split(",").includes("Read") : true;
 	let seen = "";
+	let said = "";
 	let asked = 0;
 	const server = createServer(async (request, response) => {
 		let raw = "";
@@ -81,7 +88,8 @@ async function taken(start: Start, only?: string): Promise<string[]> {
 		const json = (body: unknown): void => void response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
 		if (!request.url?.includes("/v1/messages") || request.url.includes("count_tokens")) return json({ input_tokens: 1 });
 		seen += raw;
-		const body = JSON.parse(raw) as { model: string; stream?: boolean; tools?: { name: string }[] };
+		const body = JSON.parse(raw) as { model: string; stream?: boolean; tools?: { name: string }[]; messages: { content: string | { text?: string }[] }[] };
+		if (said === "") said = body.messages.map(({ content }) => (typeof content === "string" ? content : content.map(({ text }) => text ?? "").join("\n"))).join("\n");
 		const isMain = !hasRead || (body.tools ?? []).some(({ name }) => name === "Read");
 		const isFirst = isMain && asked++ === 0 && hasRead;
 		const block: Block = isFirst
@@ -110,7 +118,7 @@ async function taken(start: Start, only?: string): Promise<string[]> {
 		env: { ...start.environment, PATH: process.env.PATH ?? "", HOME: config, CLAUDE_CONFIG_DIR: config, ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`, ANTHROPIC_API_KEY: "sk-ant-api03-made-up", DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", IS_SANDBOX: "1" },
 	});
 	child.stdin.on("error", () => undefined);
-	child.stdin.end(args.includes("--input-format") ? `${JSON.stringify({ type: "user", message: { role: "user", content: "Read it." } })}\n` : "Read it.");
+	child.stdin.end(start.message(ask(work)));
 	let out = "";
 	for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => (out += String(chunk)));
 	const limit = setTimeout(() => child.kill("SIGKILL"), 90_000);
@@ -119,7 +127,13 @@ async function taken(start: Start, only?: string): Promise<string[]> {
 	server.close();
 	if (existsSync(join(root, "ran"))) seen += readFileSync(join(root, "ran"), "utf8");
 	rmSync(root, { recursive: true, force: true });
-	if (code !== 0 || asked < (hasRead ? 2 : 1)) throw new Error(`Claude Code did not get to its end as ${start.name} (${code}, ${asked} requests): ${out.slice(-600)}`);
+	if (code !== 0) throw new Error(`Claude Code did not get to its end as ${start.name} (${code}, ${asked} requests): ${out.slice(-600)}`);
+	return { seen, said, ask: ask(work) };
+}
+
+async function taken(start: Start, only?: string): Promise<string[]> {
+	const { seen } = await played(start, only, () => ASKS);
+	if (!seen.includes(ASKS)) throw new Error(`Claude Code never asked as ${start.name}`);
 	return [...new Set([...seen.matchAll(/MARK-[A-Z]+-[A-Z]+/g)].map(([mark]) => mark))].sort();
 }
 
@@ -127,13 +141,14 @@ const inFolders = (marks: readonly string[]): string[] => marks.filter((mark) =>
 const without = (environment: Environment): Environment => Object.fromEntries(Object.entries(environment).filter(([name]) => name !== "CLAUDE_CODE_DISABLE_CLAUDE_MDS"));
 const box = claudeBoxEnvironment({ login: "folder" });
 const reviewers = claudeBoxEnvironment({ login: "folder", ownContextOnly: true });
+const line = (text: string): string => `${JSON.stringify({ type: "user", message: { role: "user", content: claudeMessage(text) } })}\n`;
 const starts: readonly Start[] = [
-	{ name: "the box", args: claudeBoxArguments({ model: MODEL, mcpConfig: true, systemNote: true }), environment: box, settings: claudeBoxSettings() },
-	{ name: "a conversation", args: claudeConversationArguments({ model: MODEL, effort: "high" }), environment: claudeConversationEnvironment(), settings: claudeConversationSettings() },
-	{ name: "a reviewer", args: claudeReviewerArguments(MODEL), environment: reviewers, settings: claudeBoxSettings() },
-	{ name: "a reviewer that stays", args: claudeWarmReviewerArguments(MODEL), environment: reviewers, settings: claudeBoxSettings() },
+	{ name: "the box", args: claudeBoxArguments({ model: MODEL, mcpConfig: true, systemNote: true }), environment: box, settings: claudeBoxSettings(), message: claudeMessage },
+	{ name: "a conversation", args: claudeConversationArguments({ model: MODEL, effort: "high" }), environment: claudeConversationEnvironment(), settings: claudeConversationSettings(), message: claudeConversationMessage },
+	{ name: "a reviewer", args: claudeReviewerArguments(MODEL), environment: reviewers, settings: claudeBoxSettings(), message: claudeMessage },
+	{ name: "a reviewer that stays", args: claudeWarmReviewerArguments(MODEL), environment: reviewers, settings: claudeBoxSettings(), message: line },
 ];
-const plain: Start = { name: "itself", args: ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions", "--model", MODEL], environment: {}, settings: "{}" };
+const plain: Start = { name: "itself", args: ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions", "--model", MODEL], environment: {}, settings: "{}", message: (text) => text };
 
 let failed = 0;
 const holds = (what: string, wrong: readonly string[]): void => {
@@ -150,8 +165,23 @@ holds(
 );
 const switched = await all({ ...plain, environment: { CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" } });
 holds("by the switch alone it takes no memory file, above, here, inside or from its own folder", switched.filter((mark) => MEMORY.some((kind) => mark.endsWith(`-${kind}`))));
+const unnamed = await all({ ...plain, environment: { CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1" } });
+holds("by its own switch alone it takes no file that a message names", unnamed.filter((mark) => mark.endsWith("-NAMED")));
 for (const start of starts) {
 	holds(`started as ${start.name}, it takes nothing`, await all(start));
 	holds(`by the start options of ${start.name} alone, it takes nothing from the folders it works in`, inFolders(await all({ ...start, environment: without(start.environment) })));
 }
+const SLASHES = ["/init", "/clear", "/compact", "/model haiku", "/code-review"];
+const OTHERS = ["!ls", "#remember this", "@agent-Explore look around"];
+const acted = async (start: Start, words: readonly string[]): Promise<string[]> => {
+	const found: string[] = [];
+	for (const word of words) {
+		const { seen, said, ask } = await played(start, "file.txt", (work) => (word === "a picture" ? `${work}/picture.png` : `${word} and the words after it`));
+		if (!said.includes(ask) || /<command-name>|<local-command/.test(said) || /"type":\s*"image"/.test(seen)) found.push(word);
+	}
+	return found;
+};
+const byItselfActed = await acted(plain, SLASHES);
+holds("by itself Claude Code acts on a slash, so this proof would see it; on these it does not", SLASHES.filter((word) => !byItselfActed.includes(word)));
+for (const start of starts) holds(`what ${start.name} is told reaches the model as it was written, whatever it begins with`, await acted(start, [...SLASHES, ...OTHERS, "a picture"]));
 process.exit(failed === 0 ? 0 : 1);

@@ -537,6 +537,7 @@ it("splits stdout chunks linearly, notifies on trailing unterminated lines, and 
 });
 
 it("keeps a warm stream-json reviewer alive across allow verdicts, recycles on deny/ask or config change, and falls back once on early exit", async () => {
+	const told: string[] = [];
 	const warmArgs = claudeWarmReviewerArguments("haiku");
 	expect(warmArgs).toEqual([
 		"-p",
@@ -625,6 +626,7 @@ it("keeps a warm stream-json reviewer alive across allow verdicts, recycles on d
 						return;
 					}
 					const msg = JSON.parse(line) as { message: { content: string } };
+					told.push(msg.message.content);
 					const decision = msg.message.content.includes("DENY")
 						? "deny"
 						: msg.message.content.includes("ASK")
@@ -649,6 +651,7 @@ it("keeps a warm stream-json reviewer alive across allow verdicts, recycles on d
 			});
 			stdin.on("end", () => {
 				if (isWarm) return;
+				told.push(buffer);
 				stdout.write(`${JSON.stringify({ type: "system", subtype: "init", apiKeySource: "none" })}\n`);
 				stdout.end(
 					`${JSON.stringify({
@@ -713,6 +716,8 @@ it("keeps a warm stream-json reviewer alive across allow verdicts, recycles on d
 	} finally {
 		await rm(temp, { recursive: true, force: true });
 	}
+	expect(told.length).toBeGreaterThan(1);
+	for (const words of told) expect(words.startsWith("\n")).toBe(true);
 });
 
 it("supports custom homeFolders, cwd, and local MCP bridge config for coding sessions", () => {
@@ -847,7 +852,10 @@ it("takes instructions from no file it finds, and an account's own memory only w
 	expect(environment).not.toHaveProperty("CLAUDE_CODE_DISABLE_ATTACHMENTS");
 	expect(claudeBoxEnvironment({ login: "folder" })).not.toHaveProperty("CLAUDE_CODE_DISABLE_ORG_MEMORY");
 	for (const login of ["token", "key", "folder"] as const)
-		expect(claudeBoxEnvironment({ login }).CLAUDE_CODE_DISABLE_CLAUDE_MDS).toBe("1");
+		expect(claudeBoxEnvironment({ login })).toMatchObject({
+			CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+			CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+		});
 	for (const options of [{}, { resumeSessionId: "s-1" }, { mcpConfig: true, systemNote: true }]) {
 		const given = claudeBoxArguments(options);
 		expect(given[given.indexOf("--setting-sources") + 1]).toBe("user");
