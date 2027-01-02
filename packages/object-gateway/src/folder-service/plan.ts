@@ -219,6 +219,7 @@ export function planBoundary(
 	view: PendingView,
 	staged: (node: PendingFile, path: string) => FileRef | undefined,
 	check?: SecretCheck,
+	opened: (path: string) => boolean = () => false,
 ): BoundaryPlan {
 	const keep = new Set<string>();
 	const waiting: { path: string; reason: string }[] = [];
@@ -373,7 +374,7 @@ export function planBoundary(
 	const sortedCreates = [...creates].sort((a, b) => a.path.length - b.path.length);
 	const candidateCreateKeys = new Set<string>();
 	for (const create of sortedCreates) {
-		if (gitObjectPath(create.path)) continue;
+		if (gitObjectPath(create.path) || opened(create.path)) continue;
 		if (!view.codeHost && gitPlace(create.path).kind === "git") continue;
 		candidateCreateKeys.add(keyOf(create.path));
 	}

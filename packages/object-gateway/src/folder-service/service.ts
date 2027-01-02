@@ -173,6 +173,9 @@ const MAX_BOUNDARY_BATCHES = 100;
 // WHY: the database gives one commit 8 s and a unit costs it 2-4 ms, more as the change set grows: 770 units ran past it
 // on node 1 (1 Dec 2026), 200 take under half a second on an idle test database.
 const COMMIT_BATCH_UNITS = 200;
+const MAX_OPENED_LEVELS = 32;
+const OPENING_MS = 10_000;
+const OPENED_LATER = "its folder is opened further at the next save";
 const MIN_COMMIT_BATCH_UNITS = 10;
 // WHY: the executor's control client gives a boundary 20 s (coding-folder-control.ts): the answer leaves before that,
 // with a view still saving named so, and that view's save goes on.
@@ -389,6 +392,21 @@ function reasonOf(reason: string, problem: CommitOutcome["problem"]): string {
 	return problem ? `${reason}: ${problem.code} (${problem.message})` : reason;
 }
 
+function within(path: string, folder: string): boolean {
+	return path === folder || path.startsWith(`${folder}/`);
+}
+
+// WHY: what is left out was refused at this save already. Kept like any unit that was not saved, it goes again at the next.
+function onlyWithin(plan: BoundaryPlan, folders: readonly string[]): BoundaryPlan {
+	const units: PlannedUnit[] = [];
+	const keep = new Set(plan.keep);
+	for (const planned of plan.units)
+		if (planned.unit.op === "delete" || planned.paths.some((path) => folders.some((folder) => within(path, folder))))
+			units.push(planned);
+		else for (const path of planned.paths) keep.add(path);
+	return { ...plan, units, keep };
+}
+
 interface ReadLog {
 	taken: number;
 	released: number;
@@ -534,6 +552,8 @@ class View {
 	askingFinal = false;
 	asked: { readonly pending: string; readonly step: Promise<Report> } | undefined;
 	batchUnits: number | undefined;
+	readonly refusedFolders = new Map<string, "opened" | "whole">();
+	opening: string[] = [];
 	unsettled: Settlement | undefined;
 	readonly published = new Map<string, { readonly made: string; readonly live: string }[]>();
 	readonly publishedByLive = new Map<string, Set<string>>();
@@ -3732,7 +3752,7 @@ export class FolderService {
 				// WHY: a change set that committed answers its key again at once, so one cancelled for its time never did.
 				const stopped = this.#tooSlow(view, earlier.plan, earlier.units.length);
 				if (stopped) return stopped;
-				return await this.#planned(view, pending, final, last, unasked, deadline);
+				return await this.#opening(view, pending, final, last, unasked, deadline);
 			}
 			const answer = asked;
 			if (earlier.final && answer.commitId) return await this.#closedBy(view, earlier.plan, answer, []);
@@ -3762,8 +3782,57 @@ export class FolderService {
 				this.#notice(view, unasked, { ...committed(answer), paths: settled });
 			}
 		}
-		const report = await this.#planned(view, pending, final, last, unasked, deadline);
+		const report = await this.#opening(view, pending, final, last, unasked, deadline);
 		return settled.length === 0 ? report : { ...report, paths: [...settled, ...report.paths] };
+	}
+
+	// WHY: the core takes or refuses a new folder as one, for one file in it, and does not say which. Made empty, with each
+	// folder in it as one again, only the one with that file is refused once more.
+	async #opening(
+		view: View,
+		pending: PendingView,
+		final: boolean,
+		last: boolean,
+		unasked: boolean,
+		deadline: number | undefined,
+	): Promise<Report> {
+		view.opening = [];
+		let report = await this.#planned(view, pending, final, last, unasked, deadline);
+		const until = performance.now() + OPENING_MS;
+		for (let level = 0; level < MAX_OPENED_LEVELS && performance.now() < until; level++) {
+			if (!view.opening.length || final || view.closed || view.unsettled || view.unanswered) return report;
+			const opened = view.opening;
+			view.opening = [];
+			const next = await this.#planned(view, pending, final, last, unasked, deadline, opened);
+			const again = new Set(next.paths.map((entry) => entry.path));
+			report = {
+				...next,
+				commitId: next.commitId || report.commitId,
+				seq: next.seq ?? report.seq,
+				paths: [...report.paths.filter((entry) => !again.has(entry.path)), ...next.paths],
+			};
+		}
+		const later = view.opening;
+		return {
+			...report,
+			paths: report.paths.map((entry) =>
+				entry.outcome === "denied" && later.some((folder) => within(entry.path, folder))
+					? { ...entry, outcome: "not_applied", reason: OPENED_LATER }
+					: entry,
+			),
+		};
+	}
+
+	#refusedFolders(view: View, units: readonly CommitUnit[], answer: CommitAnswer): void {
+		for (const [i, unit] of units.entries()) {
+			if (answer.units[i]?.outcome !== "denied") continue;
+			if (unit.op === "new_folder" && !view.refusedFolders.has(unit.path)) {
+				view.refusedFolders.set(unit.path, "opened");
+				view.opening.push(unit.path);
+			}
+			// WHY: refused empty too, it is the folder itself. Sent as one again it costs every later save one unit.
+			if (unit.op === "mkdir" && view.refusedFolders.has(unit.path)) view.refusedFolders.set(unit.path, "whole");
+		}
 	}
 
 	async #planned(
@@ -3773,6 +3842,7 @@ export class FolderService {
 		last: boolean,
 		unasked: boolean,
 		deadline = this.#checkDeadline(),
+		opened?: readonly string[],
 	): Promise<Report> {
 		const entries: ReportEntry[] = [];
 		const secrets = this.#secretsOf(view);
@@ -3782,7 +3852,15 @@ export class FolderService {
 		}
 		const waitMs = Math.max(0, deadline - performance.now());
 		await this.#stageAll(view, secrets, secrets ? { waitMs } : {});
-		const plan = planBoundary(pending, (node, path) => this.#stagedFor(node, secrets, path), this.#checkOf(secrets));
+		for (const path of view.refusedFolders.keys())
+			if (pending.nodes().get(path)?.kind !== "folder") view.refusedFolders.delete(path);
+		const whole = planBoundary(
+			pending,
+			(node, path) => this.#stagedFor(node, secrets, path),
+			this.#checkOf(secrets),
+			(path) => view.refusedFolders.get(path) === "opened",
+		);
+		const plan = opened ? onlyWithin(whole, opened) : whole;
 		const credited = view.credit.credits(plan.units, pending);
 		view.credit.prune(pending);
 		appendAll(entries, waitingOf(plan));
@@ -4580,7 +4658,9 @@ export class FolderService {
 		const as: CommitActor = final && actor.kind === "view" ? { ...actor, final: true } : actor;
 		for (let attempt = 0; attempt < 3; attempt++) {
 			try {
-				return await this.#core.commit(view.environmentId, as, key, units);
+				const answer = await this.#core.commit(view.environmentId, as, key, units);
+				this.#refusedFolders(view, units, answer);
+				return answer;
 			} catch (error) {
 				// WHY: the database rolled the whole commit back for its time limit, and asked again the same it runs as long.
 				if (error instanceof ObjectStatementTimeout) {
