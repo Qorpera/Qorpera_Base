@@ -371,7 +371,8 @@ server name check.
   - The node observer passes it on as `rulesApplied` in its report: an object from company id to the version the rules
     reader got with the rules, or null beside a company that is open or whose first rules are not applied yet. Every
     company with a machine on the host is named, asleep or awake. One that is not named has no machine there, and its
-    first one gets no network before its rules are applied. Where applying fails, the company keeps its old version.
+    first one gets no network before its rules are applied. Where the database knows a machine of it there, not being
+    named counts as not applied. Where applying fails, the company keeps its old version.
   - Missing or null as a whole: this exit applies no rules, or cannot say which. So is it with more than 500
     companies. A value the database cannot read counts as null and never costs the host its report.
   - The exit writes it in a file of its own, never as a new key in `health.json`: an observer from before refuses a

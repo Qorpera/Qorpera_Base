@@ -2,7 +2,7 @@ set local lock_timeout = '3s';
 
 alter table public.qorpera_runtime_node_agent_exit add column rules_applied jsonb;
 comment on column public.qorpera_runtime_node_agent_exit.rules_applied is
-	'Each company with a machine on this host, and the version of its network rules (QorperaOS/rules/network.toml) the exit has applied; null beside a company: none yet. A company that is not named has no machine here, and its first one gets no network before its rules are applied. Null as a whole: the exit applies no rules, or does not say which.';
+	'Each company with a machine on this host, and the version of its network rules (QorperaOS/rules/network.toml) the exit has applied; null beside a company: none yet. A company that is not named has no machine here, and its first one gets no network before its rules are applied; where the database knows a machine of it here, that counts as none yet. Null as a whole: the exit applies no rules, or does not say which.';
 
 create function public.qorpera_agent_exit_rules_applied(p_value jsonb)
 returns jsonb language sql immutable set search_path = '' as $$
@@ -42,11 +42,12 @@ begin
 	select rules.* into v_rules from public.qorpera_company_network_rules as rules where rules.profile_id = p_profile_id order by rules.updated_at desc, rules.environment_id limit 1;
 	-- WHY: a machine asleep on a host that is switched off wakes there, so that host counts for its company. Each comparison is of two times of one clock.
 	select coalesce(bool_and(coalesce(report.healthy and report.rules_applied is not null and report.received_at > v_now - interval '60 seconds' and report.checked_at > report.observed_at - interval '60 seconds', false)), false),
-			coalesce(bool_and(coalesce(not report.rules_applied ? p_profile_id::text or report.rules_applied ->> p_profile_id::text = v_rules.folder_path_version::text, false)), false)
+			coalesce(bool_and(coalesce(case when report.rules_applied ? p_profile_id::text then report.rules_applied ->> p_profile_id::text = v_rules.folder_path_version::text else not machines.here end, false)), false)
 		into v_hosts, v_same
 	from public.qorpera_runtime_nodes as node left join public.qorpera_runtime_node_agent_exit as report on report.node_id = node.id
-	where node.enabled or exists (select 1 from public.qorpera_runtime_node_demands as demand join public.qorpera_runtime_machine_allocations as machine on machine.id = demand.allocation_id
-		where demand.node_id = node.id and demand.reserved_at is not null and demand.released_at is null and demand.provider_kind in ('office', 'coding', 'machine') and machine.profile_id = p_profile_id);
+	cross join lateral (select exists (select 1 from public.qorpera_runtime_node_demands as demand join public.qorpera_runtime_machine_allocations as machine on machine.id = demand.allocation_id
+		where demand.node_id = node.id and demand.reserved_at is not null and demand.released_at is null and demand.provider_kind in ('office', 'coding', 'machine') and machine.profile_id = p_profile_id) as here) as machines
+	where node.enabled or machines.here;
 	v_held := v_hosts and v_same and v_rules.folder_path_version is not null;
 	return jsonb_build_object('schema', 'qorpera.network-rules-state/v1', 'version', v_rules.folder_path_version, 'hosts', v_hosts, 'held', v_held,
 		'soon', coalesce(v_hosts and not v_held and v_rules.updated_at > v_now - interval '60 seconds', false));
