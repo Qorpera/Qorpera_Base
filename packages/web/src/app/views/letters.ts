@@ -56,7 +56,7 @@ interface Row {
 }
 
 function settling(letter: Letter, elsewhere: string | undefined, said: (words: string) => void, settled: () => void) {
-	const says = h("p", { role: "status" });
+	const says = h("p", { role: "status", tabIndex: -1 });
 	const acts = h("div", { class: "letter-acts" });
 	const box = h("div", { class: "letter-answers" }, says, acts);
 	const fields = () =>
@@ -225,11 +225,16 @@ function answerPresses(
 		acts.replaceWith(el);
 		words.focus();
 	};
+	const yes = button(
+		t("Yes, send it"),
+		() => void settle(() => answer(letter, true), t("You said yes. It is sent now.")),
+		{ primary: true, small: true },
+	);
+	yes.addEventListener("keydown", (event) => {
+		if (event.repeat) event.preventDefault();
+	});
 	acts.append(
-		button(t("Yes, send it"), () => void settle(() => answer(letter, true), t("You said yes. It is sent now.")), {
-			primary: true,
-			small: true,
-		}),
+		yes,
 		...(correct && letter.mayCorrect ? [button(t("Change it first"), form, { small: true })] : []),
 		button(t("No"), () => (letter.threadId ? refuse() : void no()), { small: true }),
 	);
@@ -367,7 +372,7 @@ export class LetterList {
 	#settled(letterId: string): void {
 		this.#again();
 		if (document.activeElement === document.body)
-			this.#rows.get(letterId)?.el.querySelector<HTMLElement>(".letter-acts button")?.focus({ preventScroll: true });
+			this.#rows.get(letterId)?.el.querySelector<HTMLElement>(".letter-answers > [role=status]")?.focus();
 	}
 
 	open(letterId: string): boolean {

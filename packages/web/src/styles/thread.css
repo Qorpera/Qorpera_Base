@@ -126,6 +126,7 @@
 .letter-text { max-width: 62ch; white-space: pre-wrap; font-size: 13.5px; line-height: 20px; overflow-wrap: anywhere; }
 .letter-answers { display: grid; gap: 7px; }
 .letter-answers > p:empty { display: none; }
+.letter-answers > p:focus { outline: none; }
 .letter-acts { display: flex; flex-wrap: wrap; gap: 7px; }
 .letter-answers p { color: var(--text-muted); font-size: 13px; line-height: 18px; }
 .thread-settings-end { display: grid; justify-items: start; gap: 7px; margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--border); }

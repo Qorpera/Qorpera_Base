@@ -307,7 +307,14 @@ describe("the letters", () => {
 		expect(document.querySelector(".letter-answers [role=status]")!.nextElementSibling?.className).toBe(
 			"letter-acts",
 		);
-		expect(document.activeElement?.textContent).toBe("Yes, send it");
+		expect(document.activeElement).toBe(document.querySelector(".letter-answers [role=status]"));
+		const yes = all(".letter-answers button")[0]!;
+		const key = (repeat: boolean) => {
+			const event = new KeyboardEvent("keydown", { key: "Enter", repeat, bubbles: true, cancelable: true });
+			yes.dispatchEvent(event);
+			return event.defaultPrevented;
+		};
+		expect([key(true), key(false)]).toEqual([true, false]);
 		expect(all(".letter-answers button").some((item) => (item as HTMLButtonElement).disabled)).toBe(false);
 		await press("Yes, send it");
 		expect(host.answer).toHaveBeenCalledTimes(2);
