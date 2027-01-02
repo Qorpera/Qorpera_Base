@@ -488,6 +488,47 @@ export interface ThreadShut extends ThreadCannotOpen {
 	readonly title: string;
 }
 
+export const THREAD_HEARD_OUTSIDE = ["letters", "web", "entries", "network"] as const;
+export type ThreadHeardOutside = (typeof THREAD_HEARD_OUTSIDE)[number];
+
+export const BY_ITSELF_PARTS = ["facts", "reader", "trial"] as const;
+export type ByItselfPart = (typeof BY_ITSELF_PARTS)[number];
+
+export interface ByItselfAsked {
+	readonly verdictId: string;
+	readonly profileId: string;
+	readonly surfaceId: string;
+	readonly repositoryKey: string;
+	readonly repositorySubpath: string | null;
+	readonly changeId: string;
+	readonly headSha: string;
+	readonly parentSha: string;
+	readonly claims?: string;
+	readonly shownWhen?: string;
+}
+
+export interface ByItselfAnswer {
+	readonly says: "nothing_found" | "waits";
+	readonly why: readonly string[];
+	readonly saw?: string;
+	readonly by: string;
+}
+
+export interface ByItselfSwitch {
+	readonly on: boolean;
+	readonly offWhy: "member" | "taken_back" | "failed_look" | null;
+	readonly since: string | null;
+}
+
+export interface ByItselfSwitches {
+	readonly schema: "qorpera.by-itself/v1";
+	readonly offered: boolean;
+	readonly real: boolean;
+	readonly mayTurnOn: boolean;
+	readonly company: ByItselfSwitch | null;
+	readonly things: readonly (ByItselfSwitch & { readonly surfaceId: string })[];
+}
+
 export const THREAD_TAKE_BACK_STATES = [
 	"asked",
 	"publishing",
@@ -682,6 +723,11 @@ export interface ThreadCalls {
 		{ readonly p_binding: ThreadRunBinding; readonly p_found: ThreadFoundFalse },
 		{ readonly recorded: true } | ThreadRefused
 	>;
+	readonly qorpera_thread_heard: ThreadCall<
+		"turn",
+		{ readonly p_binding: ThreadRunBinding; readonly p_what: ThreadHeardOutside },
+		{ readonly recorded: true }
+	>;
 	readonly qorpera_thread_leaves: ThreadCall<
 		"turn",
 		{ readonly p_binding: ThreadRunBinding; readonly p_heard_to: number; readonly p_leaves: ThreadLeaves },
@@ -774,6 +820,7 @@ export const THREAD_CALLS = {
 	},
 	qorpera_thread_hands_in: { by: "turn", args: { p_binding: "required", p_hand_in: "required" } },
 	qorpera_thread_found_false: { by: "turn", args: { p_binding: "required", p_found: "required" } },
+	qorpera_thread_heard: { by: "turn", args: { p_binding: "required", p_what: "required" } },
 	qorpera_thread_leaves: { by: "turn", args: { p_binding: "required", p_heard_to: "required", p_leaves: "required" } },
 	qorpera_company_threads: { by: "turn", args: { p_binding: "required", p_request: "required" } },
 	qorpera_read_threads: { by: "web", args: { p_profile_id: "required" } },
@@ -908,6 +955,8 @@ export const THREAD_PROMISES = {
 		"Where that clashes, or work lies there uncommitted, nothing is moved either. In each of these cases stillHolds says to the agent what is still inside and how to get it out.",
 		"whyCode names the reason a thread stands for, so that a page never decides by the sentence in nowWhy. A thread that gives its goal back needs whoever pays for it, and nobody else.",
 		"waits on a thread names each hand-in that waits for a yes, how many things lie before its last one, and since when.",
+		"What a thread handed in may one day go live without a person's yes. Today nothing does: qorpera_by_itself_is_real answers false, and the guard on the change lets nothing through without a yes. For a company Qorpera has named, each commit that waits for a yes gets a verdict that only watches. Three parts speak, each once and about exactly that commit: facts, what the platform finds in the change itself; reader, somebody who did not make it and reads the code; trial, a stranger who tried what would go live. Each says nothing_found, or waits with its reasons as short codes; all three are asked even when one has said waits, and a part that does not answer three times waits. The judge of the facts is given no word of the maker, the other two only what is claimed. Nobody in the company is shown the verdict, and the thread hears nothing of it.",
+		"qorpera_thread_heard is said by the program that runs the thread, never by the thread, as soon as words from outside the company reach it: letters, web, entries that visitors wrote, or network for anything its machine fetched. It stays for good, and one marked thread marks all of its company, because each is given the others' last words.",
 		"cannotOpen on a thread names each hand-in that nobody can open now, with the same kind as on the hand-in. Nobody can say yes to it, so it is neither in waits nor in needsYou. The kind says whose it is: does_not_start is the agent's own work, no_hours the company's computer hours, no_machine, our_upload and our_server the platform's, and unknown nobody knows. A thread that only waits for such a piece rests with the whyCode cannot_open. One that stands after three versions that do not start is back with the whyCode back_not_starting, and needsYou counts it for the member whose word it waits for.",
 		"A yes moves the goal once, whether it comes before or after the round of that hand-in is counted. Until what was approved is in, a round that moves nothing is not held against the thread: it rests as if it waited for a yes, with the whyCode on_its_way where nothing else waits, and goes on as soon as the work is in or has come back.",
 		"Refused work, dropped or undone, is found by history, and found again after a rebase, a new message, a cherry-pick, an amend and an interactive squash; with new work mixed into it, it is only reported. A hand-in that still holds it is answered refused, in the same words. What has landed is never a reason to refuse.",

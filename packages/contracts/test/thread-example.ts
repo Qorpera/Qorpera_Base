@@ -326,6 +326,7 @@ export const threadExample = {
 		},
 		answer: { handInId: siteHandIn, revises: false },
 	},
+	qorpera_thread_heard: { args: { p_binding: binding, p_what: "web" }, answer: { recorded: true } },
 	qorpera_thread_found_false: {
 		args: {
 			p_binding: binding,
