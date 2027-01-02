@@ -316,6 +316,21 @@ const entry: ThreadEntry = {
 	found: null,
 };
 
+const letterEntry: ThreadEntry = {
+	...entry,
+	seq: 17,
+	at: at(33),
+	says: 'No to your letter to kim@example.invalid, "Wednesday". It does not go ahead. Do not ask for the same again.\n\nWe have called them.',
+	handInId: null,
+	letter: {
+		kind: "no",
+		letterId: id(21),
+		to: ["kim@example.invalid"],
+		subject: "Wednesday",
+		word: "We have called them.",
+	},
+};
+
 const standingWord: StandingWord = {
 	wordId: id(20),
 	says: "We do not repair children's bikes any more.",
@@ -576,6 +591,7 @@ export const threadExample = {
 						looked: null,
 					},
 				},
+				letterEntry,
 			],
 			before: 11,
 			heardTo: 13,
