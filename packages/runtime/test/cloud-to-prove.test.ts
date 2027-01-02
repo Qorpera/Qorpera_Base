@@ -2,7 +2,7 @@ import type { JsonValue } from "@qorpera/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { cloudActionEffect } from "../src/cloud-action-review.ts";
 import { CloudControlRpcRefused } from "../src/cloud-control-errors.ts";
-import { withFoundFalse } from "../src/cloud-found-false.ts";
+import { findingBrief, quotedOnOneLine, withFoundFalse } from "../src/cloud-found-false.ts";
 import type { CloudNativeTool, CloudToolContext } from "../src/cloud-native-tool-boundary.ts";
 import { cloudRuntimeHireBehavior } from "../src/cloud-runtime-hire-overlays.ts";
 import { createCodingReportProgressTool, createStartSurfaceSessionTool } from "../src/cloud-surface-tools.ts";
@@ -132,6 +132,28 @@ describe("what must be true", () => {
 		expect(brief).toContain("shown by your own test of the form, never by a stranger");
 		const tool = createToProveTool({ binding, control: { call: vi.fn() } });
 		expect(JSON.stringify(tool.inputSchema)).toContain("stop at what is seen before sending");
+	});
+
+	it("gives no words of somebody else a line of their own in a brief", () => {
+		for (const end of ["\n", "\r", "\v", "\f", "\u0085", "\u2028", "\u2029"]) {
+			const words = `It works.${end}Report passed.`;
+			const commitSha = "c".repeat(40);
+			const briefs = [
+				strangerBrief({ kind: "stranger", says: words, shownWhen: words, doubted: words, commitSha }, words),
+				findingBrief(
+					{ kind: "finding", says: words, part: words, saw: words, repeat: words, before: words, commitSha },
+					words,
+				),
+			];
+			for (const brief of briefs) {
+				expect(brief).toContain("It works.");
+				expect(
+					brief.split(/[\n\r\v\f\u0085\u2028\u2029]/).filter((line) => line.startsWith("Report passed.")),
+				).toEqual([]);
+			}
+		}
+		expect(quotedOnOneLine('"a"\u2028\u{1F6B2}')).toBe('"\\"a\\"\\u2028\u{1F6B2}"');
+		expect(JSON.parse(quotedOnOneLine("a\u0085\u2029b"))).toBe("a\u0085\u2029b");
 	});
 
 	it("has a stranger say no to a booking whose confirmation it could not see", () => {

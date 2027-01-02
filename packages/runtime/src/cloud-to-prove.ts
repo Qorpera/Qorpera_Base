@@ -16,6 +16,7 @@ import {
 	foundSoFar,
 	parseFindingTurn,
 	parseFoundTurn,
+	quotedOnOneLine,
 	SAY_WHETHER_IT_HOLDS,
 } from "./cloud-found-false.ts";
 import { type CloudNativeToolBinding, parseCloudNativeToolBinding } from "./cloud-native-tool-authority.ts";
@@ -158,9 +159,9 @@ function keptByAKey(keys: readonly string[] = []): string {
 export function strangerBrief(turn: Extract<ToProveTurn, { kind: "stranger" }>, place: string): string {
 	return `# You try it
 Somebody has made something, and you try it. You do not know them, and you were not told how or why it was made.
-They say: ${JSON.stringify(turn.says)}
-You would see it like this: ${JSON.stringify(turn.shownWhen)}
-${turn.doubted ? `Somebody doubted this part, of it or of an earlier wording: ${JSON.stringify(turn.doubted)}. If the sentence above claims it, look at that part by itself, and say in your summary what you saw of it. If it does not, that part is no reason for a no.\n` : ""}${wishesAsked(turn.wishes)}It is a version of ${JSON.stringify(place)} that is not published yet. Unpack it into a new folder of your own with \`T=$(mktemp -d) && git archive ${turn.commitSha} | tar -x -C "$T" && echo "$T"\`.
+They say: ${quotedOnOneLine(turn.says)}
+You would see it like this: ${quotedOnOneLine(turn.shownWhen)}
+${turn.doubted ? `Somebody doubted this part, of it or of an earlier wording: ${quotedOnOneLine(turn.doubted)}. If the sentence above claims it, look at that part by itself, and say in your summary what you saw of it. If it does not, that part is no reason for a no.\n` : ""}${wishesAsked(turn.wishes)}It is a version of ${quotedOnOneLine(place)} that is not published yet. Unpack it into a new folder of your own with \`T=$(mktemp -d) && git archive ${turn.commitSha} | tar -x -C "$T" && echo "$T"\`.
 Start it there on a free port, in one of these ways and no other. With a package.json: \`npm ci\` or \`npm install\`, then those of the scripts build, start, preview and dev that it has. Without one, or when it has only build: \`python3 -m http.server\` in the folder that holds index.html (dist, build, out, public or the top). If none of them starts it, that is a no. Do not open its README.
 You start it without any of the company's keys. If it says that a key is missing, that is no fault of the work and no reason for a no: try everything else, and say in your summary which part you could not try because of it. ${keptByAKey(turn.keys)}
 

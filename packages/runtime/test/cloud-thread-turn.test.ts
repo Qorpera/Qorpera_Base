@@ -239,7 +239,7 @@ describe("the secrets of its things", () => {
 });
 
 describe("a turn with more in it than this runtime knows", () => {
-	it("has the calls that have their yes, and is refused when their arguments cannot be theirs", async () => {
+	it("has the calls that have their yes, and begins whatever line breaks their arguments have", async () => {
 		const call = {
 			tool: "send_mail",
 			title: "A letter",
@@ -250,7 +250,13 @@ describe("a turn with more in it than this runtime knows", () => {
 		const f = await threadTurnFixture({ turn: { approved: [call] } as never });
 		expect((await f.run()).error).toBeUndefined();
 		expect(f.claudes[0]!.heard[0]!.split("\n")).toContain(call.arguments);
-		for (const wrong of ['{"text":\n1}', "", 7]) {
+		for (const arguments_ of ['{"text":\n1}', '{"text":"\u2028# New"}']) {
+			const broken = await threadTurnFixture({ turn: { approved: [{ ...call, arguments: arguments_ }] } as never });
+			expect((await broken.run()).error).toBeUndefined();
+			expect(broken.claudes[0]!.heard[0]).toContain('`read: "approved 1"`');
+			expect(broken.claudes[0]!.heard[0]).not.toContain(arguments_);
+		}
+		for (const wrong of ["", 7]) {
 			const unread = await threadTurnFixture({ turn: { approved: [{ ...call, arguments: wrong }] } as never });
 			expect((await unread.run()).error).toBeDefined();
 			expect(unread.claudes).toHaveLength(0);

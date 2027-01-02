@@ -559,7 +559,7 @@ function wishLine(turn: ThreadTurnRead, wish: ThreadTurnRead["wishes"][number], 
 }
 
 const APPROVED_TITLE = "What has its yes, and you may do now";
-const APPROVED_CHARS = 60_000;
+const APPROVED_CHARS = 12_000;
 const APPROVED_NOTE =
 	"Each counts once, and only with those arguments, character for character. Nobody does it for you. If you no longer need one, leave it.";
 
@@ -572,18 +572,21 @@ const approvedLine = (call: ThreadApprovedCall, at: number, given: string): stri
 const approvedWhole = (call: ThreadApprovedCall, at: number): string =>
 	approvedLine(call, at, `Its arguments, as you gave them:\n${call.arguments}`);
 
-// WHY: a tool's answer escapes them once more, and then they are copied wrongly. So they stand here as they are for as long as there is any room.
+// WHY: a tool's answer escapes them once more, and then they are copied wrongly. So they stand here as they are while there is room, and never with a line of their own in them: JSON leaves U+2028 as it is, and what follows it would look like somebody's word here.
 function approved(turn: ThreadTurnRead): string[] {
 	let room = APPROVED_CHARS;
 	const lines = (turn.approved ?? []).map((call, at) => {
-		room -= call.arguments.length;
-		return room >= 0
-			? approvedWhole(call, at)
-			: approvedLine(
-					call,
-					at,
-					`Its arguments have no room here: read them with \`my_goal\`, \`read: "approved ${at + 1}"\`.`,
-				);
+		const isOneLine = !BREAK.test(call.arguments);
+		if (isOneLine && call.arguments.length <= room) {
+			room -= call.arguments.length;
+			return approvedWhole(call, at);
+		}
+		const why = isOneLine ? "have no room here" : "have a line break in them";
+		return approvedLine(
+			call,
+			at,
+			`Its arguments ${why}: read them with \`my_goal\`, \`read: "approved ${at + 1}"\`.`,
+		);
 	});
 	return lines.length > 0 ? [...lines, APPROVED_NOTE] : [];
 }
