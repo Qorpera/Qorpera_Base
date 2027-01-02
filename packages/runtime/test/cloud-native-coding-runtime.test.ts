@@ -27,6 +27,7 @@ import {
 	type CloudCodingNativeControl,
 	CloudNativeCodingRuntime,
 	type CloudNativeCodingTurnContext,
+	CODING_LEAVES_TO_MEMBERS,
 	claudeCodingBrief,
 	parseCloudCodingTurnContext,
 } from "../src/cloud-native-coding-runtime.ts";
@@ -937,6 +938,7 @@ describe("the coding composition of a native turn", () => {
 		const instructions = vi.mocked(runCloudNativeRunToolSession).mock.calls[1][0].runtimeInstructions;
 		expect(instructions).toContain("a single letter selects the choice at that position (A is the first)");
 		expect(instructions).toContain("the only choice that starts with that letter");
+		expect(instructions).toContain(CODING_LEAVES_TO_MEMBERS);
 		expect(instructions).toContain("a turn marked shortened had its long texts cut to fit");
 		expect(instructions).toContain("When no reply decides it");
 		expect(instructions).toContain("call coding_ask again");
@@ -3376,6 +3378,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 
 	it("keeps base Claude coding system notes compact (<= 14 KiB) without Codex-only tool names", () => {
 		for (const note of [CLAUDE_CODING_SYSTEM_NOTE, CLAUDE_SURFACE_CODING_SYSTEM_NOTE]) {
+			expect(note).toContain(CODING_LEAVES_TO_MEMBERS);
 			expect(Buffer.byteLength(note)).toBeLessThanOrEqual(14_000);
 			expect(note).toContain("mcp__qorpera__coding_finish");
 			expect(note).toContain("mcp__qorpera__coding_ask");

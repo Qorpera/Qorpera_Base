@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1041,
-	lastMigration: "20261001523500_company_as_sessions.sql",
-	migrationsSha256: "f4d0f91ce196cbeaaf3b8a09b54e2e9b8fd674a40164f56657788ccdd9c94e66",
-	rpcCount: 3538,
+	migrationCount: 1042,
+	lastMigration: "20261001551000_coding_sessions_leave_the_vision.sql",
+	migrationsSha256: "a19ae51b83fc581c8d201ba855f1b5d1d2197b7c9c5713e06ee8ad73ed74c585",
+	rpcCount: 3541,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3221,6 +3221,7 @@ export const RPC_CATALOG = {
 	qorpera_surface_build_waiter_fail: { overloads: [{ r: ["p_kind","p_id","p_detail"], o: [] }], roles: [] },
 	qorpera_surface_cancel_coding_workers: { overloads: [{ r: ["p_session_ids"], o: ["p_reason"] }], roles: [] },
 	qorpera_surface_change_file_company_path: { overloads: [{ r: ["p_folder_root","p_op_path"], o: [] }], roles: [] },
+	qorpera_surface_change_for_members: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_change_misfits: { overloads: [{ r: ["p_change","p_main"], o: [] }], roles: [] },
 	qorpera_surface_changes_release_files_trigger: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_changes_sync_files_trigger: { overloads: [{ r: [], o: [] }], roles: [] },
@@ -3264,6 +3265,7 @@ export const RPC_CATALOG = {
 	qorpera_surface_finish_again: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_finish_verified_session: { overloads: [{ r: ["v_session","p_reply_text"], o: [] }], roles: [] },
 	qorpera_surface_finished_waiting: { overloads: [{ r: ["p_surface_id"], o: [] }], roles: [] },
+	qorpera_surface_folder_kept_out: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_guard_track_approval: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_history_json: { overloads: [{ r: ["p_surface"], o: [] }], roles: [] },
 	qorpera_surface_hold_for_usage: { overloads: [{ r: ["p_session_id","p_wait","p_requeue"], o: [] }], roles: [] },
@@ -3301,6 +3303,7 @@ export const RPC_CATALOG = {
 	qorpera_surface_note_unpaid_repair: { overloads: [{ r: ["p_change_ids"], o: [] }], roles: [] },
 	qorpera_surface_notes_seen: { overloads: [{ r: ["p_session_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_surface_own_preview_failure: { overloads: [{ r: ["p_session"], o: [] }], roles: [] },
+	qorpera_surface_patch_for_members: { overloads: [{ r: ["p_folder_root","p_patch"], o: [] }], roles: [] },
 	qorpera_surface_prevent_archived_repo: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_preview_as_shown: { overloads: [{ r: ["p_preview"], o: [] }], roles: [] },
 	qorpera_surface_preview_authors: { overloads: [{ r: ["p_preview"], o: [] }], roles: [] },

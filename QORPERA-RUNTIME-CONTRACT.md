@@ -735,6 +735,27 @@ The automatic review (2026-09-25 amendment) is unchanged:
   because it is a file write. Members' own changes are not reviewed.
 - Coding sessions stay unreviewed, so in a coding session `QorperaOS/agents/`
   and `QorperaOS/rules/` are read-only.
+
+  > **Amended 2027-01-02.** So are `QorperaOS/vision/`, `QorperaOS/skills/` and
+  > the files that tell an agent how to work: `CLAUDE.md`, `CLAUDE.local.md`,
+  > `AGENTS.md`, `AGENTS.override.md`, `.mcp.json` and `.claude/`. Members
+  > decide over them. A session puts the whole new text in its question or its
+  > summary, and a member, or an agent a member asks in a conversation, saves
+  > it. Inside a repository under `code/` such a file is part of its code, and a
+  > session changes it in its own copy; `company/desk` is the company's, and
+  > there the rule holds. A new folder is saved as one, so one that holds such a
+  > file is refused whole. A change the platform lands by itself, without a
+  > member's yes, follows the same rule: it is refused when it is staged. The
+  > file's name alone counts. A page's folder is never in `QorperaOS/`, `code/`,
+  > `members/`, `bank/`, `hooks/` or `digital-post/`, nor in a place the folder
+  > keeps for itself, nor `surfaces/` as a whole; a page that is only named like
+  > one gets a folder of its own, `surfaces/<name>/`.
+  >
+  > Still written by coding sessions: `QorperaOS/surfaces/<name>/lessons.md`,
+  > which later sessions on that page read; a file that a member's `CLAUDE.md`
+  > imports; and `GEMINI.md` and `.codex/`, which no harness reads from the
+  > company folder today. Migration `20261001551000`.
+
 - Everything else applies at once, and any change can be restored from the
   version history.
 
@@ -2094,7 +2115,7 @@ Two libraries, both ordinary versioned Company File objects:
 
 | Library | Path | Who writes it |
 | --- | --- | --- |
-| company | `QorperaOS/skills/<name>/SKILL.md` | members and agents under the usual path authority; a protected path proposes |
+| company | `QorperaOS/skills/<name>/SKILL.md` | members and agents under the usual path authority, never a coding session (5.6); a protected path proposes |
 | agent (own) | `QorperaOS/agents/<agent-name>/skills/<name>/SKILL.md` in the agent's folder (5.6) | the agent itself, and members, under the usual path authority |
 
 Skill files have no path rule of their own. Every reader and writer finds an
