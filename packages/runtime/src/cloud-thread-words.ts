@@ -181,10 +181,15 @@ function letters(turn: ThreadTurnRead): string[] {
 	if (turn.letters.length === 0) return [];
 	const lines = turn.letters.map(
 		(letter) =>
-			`- A letter came to ${oneLine(letter.mailbox)}, ${threadTime(letter.at)}, from ${inQuotes(letter.from)}: ${inQuotes(letter.subject)}${turn.agreements !== null && letter.letterId ? ` (letter ${oneLine(letter.letterId)})` : ""}`,
+			`- A letter came to ${oneLine(letter.mailbox)}, ${threadTime(letter.at)}, from ${inQuotes(letter.from)}: ${inQuotes(letter.subject)}${turn.agreements !== null && letter.letterId ? ` (letter ${oneLine(letter.letterId)})` : ""}${letter.hasIt ? `. ${oneLine(letter.hasIt.agent)} has it, in the routine ${inQuotes(letter.hasIt.routine)}` : ""}`,
 	);
-	return [...lines, LETTERS_NOTE];
+	const mayWrite = turn.mails && turn.agreements !== null;
+	const areAllTaken = turn.letters.every((letter) => Boolean(letter.hasIt));
+	return [...lines, areAllTaken && !mayWrite ? LETTERS_TAKEN_NOTE : LETTERS_NOTE];
 }
+
+const LETTERS_TAKEN_NOTE =
+	"Of letters you see only who wrote and the subject. Whoever has one answers it: there is nothing for you to answer. If what one says matters for your goal, ask for it with `ask_member`.";
 
 const LETTERS_NOTE =
 	"Of letters you see only who wrote and the subject. If one matters here, use `ask_member` to hear what it says and who answers it.";

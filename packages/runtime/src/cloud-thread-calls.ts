@@ -116,8 +116,16 @@ function parseLeaves(value: unknown): ThreadLeaves {
 
 export type ThreadTurnRead = Omit<ThreadTurn, "memoryKey" | "agreements" | "letters"> & {
 	readonly agreements: readonly ThreadAgreement[] | null;
-	readonly letters: readonly (Omit<ThreadLetter, "letterId"> & { readonly letterId: string | null })[];
+	readonly letters: readonly (Omit<ThreadLetter, "letterId"> & {
+		readonly letterId: string | null;
+		readonly hasIt?: { readonly agent: string; readonly routine: string } | null;
+	})[];
 };
+
+function whoHasIt(value: unknown, label: string): { readonly agent: string; readonly routine: string } {
+	const who = parseRecord(value, label);
+	return { agent: text(who.agent, `${label}.agent`, 400), routine: text(who.routine, `${label}.routine`, 400) };
+}
 
 function parseAgreement(value: unknown, label: string): ThreadAgreement {
 	const agreement = parseRecord(value, label);
@@ -257,6 +265,9 @@ export function parseThreadTurn(
 				mailbox: text(letter.mailbox, `${label}.mailbox`, 320),
 				from: text(letter.from, `${label}.from`, 400),
 				subject: typeof letter.subject === "string" ? letter.subject.slice(0, 300) : "",
+				...(letter.hasIt === undefined
+					? {}
+					: { hasIt: letter.hasIt === null ? null : whoHasIt(letter.hasIt, `${label}.hasIt`) }),
 			};
 		}),
 		mailboxes: list(turn.mailboxes, "turn.mailboxes", 50).map((box, at) => text(box, `turn.mailboxes[${at}]`, 320)),
