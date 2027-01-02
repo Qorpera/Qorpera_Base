@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1060,
 	lastMigration: "20261001577000_what_nobody_could_say_counts_as_heard.sql",
-	migrationsSha256: "1146aca326b282c64fbafbaf463b032480eba6201a3fa00ae5ee3384340d6ab0",
-	rpcCount: 3761,
+	migrationsSha256: "af7ca3385f6fd6114263c49934508dcba3af674d8675e9b21e3844c6196e7a22",
+	rpcCount: 3764,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -256,6 +256,7 @@ export const RPC_CATALOG = {
 	qorpera_by_itself_compared: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_by_itself_decides: { overloads: [{ r: ["p_verdict_id"], o: [] }], roles: [] },
 	qorpera_by_itself_follows: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_by_itself_held_by: { overloads: [{ r: ["p_profile_id","p_hand_in_id","p_held","p_at"], o: [] }], roles: [] },
 	qorpera_by_itself_holds: { overloads: [{ r: ["p_verdict","p_at"], o: [] }], roles: [] },
 	qorpera_by_itself_is_real: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_by_itself_known: { overloads: [{ r: ["p_hand_in"], o: [] }], roles: [] },
@@ -2378,6 +2379,7 @@ export const RPC_CATALOG = {
 	qorpera_organization_path_kind: { overloads: [{ r: ["p_path"], o: [] }], roles: [] },
 	qorpera_os_relative: { overloads: [{ r: ["p_path"], o: [] }], roles: [] },
 	qorpera_others_at_work: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
+	qorpera_others_wakes: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_outside_words_in_folder: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_own_member_picture_objects: { overloads: [{ r: [], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_owned_claude_key: { overloads: [{ r: ["p_login_id"], o: [] }], roles: [] },
@@ -3574,6 +3576,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_round_heard: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_thread_round_opens: { overloads: [{ r: ["p_thread_id"], o: [] }], roles: [] },
 	qorpera_thread_rounds_text: { overloads: [{ r: ["p_thread_id","p_newest"], o: [] }], roles: [] },
+	qorpera_thread_rounds_unsaid: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_thread_run: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_thread_runs: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_thread_same_goal: { overloads: [{ r: ["p_profile_id","p_except","p_goal","p_at"], o: [] }], roles: [] },

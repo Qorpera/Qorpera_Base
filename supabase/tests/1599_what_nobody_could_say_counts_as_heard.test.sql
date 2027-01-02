@@ -46,7 +46,11 @@ begin
 	update public.qorpera_by_itself_companies set named_at = clock_timestamp();
 	perform pg_temp.po_is('2: what was before the company was named, whoever named it has seen', pg_temp.hu_says(), 'nothing');
 	update public.qorpera_thread_rounds set ended_at = null, ended_as = null where id = (select max(id) from public.qorpera_thread_rounds);
-	perform pg_temp.po_is('2: one that is at work has its call for it', pg_temp.hu_says(), 'nothing');
+	perform pg_temp.po_is('2: one that is at work has not said yet what it read', pg_temp.hu_says(), 'nothing unknown');
+	update public.qorpera_thread_rounds set leaves = '{"heard":[]}' where id = (select max(id) from public.qorpera_thread_rounds);
+	perform pg_temp.po_is('2: also when it is about to end', pg_temp.hu_says(), 'nothing unknown');
+	update public.qorpera_thread_rounds set ended_at = clock_timestamp(), ended_as = 'nothing' where id = (select max(id) from public.qorpera_thread_rounds);
+	perform pg_temp.po_is('2: and then it has', pg_temp.hu_says(), 'nothing');
 end $$;
 rollback to savepoint hu_ready;
 
@@ -139,11 +143,72 @@ begin
 end $$;
 rollback to savepoint hu_ready;
 
+create function pg_temp.hu_record() returns text language sql as $$
+	select coalesce(only_held_by, 'none alone') || ' ' || held_by::text from public.qorpera_by_itself_compared(pg_temp.clp_company()) where head_sha = (pg_temp.bi_verdict()).head_sha
+$$;
+savepoint hu_record;
+do $$
+begin
+	perform pg_temp.bi_noon(); perform pg_temp.bi_waits('3'); perform pg_temp.bi_judged();
+	perform pg_temp.po_is('8: what is merely not switched on is no reason', pg_temp.hu_record(), 'none alone {}');
+end $$;
+rollback to savepoint hu_record;
+do $$
+declare v_other uuid;
+begin
+	v_other := public.qorpera_thread_begins(pg_temp.clp_company(), pg_temp.cis_dana(), 'Dana', 'People nearby find us by themselves.', 'Found nearby', null);
+	update public.qorpera_threads set heard_outside = jsonb_build_object('web', public.qorpera_thread_time(clock_timestamp() - interval '3 days 2 hours')) where id = v_other;
+	perform pg_temp.bi_noon(); perform pg_temp.bi_waits('3'); perform pg_temp.bi_judged();
+	perform pg_temp.po_is('8: one search by another thread three days ago was the only one', regexp_replace(pg_temp.hu_record(), '"since": "[0-9TZ:.-]+"', '"since": "then"'), 'heard_outside {"heard_outside": [{"own": false, "what": "web", "since": "then", "thread": 2, "daysAgo": 3}]}');
+end $$;
+rollback to savepoint hu_record;
+do $$
+declare v_binding jsonb;
+begin
+	update public.qorpera_threads set heard_outside = jsonb_build_object('letters', public.qorpera_thread_time(clock_timestamp() - interval '5 hours'), 'web', public.qorpera_thread_time(clock_timestamp() - interval '30 hours'));
+	perform pg_temp.hu_wake('{}'), pg_temp.hu_wake('{}');
+	perform pg_temp.bi_noon(); perform pg_temp.bi_waits('3'); perform pg_temp.bi_judged();
+	perform pg_temp.po_is('8: with two reasons none was the only one, the oldest mark first, and each says who', regexp_replace(regexp_replace(pg_temp.hu_record(), '"(since|last)": "[0-9TZ:.-]+"', '"\1": "then"', 'g'), '"agent": "[^"]+"', '"agent": "one"'),
+		'none alone {"heard_outside": [{"own": true, "what": "web", "since": "then", "thread": 1, "daysAgo": 1}, {"own": true, "what": "letters", "since": "then", "thread": 1, "daysAgo": 0}], "others_at_work": [{"for": "schedule", "last": "then", "runs": 2, "agent": "one"}]}');
+end $$;
+rollback to savepoint hu_record;
+do $$
+begin
+	perform pg_temp.bi_noon(); perform pg_temp.bi_waits('3');
+	update public.qorpera_thread_rounds set leaves = coalesce(leaves, '{}') - 'heard', asked_at = clock_timestamp(), ended_at = clock_timestamp(), ended_as = coalesce(ended_as, 'nothing');
+	set local session_replication_role = replica;
+	insert into public.qorpera_folder_entries(environment_id, path, kind, version, commit_id) select environment_id, one.path, 'folder', extensions.gen_random_uuid(), extensions.gen_random_uuid() from public.qorpera_company_cofounders cross join unnest(array['bank/2027', 'hooks/a', 'sales/b']) as one(path) where profile_id = pg_temp.clp_company();
+	set local session_replication_role = origin;
+	perform pg_temp.bi_judged();
+	perform pg_temp.po_is('8: the rounds nobody can answer for, and the places in the folder', regexp_replace(regexp_replace(pg_temp.hu_record(), '"(newest|last)": "[0-9TZ:.-]+"', '"\1": "then"', 'g'), '"ended": [1-9]\d*', '"ended": some'),
+		'none alone {"heard_unknown": {"last": "then", "ended": some, "atWork": 0, "threads": [1]}, "outside_in_folder": [{"place": "bank", "newest": "then"}, {"place": "hooks", "newest": "then"}]}');
+end $$;
+rollback to savepoint hu_record;
+do $$
+declare v_other uuid; v_round public.qorpera_thread_rounds;
+begin
+	v_other := public.qorpera_thread_begins(pg_temp.clp_company(), pg_temp.cis_dana(), 'Dana', 'People nearby find us by themselves.', 'Found nearby', null);
+	perform pg_temp.bi_noon(); perform pg_temp.bi_waits('3');
+	select round.* into v_round from public.qorpera_thread_rounds as round order by round.id desc limit 1;
+	set local session_replication_role = replica;
+	insert into public.qorpera_thread_rounds(thread_id, number, worker_id, turn, reason, asked_at, started_at) values (v_other, 1, v_round.worker_id, v_round.turn, 'place', clock_timestamp(), clock_timestamp());
+	set local session_replication_role = origin;
+	perform pg_temp.bi_judged();
+	perform pg_temp.po_is('8: another thread that is at work meanwhile', pg_temp.hu_record(), 'heard_unknown {"heard_unknown": {"ended": 0, "atWork": 1, "threads": [2]}}');
+end $$;
+rollback to savepoint hu_record;
+do $$
+begin
+	perform pg_temp.bi_noon(); perform pg_temp.hu_wake('{}'); perform pg_temp.bi_waits('3'); perform pg_temp.bi_judged(array['a_price']);
+	perform pg_temp.po_is('8: what would not have gone anyway was held by nothing alone', split_part(pg_temp.hu_record(), ' {', 1), 'none alone');
+end $$;
+rollback to savepoint hu_ready;
+
 do $$
 declare v_role text; v_call text;
 begin
 	foreach v_role in array array['anon', 'authenticated', 'service_role'] loop
-		foreach v_call in array array['public.qorpera_heard_outside_kinds(jsonb)', 'public.qorpera_threads_heard_unknown(uuid)', 'public.qorpera_others_at_work(uuid)', 'public.qorpera_outside_words_in_folder(uuid)'] loop
+		foreach v_call in array array['public.qorpera_heard_outside_kinds(jsonb)', 'public.qorpera_threads_heard_unknown(uuid)', 'public.qorpera_others_at_work(uuid)', 'public.qorpera_outside_words_in_folder(uuid)', 'public.qorpera_others_wakes(uuid)', 'public.qorpera_thread_rounds_unsaid(uuid)', 'public.qorpera_by_itself_held_by(uuid, uuid, text[], timestamptz)', 'public.qorpera_by_itself_compared(uuid)'] loop
 			perform pg_temp.base_assert(not has_function_privilege(v_role, v_call, 'execute'), '7: nobody asks it from outside: ' || v_role || ' ' || v_call); end loop; end loop;
 end $$;
 rollback;
