@@ -846,6 +846,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "A sentence found false ends as false",
 		text: "A session that hands in a change now says itself whether its sentence holds: shown, or false. False in any part is false. Then it says which part, what it saw and how somebody else sees the same. A stranger looks whether they see it too, and then the entry ends as false. No work is sent back for it. What does hold gets a sentence of its own, and another stranger tries that. A change nobody tried waits for a member, also where work is applied directly. You hear all of it in one message. A finding is worth as much as a finished thing: see what else stood on that sentence.",
 	},
+	{
+		id: "live-links-are-judged-by-their-address",
+		kind: "behaviour",
+		date: "2027-01-02",
+		title: "Your machines cannot open the company's live sites",
+		text: "Machines of agents are kept off the platform's own servers, so the company's live sites cannot be opened from them: the connection is refused, also when all is well. Coding sessions, the strangers who try their work and the reviewers now get the company's own live addresses. A link to one of them is right when it leads there. What is behind it no stranger can see, so a sentence to be shown stops at where the link leads. A link to any other address that does not open is still a fault. Never tell a member that a site is down because a machine of yours could not open it.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

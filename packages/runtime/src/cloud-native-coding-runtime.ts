@@ -70,6 +70,7 @@ import { type CloudFolderSearch, cloudFolderSearchTool } from "./cloud-folder-se
 import { createMakersVerdict, FINDING_INSTRUCTIONS, VERDICT_FIELD } from "./cloud-found-false.ts";
 import type { GeminiRunMeter, GeminiToolSessionUsage, GeminiUsageReceipt } from "./cloud-gemini-tool-session.ts";
 import type { CloudCodingChannel } from "./cloud-home-channel-client.ts";
+import { doubtAboutLiveLink } from "./cloud-live-addresses.ts";
 import { cloudMissionBoardTools } from "./cloud-mission-tools.ts";
 import {
 	cloudNativeContextIdentity,
@@ -920,6 +921,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 		const stranger = looksAt || surfaceSession?.toProve?.kind === "stranger";
 		const strangerInstructions = looksAt ? FINDING_INSTRUCTIONS : STRANGER_INSTRUCTIONS;
 		let strangerAnswered = false;
+		let doubtsLiveLink = true;
 		let owesSentence = surfaceSession?.toProve?.kind === "write";
 		const verdict = surfaceSession?.writeVerdict
 			? createMakersVerdict(
@@ -1493,6 +1495,13 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 						? [
 								createCodingReportProgressTool(surfaceSession.sessionId, {
 									reportProgress: async (sessionId, request, toolContext) => {
+										const doubt =
+											doubtsLiveLink &&
+											doubtAboutLiveLink(request.checksSummary, looksAt, surfaceSession.liveAddresses ?? []);
+										if (doubt) {
+											doubtsLiveLink = false;
+											throw new CloudToolRefusal(doubt);
+										}
 										const result = await surfaceSession.reportProgress!(sessionId, request, toolContext);
 										strangerAnswered ||= strangerReported(request.checksSummary);
 										return result;
