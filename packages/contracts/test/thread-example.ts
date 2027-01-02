@@ -152,6 +152,7 @@ const turn: ThreadTurn = {
 			mailbox: "hello@example.invalid",
 			from: "kim@example.invalid",
 			subject: "Flat tyre",
+			hasIt: { agent: "Alice", routine: "Answers the post" },
 		},
 	],
 	mailboxes: ["hello@example.invalid"],
