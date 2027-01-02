@@ -74,16 +74,18 @@ returns text language sql stable security definer set search_path = '' as $$
 $$;
 
 -- WHY: what stands still is said only where the platform knows it. An agent that asked may be at work elsewhere, and then the page says nothing of it either.
+-- Read as JSON, a name an agent gave itself is known as one where threads have name_from, and where they have not every name is a member's.
 create function public.qorpera_waiting_in_threads(p_profile_id uuid, p_user_id uuid)
 returns table (key text, kind text, name text, named_by text, says text, number integer, since timestamptz, stands text, link text) language sql stable security definer set search_path = '' as $$
 	with own as (
-		select thread as itself, case when standing.now = 'needs_you' then 'still' when standing.now in ('working', 'next', 'being_tried', 'waits_for_place') then 'goes_on' end as stands
+		select thread as itself, case when standing.now = 'needs_you' then 'still' when standing.now in ('working', 'next', 'being_tried', 'waits_for_place') then 'goes_on' end as stands,
+			case when to_jsonb(thread) ->> 'name_from' = 'agent' then 'company' else 'member' end as named_by
 		from public.qorpera_threads as thread cross join lateral public.qorpera_thread_now(thread) as standing where thread.profile_id = p_profile_id and thread.state <> 'ended'
 	)
-	select 'ask:' || (asks.told ->> 'askId'), 'question', (own.itself).name, 'member', asks.told ->> 'says', 1, (asks.told ->> 'at')::timestamptz, own.stands, format('thread/%s/%s', (own.itself).id, asks.told ->> 'askId')
+	select 'ask:' || (asks.told ->> 'askId'), 'question', (own.itself).name, own.named_by, asks.told ->> 'says', 1, (asks.told ->> 'at')::timestamptz, own.stands, format('thread/%s/%s', (own.itself).id, asks.told ->> 'askId')
 	from own cross join lateral (select public.qorpera_thread_asks_now(own.itself) as told offset 0) as asks where (own.itself).payer_user_id = p_user_id and asks.told is not null
 	union all
-	select format('hand_in:%s:%s', waits.told ->> 'handInId', waits.told ->> 'since'), 'changes', (own.itself).name, 'member', waits.told ->> 'title', 1, (waits.told ->> 'since')::timestamptz, own.stands, format('thread/%s/%s', (own.itself).id, waits.told ->> 'handInId')
+	select format('hand_in:%s:%s', waits.told ->> 'handInId', waits.told ->> 'since'), 'changes', (own.itself).name, own.named_by, waits.told ->> 'title', 1, (waits.told ->> 'since')::timestamptz, own.stands, format('thread/%s/%s', (own.itself).id, waits.told ->> 'handInId')
 	from own cross join lateral jsonb_array_elements(public.qorpera_thread_waits(own.itself)) as waits(told)
 $$;
 

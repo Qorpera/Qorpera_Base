@@ -210,3 +210,18 @@ begin
 	perform pg_temp.mw_later('10 minutes');
 	perform pg_temp.mw_is('15: has not used up the day', pg_temp.mw_look(), 'Dana');
 end $$;
+rollback to savepoint mw_ready;
+
+do $$
+declare v_binding jsonb := pg_temp.tr_starts();
+begin
+	perform pg_temp.mw_asks(v_binding, 'a', 'Which hours are right?');
+	perform pg_temp.mw_is('16: a name a member gave', (select string_agg(waits.name || ' ' || waits.named_by, ', ') from public.qorpera_waiting_in_threads(pg_temp.clp_company(), pg_temp.cis_dana()) as waits), (pg_temp.tr_thread()).name || ' member');
+	set constraints all immediate;
+	if not exists (select 1 from pg_attribute where attrelid = 'public.qorpera_threads'::regclass and attname = 'name_from' and not attisdropped) then
+		execute 'alter table public.qorpera_threads add column name_from text'; end if;
+	set local session_replication_role = replica;
+	update public.qorpera_threads set name_from = 'agent';
+	set local session_replication_role = origin;
+	perform pg_temp.mw_is('16: and one the agent gave itself', (select string_agg(waits.named_by, ', ') from public.qorpera_waiting_in_threads(pg_temp.clp_company(), pg_temp.cis_dana()) as waits), 'company');
+end $$;
