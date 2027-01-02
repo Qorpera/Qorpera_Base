@@ -7,7 +7,7 @@ do $$ begin
 		raise exception '20261001551000_coding_sessions_leave_the_vision is already applied' using errcode = '55000'; end if;
 end $$;
 
--- WHY: a session takes such a file as instructions in whatever folder it reads, so what counts is where it stands: at or above the top of an app it is the company's, below it the app's own. company/desk is a repository and no app.
+-- WHY: by their names these files tell an agent how to work, so what counts is where one stands: at or above the top of an app it is the company's, below it the app's own. company/desk is a repository and no app.
 create or replace function public.qorpera_folder_coding_protected(p_key text)
 returns boolean
 language plpgsql
