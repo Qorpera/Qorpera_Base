@@ -156,7 +156,7 @@ export function waitsForYou(thread: ThreadSummary): string | undefined {
 	if (needsYou === 1) {
 		if (now === "back")
 			return thread.whyCode === "back_not_starting"
-				? t("Its work does not start. It needs a word from you.")
+				? t("Needs a word from you. Its work does not start.")
 				: t("Gives its goal back to you");
 		if (asksSomething(thread)) return now === "needs_you" && nowWhy ? nowWhy : t("It asks you something");
 		if (only) return waitShort(only, true);
@@ -168,15 +168,15 @@ function shutWords({ cannotOpen }: ThreadSummary): string | undefined {
 	const [only, ...more] = cannotOpen ?? [];
 	if (!only) return undefined;
 	if (more.length) return t("{count} things can not be opened yet.", { count: more.length + 1 });
-	const whose: Readonly<Record<ThreadCannotOpen["kind"], () => string>> = {
-		does_not_start: () => t("Its agent has been told."),
-		no_hours: () => t("The company has no computer hours left."),
-		no_machine: () => t("No machine could be had for it."),
-		our_upload: () => t("Our own server could not take it."),
-		our_server: () => t("Our own server could not start it."),
-		unknown: () => t("Nobody knows why yet."),
+	const why: Readonly<Record<ThreadCannotOpen["kind"], () => string>> = {
+		does_not_start: () => t("Can not be opened yet: it does not start."),
+		no_hours: () => t("Can not be opened yet: no computer hours."),
+		no_machine: () => t("Can not be opened yet: no free machine."),
+		our_upload: () => t("Can not be opened yet: the fault is ours."),
+		our_server: () => t("Can not be opened yet: the fault is ours."),
+		unknown: () => t("Can not be opened yet: nobody knows why."),
 	};
-	return `${t("“{title}” can not be opened yet.", { title: only.title })} ${whose[only.kind]()}`;
+	return `${why[only.kind]()} ${t("“{words}”", { words: only.title })}`;
 }
 
 function restsWhy(thread: ThreadSummary): string | undefined {

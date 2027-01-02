@@ -1813,7 +1813,7 @@ describe("what needs a person", () => {
 			"It needs a word from youThree versions in a row were built and do not start. Write to it what it should try, and it goes on.",
 		);
 		expect(threadLine(thread({ now: "back", needsYou: 1, whyCode: "back_not_starting" }), NOW)).toContain(
-			"Its work does not start. It needs a word from you.",
+			"Needs a word from you. Its work does not start.",
 		);
 	});
 
@@ -1828,19 +1828,19 @@ describe("what needs a person", () => {
 			thread({ now: "rests", needsYou: 0, waits: [], doing: null, restsUntil: null, ...changes });
 
 		it.each([
-			["does_not_start", "Its agent has been told."],
-			["no_hours", "The company has no computer hours left."],
-			["no_machine", "No machine could be had for it."],
-			["our_upload", "Our own server could not take it."],
-			["our_server", "Our own server could not start it."],
-			["unknown", "Nobody knows why yet."],
+			["does_not_start", "it does not start."],
+			["no_hours", "no computer hours."],
+			["no_machine", "no free machine."],
+			["our_upload", "the fault is ours."],
+			["our_server", "the fault is ours."],
+			["unknown", "nobody knows why."],
 		])("is no yes in the list, and says whose it is: %s", (kind, whose) => {
 			const one = resting({ whyCode: "cannot_open", cannotOpen: [shut(kind)] });
-			expect(threadLine(one, NOW)).toBe(`“Prices” can not be opened yet. ${whose}`);
+			expect(threadLine(one, NOW)).toBe(`Can not be opened yet: ${whose} “Prices”`);
 			expect(threadStands(one, NOW)).toEqual({
 				tone: "plain",
 				says: "Rests for now",
-				doing: `“Prices” can not be opened yet. ${whose}`,
+				doing: `Can not be opened yet: ${whose} “Prices”`,
 			});
 			expect(threadRows(id(1), [one], NOW).needs).toEqual([]);
 		});
