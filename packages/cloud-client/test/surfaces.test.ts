@@ -1,7 +1,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { describe, expect, it, vi } from "vitest";
 import { CloudRequestTimeoutError } from "../src/cloud-request.ts";
-import { CloudSurfacesClient, CloudSurfacesError, surfaceClaude } from "../src/surfaces.ts";
+import { CloudSurfacesClient, CloudSurfacesError, shownChanges, surfaceClaude } from "../src/surfaces.ts";
 
 describe("cloud-client surface session images", () => {
 	const surfaceId = "29600000-0000-4000-8000-000000000001";
@@ -30,9 +30,69 @@ describe("cloud-client surface session images", () => {
 	};
 
 	function fixture(data: unknown = session) {
-		const rpc = vi.fn(async () => ({ data, error: null }));
+		const rpc = vi.fn(async (_name: string, _args: Record<string, unknown>) => ({ data, error: null }));
 		return { rpc, client: new CloudSurfacesClient({ rpc } as unknown as SupabaseClient) };
 	}
+
+	it("names with every yes what was shown, and only to a server that gives each change its version", () => {
+		const change = (id: string, status: string, version?: string | null) => ({
+			id,
+			status,
+			...(version === undefined ? {} : { version }),
+		});
+		const of = (...changes: object[]) => [{ changes }] as never;
+		expect(shownChanges(of(change("a", "staged")))).toBeUndefined();
+		expect(shownChanges(of(change("a", "staged", "1"), change("b", "staged")))).toBeUndefined();
+		expect(shownChanges(of())).toBeUndefined();
+		expect(
+			shownChanges(
+				of(
+					change("a", "staged", "1"),
+					change("b", "conflicted", null),
+					change("c", "merging", "3"),
+					change("d", "merged", "4"),
+				),
+			),
+		).toEqual({ a: "1", b: null });
+		expect(shownChanges(of(change("d", "merged", "4")))).toEqual({});
+		expect(shownChanges(of(change("a", "staged", "1"), change("b", "staged", "2")), new Set(["b"]))).toEqual({
+			b: "2",
+		});
+	});
+
+	it("sends it in each of the calls that say yes, and leaves it out where nothing was named", async () => {
+		const { client, rpc } = fixture();
+		const changeId = "29600000-0000-4000-8000-000000000009";
+		const shown = { [changeId]: "1" };
+		const calls = async (given?: typeof shown) => {
+			rpc.mockClear();
+			await client.approveSurfaceChange(changeId, true, undefined, given);
+			await client.approveSessionAll(sessionId, undefined, undefined, given);
+			await client.shipSurfaceTrack(sessionId, false, undefined, given);
+			await client.combineSurfaceTracks(surfaceId, [sessionId], true, undefined, given).catch(() => undefined);
+			await client.combineSurfaceTracks(surfaceId, [sessionId], false, undefined, given).catch(() => undefined);
+			return rpc.mock.calls.map(([, args]) => args.p_shown);
+		};
+		expect(await calls(shown)).toEqual([shown, shown, shown, shown, undefined]);
+		expect(await calls()).toEqual([undefined, undefined, undefined, undefined, undefined]);
+		expect("p_shown" in rpc.mock.calls[0]![1]).toBe(false);
+	});
+
+	it("names it in the review of an app's page too, and nothing in a choice", async () => {
+		const { client, rpc } = fixture();
+		const change = { id: messageId, status: "staged", parentSha: null, headSha: null, version: "v1" };
+		const reviewed = async (changes: object[], act: (one: never) => Promise<unknown>) => {
+			rpc.mockClear();
+			await act({ ...session, changes } as never);
+			return (rpc.mock.calls[0]![1] as { p_review: { shown?: object } }).p_review.shown;
+		};
+		const yes = (one: never) => client.approveSessionAll(sessionId, undefined, one);
+		expect(await reviewed([change], yes)).toEqual({ [messageId]: "v1" });
+		expect(await reviewed([{ ...change, version: undefined }], yes)).toBeUndefined();
+		expect(
+			await reviewed([change], (one) => client.chooseSurfaceChangeOption(messageId, undefined, one)),
+		).toBeUndefined();
+	});
 
 	it("reads the answer to a yes and a no for what a thread handed in", async () => {
 		const answered = (state: string) => fixture({ ...session, originKind: "thread", state }).client;

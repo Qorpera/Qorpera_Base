@@ -1393,6 +1393,47 @@ describe("AppWorkbenchView", () => {
 		store.dispose();
 	});
 
+	it("ships on the second press only what stood there at the first", async () => {
+		const surface = appSummary({ autoPublish: true, repositoryKey: "surfaces/web-app" });
+		let version = "v1";
+		const track = () =>
+			session([], {
+				id: SESSION,
+				surfaceId: surface.id,
+				title: "Export",
+				state: "ready",
+				changes: [{ ...change(CHANGES[0], 1, "staged", { sessionId: SESSION, surfaceId: surface.id }), version }],
+				openChangeCount: 1,
+			});
+		const shipSurfaceTrack = vi.fn(async () => track());
+		const client = fakeClient({
+			listSurfaces: vi.fn(async () => [surface]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([track()], { surface })),
+			shipSurfaceTrack,
+		});
+		const store = storeWith(client);
+		await store.load();
+		const view = await mountApp(store);
+		await openSession(view, SESSION);
+		const press = async () => {
+			q<HTMLButtonElement>(view, '[data-act="approve-session"]').click();
+			await flush();
+			view.update();
+		};
+		await press();
+		version = "v2";
+		await store.refreshWorkspace(SURFACE);
+		view.update();
+		await press();
+		expect(shipSurfaceTrack).not.toHaveBeenCalled();
+		expect(store.state.error).toBe("It has changed since you saw it. Look at it again.");
+		await press();
+		await press();
+		expect(shipSurfaceTrack).toHaveBeenCalledExactlyOnceWith(SESSION, true, undefined, { [CHANGES[0]]: "v2" });
+		view.dispose();
+		store.dispose();
+	});
+
 	it("formats chopped session titles and approves without publishing once Auto-publish is switched off", async () => {
 		let current = appSummary({
 			autoPublish: true,

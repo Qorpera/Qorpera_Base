@@ -150,10 +150,12 @@ export interface ApplySurfaceMigrationInput {
 
 export class CloudSurfacesError extends Error {
 	readonly code: string | null;
-	constructor(message: string, code: string | null = null) {
+	readonly details: string | null;
+	constructor(message: string, code: string | null = null, details: string | null = null) {
 		super(message);
 		this.name = "CloudSurfacesError";
 		this.code = code;
+		this.details = details;
 	}
 }
 
@@ -323,6 +325,24 @@ function publishingSnapshot(review: SurfaceSummary) {
 	};
 }
 
+export type ShownChanges = Readonly<Record<string, string | null>>;
+
+const WAITS_FOR_YES: ReadonlySet<string> = new Set(["staged", "conflicted"]);
+
+// WHY: only a database that compares gives every change its version, so without one nothing is named and the yes goes the way it went before.
+export function shownChanges(
+	sessions: readonly Pick<SurfaceSession, "changes">[],
+	going?: ReadonlySet<string>,
+): ShownChanges | undefined {
+	const changes = sessions.flatMap((session) => session.changes);
+	if (!changes.length || changes.some((change) => change.version === undefined)) return undefined;
+	return Object.fromEntries(
+		changes
+			.filter((change) => WAITS_FOR_YES.has(change.status) && (!going || going.has(change.id)))
+			.map((change) => [change.id, change.version ?? null]),
+	);
+}
+
 interface SessionApproval extends SurfaceSession {
 	readonly websiteBaseSha?: string;
 	readonly websiteFollowing?: readonly string[];
@@ -351,7 +371,11 @@ export class CloudSurfacesClient {
 						: call;
 				const { data, error } = await Promise.resolve(target);
 				if (error) {
-					throw new CloudSurfacesError(error.message || `${name} failed`, error.code ?? null);
+					throw new CloudSurfacesError(
+						error.message || `${name} failed`,
+						error.code ?? null,
+						error.details || null,
+					);
 				}
 				return data;
 			},
@@ -598,12 +622,14 @@ export class CloudSurfacesClient {
 		changeId: string,
 		includeDependencies = true,
 		signal?: AbortSignal,
+		shown?: ShownChanges,
 	): Promise<SurfaceSession> {
 		const data = await this.#rpc(
 			"qorpera_approve_surface_change",
 			{
 				p_change_id: changeId,
 				p_include_dependencies: includeDependencies,
+				...(shown && { p_shown: shown }),
 			},
 			signal,
 		);
@@ -624,6 +650,7 @@ export class CloudSurfacesClient {
 					[parentSha, headSha, status, optionGroupKey ?? null],
 				]),
 		);
+		const shown = shownChanges([session]);
 		const data = await this.#rpc(
 			"qorpera_review_surface_session",
 			{
@@ -633,6 +660,7 @@ export class CloudSurfacesClient {
 				p_review: {
 					branchHeadSha: session.branchHeadSha ?? null,
 					changes,
+					...(action === "approve_all" && shown && { shown }),
 					...(action === "approve_all" &&
 						session.websiteBaseSha && {
 							websiteBaseSha: session.websiteBaseSha,
@@ -645,12 +673,21 @@ export class CloudSurfacesClient {
 		return sessionOf(data);
 	}
 
-	async approveSessionAll(sessionId: string, signal?: AbortSignal, review?: SessionApproval): Promise<SurfaceSession> {
+	async approveSessionAll(
+		sessionId: string,
+		signal?: AbortSignal,
+		review?: SessionApproval,
+		shown?: ShownChanges,
+	): Promise<SurfaceSession> {
 		if (review) {
 			if (review.id !== sessionId) throw new Error("Review does not match the session");
 			return this.#applyReview(review, "approve_all", null, signal);
 		}
-		const data = await this.#rpc("qorpera_approve_session_all", { p_session_id: sessionId }, signal);
+		const data = await this.#rpc(
+			"qorpera_approve_session_all",
+			{ p_session_id: sessionId, ...(shown && { p_shown: shown }) },
+			signal,
+		);
 		return sessionOf(data);
 	}
 
@@ -851,12 +888,18 @@ export class CloudSurfacesClient {
 		return parseSurfacePreviewCompositionState(data, "previewState");
 	}
 
-	async shipSurfaceTrack(sessionId: string, publish = false, signal?: AbortSignal): Promise<SurfaceSession> {
+	async shipSurfaceTrack(
+		sessionId: string,
+		publish = false,
+		signal?: AbortSignal,
+		shown?: ShownChanges,
+	): Promise<SurfaceSession> {
 		const data = await this.#rpc(
 			"qorpera_ship_surface_track",
 			{
 				p_session_id: sessionId,
 				p_publish: publish,
+				...(shown && { p_shown: shown }),
 			},
 			signal,
 		);
@@ -868,6 +911,7 @@ export class CloudSurfacesClient {
 		sessionIds: readonly string[],
 		land = false,
 		signal?: AbortSignal,
+		shown?: ShownChanges,
 	): Promise<SurfaceCombineTracksResult> {
 		const data = await this.#rpc(
 			"qorpera_combine_surface_tracks",
@@ -875,6 +919,7 @@ export class CloudSurfacesClient {
 				p_surface_id: surfaceId,
 				p_session_ids: [...sessionIds],
 				p_land: land,
+				...(land && shown && { p_shown: shown }),
 			},
 			signal,
 		);

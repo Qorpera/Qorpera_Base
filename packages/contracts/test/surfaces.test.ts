@@ -417,6 +417,33 @@ describe("surfaces contracts", () => {
 		);
 	});
 
+	it("keeps a change's version as it comes, and says nothing where the server gives none", () => {
+		const change = (more: object) =>
+			parseSurfaceChangeUnit({
+				id: randomUUID(),
+				sessionId: randomUUID(),
+				surfaceId: randomUUID(),
+				seq: 1,
+				title: "Hours",
+				summary: "",
+				kind: "folder_patch",
+				status: "staged",
+				parentSha: null,
+				headSha: null,
+				dependsOnChangeIds: [],
+				affectedPaths: [],
+				createdAt: "2027-01-01T10:00:00Z",
+				resolvedAt: null,
+				canUndo: false,
+				...more,
+			});
+		expect("version" in change({})).toBe(false);
+		expect([change({ version: null }).version, change({ version: "f".repeat(64) }).version]).toEqual([
+			null,
+			"f".repeat(64),
+		]);
+	});
+
 	it("reads what an agent found false of its own sentence, and nothing where the server says nothing", () => {
 		const gaveUp = {
 			at: "2027-01-01T10:00:00.000Z",

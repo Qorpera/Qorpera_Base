@@ -15,7 +15,9 @@ import {
 	isMissingSurfaceRpcError,
 	isSurfacesDisabledError,
 	type SetSurfaceAppRuntimeConfigInput,
+	type ShownChanges,
 	type StartSurfaceSessionOptions,
+	shownChanges,
 	surfaceClaude,
 } from "@qorpera/cloud-client/surfaces";
 import {
@@ -2036,8 +2038,22 @@ export function localWorkspace(surface: SurfaceSummary): SurfaceWorkspace {
 	};
 }
 
+function changedSinceShown(): string {
+	return t("It has changed since you saw it. Look at it again.");
+}
+
+export type Seen = Readonly<Record<string, string | null>>;
+
+function goesAlong(session: SurfaceSession | undefined, changeId: string): ReadonlySet<string> {
+	const going = new Set([changeId]);
+	for (const id of going)
+		for (const base of session?.changes.find((change) => change.id === id)?.dependsOnChangeIds ?? []) going.add(base);
+	return going;
+}
+
 function describe(error: unknown): string {
 	if (error instanceof CloudSurfacesError && error.code === "QRC04") return claudeCannotStart();
+	if (error instanceof CloudSurfacesError && error.details === "changed") return changedSinceShown();
 	return error instanceof Error && error.message ? error.message : String(error);
 }
 
@@ -5459,8 +5475,44 @@ export class SurfacesStore {
 		return true;
 	}
 
-	async approveChange(sessionId: string, changeId: string): Promise<ApprovalOutcome | undefined> {
+	seen(sessionId: string, changeId?: string): Seen {
+		const session = this.session(sessionId);
+		const going = changeId ? goesAlong(session, changeId) : undefined;
+		return Object.fromEntries(
+			(session?.changes ?? [])
+				.filter(({ id, status }) => (status === "staged" || status === "conflicted") && (!going || going.has(id)))
+				.map((change) => [change.id, change.version ?? change.headSha ?? null]),
+		);
+	}
+
+	#shown(sessionIds: readonly string[], changeId?: string): ShownChanges | undefined {
+		const sessions = sessionIds.flatMap((id) => this.session(id) ?? []);
+		return shownChanges(sessions, changeId ? goesAlong(sessions[0], changeId) : undefined);
+	}
+
+	async #compared<T>(surfaceId: string | undefined, answer: Promise<T>): Promise<T> {
+		try {
+			return await answer;
+		} catch (error) {
+			if (surfaceId && error instanceof CloudSurfacesError && error.details === "changed")
+				void this.refreshWorkspace(surfaceId);
+			throw error;
+		}
+	}
+
+	#changedSince(seen: Seen, now: Seen, surfaceId: string | undefined): boolean {
+		const ids = new Set([...Object.keys(seen), ...Object.keys(now)]);
+		if ([...ids].every((id) => id in seen && id in now && seen[id] === now[id])) return false;
+		this.store.set({ error: changedSinceShown() });
+		if (surfaceId) void this.refreshWorkspace(surfaceId);
+		return true;
+	}
+
+	async approveChange(sessionId: string, changeId: string, seen?: Seen): Promise<ApprovalOutcome | undefined> {
 		if (this.#approvalBlocked(sessionId)) return undefined;
+		const surfaceId = this.session(sessionId)?.surfaceId;
+		if (seen && this.#changedSince(seen, this.seen(sessionId, changeId), surfaceId)) return undefined;
+		const shown = this.#shown([sessionId], changeId);
 		const found = this.#sessionAt(sessionId);
 		if (this.isLocalInteractive && found && isLocalSurfaceId(found.workspace.surface.id)) {
 			const drawerOpen = this.drawerOpenOn(sessionId);
@@ -5496,7 +5548,15 @@ export class SurfacesStore {
 			this.#offerUndo(target?.title ?? updated.title, [changeId], this.#undoVerb(found.workspace.surface));
 			return outcome;
 		}
-		const updated = await this.#run(`change:${changeId}`, (client) => client.approveSurfaceChange(changeId));
+		const updated = await this.#run(`change:${changeId}`, (client) =>
+			this.#compared(
+				surfaceId,
+				shown
+					? client.approveSurfaceChange(changeId, true, undefined, shown)
+					: client.approveSurfaceChange(changeId),
+			),
+		);
+
 		if (!updated) return undefined;
 		const outcome = approvalOutcome(updated, this.drawerOpenOn(sessionId));
 		this.#applySession(updated, outcome);
@@ -5524,9 +5584,13 @@ export class SurfacesStore {
 		options: {
 			readonly offerUndo?: boolean;
 			readonly review?: Parameters<CloudSurfacesClient["approveSessionAll"]>[2];
+			readonly seen?: Seen;
 		} = {},
 	): Promise<boolean> {
 		if (this.#approvalBlocked(sessionId)) return false;
+		const surfaceId = this.session(sessionId)?.surfaceId;
+		if (options.seen && this.#changedSince(options.seen, this.seen(sessionId), surfaceId)) return false;
+		const shown = this.#shown([sessionId]);
 		const offerUndo = options.offerUndo !== false;
 		const before = this.session(sessionId);
 		const found = this.#sessionAt(sessionId);
@@ -5554,10 +5618,16 @@ export class SurfacesStore {
 			return true;
 		}
 		const updated = await this.#run(`session:${sessionId}`, (client) =>
-			options.review
-				? client.approveSessionAll(sessionId, undefined, options.review)
-				: client.approveSessionAll(sessionId),
+			this.#compared(
+				surfaceId,
+				options.review
+					? client.approveSessionAll(sessionId, undefined, options.review)
+					: shown
+						? client.approveSessionAll(sessionId, undefined, undefined, shown)
+						: client.approveSessionAll(sessionId),
+			),
 		);
+
 		if (!updated) return false;
 		const merged = updated.changes
 			.filter(
@@ -6987,12 +7057,19 @@ export class SurfacesStore {
 		return latest;
 	}
 
-	async shipTrack(sessionId: string, publish = false): Promise<SurfaceSession | undefined> {
+	async shipTrack(sessionId: string, publish = false, seen?: Seen): Promise<SurfaceSession | undefined> {
 		if (this.#approvalBlocked(sessionId)) return undefined;
 		const existing = this.session(sessionId);
+		if (seen && this.#changedSince(seen, this.seen(sessionId), existing?.surfaceId)) return undefined;
+		const shown = this.#shown([sessionId]);
 		const updated = await this.#run(`ship-track:${sessionId}`, async (client) => {
 			if (!client.shipSurfaceTrack) throw new Error(this.#options.unavailableMessage);
-			return await client.shipSurfaceTrack(sessionId, publish);
+			return await this.#compared(
+				existing?.surfaceId,
+				shown
+					? client.shipSurfaceTrack(sessionId, publish, undefined, shown)
+					: client.shipSurfaceTrack(sessionId, publish),
+			);
 		});
 		if (!updated) return undefined;
 		const verb = this.#undoVerbFor(updated.surfaceId);
@@ -7022,9 +7099,15 @@ export class SurfacesStore {
 		const ids = [...new Set(sessionIds.filter(Boolean))];
 		if (ids.length < 2 || isLocalSurfaceId(surfaceId) || (land && ids.some((id) => this.#approvalBlocked(id))))
 			return undefined;
+		const shown = land ? this.#shown(ids) : undefined;
 		const result = await this.#run(`combine-tracks:${surfaceId}`, async (client) => {
 			if (!client.combineSurfaceTracks) throw new Error(this.#options.unavailableMessage);
-			return await client.combineSurfaceTracks(surfaceId, ids, land);
+			return await this.#compared(
+				surfaceId,
+				shown
+					? client.combineSurfaceTracks(surfaceId, ids, land, undefined, shown)
+					: client.combineSurfaceTracks(surfaceId, ids, land),
+			);
 		});
 		if (!result) return undefined;
 		if (result.mode === "preview") {
@@ -7542,6 +7625,7 @@ export class SurfacesStore {
 			.map(({ session }) => ({
 				id: session.id,
 				approvalBlock: session.approvalBlock ?? null,
+				seen: this.seen(session.id),
 				changes: session.changes
 					.filter((change) => change.status === "staged")
 					.map(({ id, headSha, parentSha }) => ({ id, headSha, parentSha })),
@@ -7573,7 +7657,7 @@ export class SurfacesStore {
 			surface.publishAsk,
 			unpublishedChanges(this.state, surface.id)
 				.sort((a, b) => a.change.id.localeCompare(b.change.id))
-				.map(({ change }) => [change.id, change.headSha]),
+				.map(({ change }) => [change.id, change.headSha, change.version ?? null]),
 			this.layerSelection(surface.id).sort((a, b) => a.id.localeCompare(b.id)),
 		]);
 	}

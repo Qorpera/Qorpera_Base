@@ -841,6 +841,42 @@ describe("the surface page", () => {
 		}
 	});
 
+	it("takes the second press for what stood there at the first, and not for what came in between", async () => {
+		let version = "v1";
+		const shown = () => {
+			const one = session(["staged"], { state: "ready" });
+			return { ...one, changes: one.changes.map((change) => ({ ...change, version })) };
+		};
+		const approveSessionAll = vi.fn(async () => ({ ...shown(), state: "completed" as const }));
+		const client = fakeClient({ getSurfaceWorkspace: vi.fn(async () => workspace([shown()])), approveSessionAll });
+		const store = storeWith(client);
+		await store.load();
+		const view = new SurfaceView({ store, mount: () => undefined, openMigration: () => undefined }, "website");
+		document.body.append(view.el);
+		await flush();
+		store.openDrawer(SURFACE, SESSION);
+		view.update();
+		const press = async () => {
+			view.el.querySelector<HTMLButtonElement>(".surface-drawer .surface-session-approve")!.click();
+			await flush();
+			view.update();
+		};
+		await press();
+		version = "v2";
+		await store.refreshWorkspace(SURFACE);
+		view.update();
+		await press();
+		expect(approveSessionAll).not.toHaveBeenCalled();
+		expect(store.state.error).toBe("It has changed since you saw it. Look at it again.");
+		await press();
+		await press();
+		expect(approveSessionAll).toHaveBeenCalledExactlyOnceWith(SESSION, undefined, undefined, {
+			[shown().changes[0]!.id]: "v2",
+		});
+		view.dispose();
+		store.dispose();
+	});
+
 	it("holds a session's Approve and Discard until it stops working, arms one at a time, and approves it all on the second press", async () => {
 		const approved = deferred<SurfaceSession>();
 		const approveSessionAll = vi.fn(() => approved.promise);
