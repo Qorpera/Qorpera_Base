@@ -304,8 +304,8 @@ export const COMPANY_HOME: Record<string, string> = {
 	"The page has not been live before, so all of it goes live.": "Siden har ikke været live før, så det hele går live.",
 	"The page also follows GitHub. What has come from there since last time goes live too.":
 		"Siden følger også GitHub. Det, der er kommet derfra siden sidst, går med live.",
-	"It shares its code with {titles}. What has come from there since last time goes live too.":
-		"Den deler kode med {titles}. Det, der er kommet derfra siden sidst, går med live.",
+	"It shares its code with {titles}. What has come from there since last time can go live too.":
+		"Den deler kode med {titles}. Det, der er kommet derfra siden sidst, kan gå med live.",
 	"Something else has come into the code since last time. It goes live too.":
 		"Der er også kommet andet i koden siden sidst. Det går med live.",
 };
