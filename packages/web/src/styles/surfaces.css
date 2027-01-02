@@ -4367,7 +4367,7 @@ button.workbench-repo-chip:hover { background: var(--hover); border-color: var(-
 .surface-site-publish.is-armed:hover:not(:disabled) { box-shadow: 0 8px 18px -8px color-mix(in srgb, var(--site-go) 75%, transparent), inset 0 1px 0 rgb(255 255 255 / 30%); }
 .surface-site-publish:disabled { background: var(--site-fill); color: var(--text-muted); box-shadow: none; }
 .surface-site-publish-idle { display: grid; gap: 6px; }
-.surface-site-publish-idle > .surface-site-note { display: block; height: 32px; overflow: hidden; text-align: center; }
+.surface-site-publish-idle > .surface-site-note { display: block; min-height: 32px; text-align: center; }
 .surface-site-publish-idle > .surface-site-note:empty { display: none; }
 .surface-site-note { color: var(--text-muted); font-size: 11.5px; line-height: 1.4; }
 .surface-site-waits { margin: 2px 12px 8px; color: var(--text-muted); font-size: 12.5px; line-height: 1.45; }
@@ -4565,8 +4565,7 @@ a.surface-site-domain > .icon { flex: none; width: 14px; height: 14px; color: va
 	.surface-proposal-form textarea.surface-site-input:focus { height: 62px; }
 	.surface-proposal-content .surface-site-note { font-size: 11px; }
 	.surface-site-foot { padding: 6px 10px 8px; gap: 6px; }
-	.surface-site-foot .surface-site-publish-idle > .surface-site-note { height: 28px; line-height: 14px; }
-	.surface-site-foot .surface-site-publish-idle > .surface-site-note.is-problem { height: auto; }
+	.surface-site-foot .surface-site-publish-idle > .surface-site-note { min-height: 28px; line-height: 14px; }
 	.surface-site-panel .surface-site-ask .surface-chips { max-height: 32px; }
 	.surface-site-gate { padding: 8px 12px 34px; overflow: auto; }
 	.surface-site-gate-card { gap: 4px; max-height: 100%; overflow: auto; }
