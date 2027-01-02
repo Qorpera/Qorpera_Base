@@ -73,9 +73,9 @@ impl Writer {
 		Ok(())
 	}
 
-	fn evict_lru(&mut self, store: &impl Chunks) -> Result<(), Fail> {
-		if self.cache.is_empty() {
-			return Ok(());
+	fn evict_lru(&mut self, store: &impl Chunks) -> Result<Vec<u8>, Fail> {
+		if self.cache.len() < MAX_CACHED_CHUNKS {
+			return Ok(Vec::new());
 		}
 		let lru_index = self.cache[0].index;
 		if self.cache[0].dirty {
@@ -86,11 +86,12 @@ impl Writer {
 			};
 			self.flush_positions(store, to_flush)?;
 		}
-		self.cache.remove(0);
-		Ok(())
+		let mut data = self.cache.remove(0).data;
+		data.clear();
+		Ok(data)
 	}
 
-	fn load(&mut self, store: &impl Chunks, index: u64) -> Result<usize, Fail> {
+	fn load(&mut self, store: &impl Chunks, index: u64, overwrites: u64) -> Result<usize, Fail> {
 		if let Some(pos) = self.cache.iter().position(|c| c.index == index) {
 			let last = self.cache.len() - 1;
 			if pos != last {
@@ -100,7 +101,7 @@ impl Writer {
 			return Ok(last);
 		}
 		let data = match self.held.get(index as usize) {
-			Some(&len) if len > 0 => {
+			Some(&len) if len > overwrites => {
 				let mut data = Vec::with_capacity(CHUNK as usize);
 				let mut offset = 0;
 				while offset < len {
@@ -112,13 +113,11 @@ impl Writer {
 					data.extend_from_slice(&got);
 					offset += piece;
 				}
+				self.evict_lru(store)?;
 				data
 			}
-			_ => Vec::new(),
+			_ => self.evict_lru(store)?,
 		};
-		if self.cache.len() >= MAX_CACHED_CHUNKS {
-			self.evict_lru(store)?;
-		}
 		self.cache.push(CachedChunk { index, data, dirty: false });
 		Ok(self.cache.len() - 1)
 	}
@@ -138,7 +137,7 @@ impl Writer {
 		let last = if self.size == 0 { 0 } else { (self.size - 1) / CHUNK };
 		let from = if self.size == 0 { 0 } else if self.size % CHUNK == 0 { last + 1 } else { last };
 		for i in from..index {
-			let pos = self.load(store, i)?;
+			let pos = self.load(store, i, 0)?;
 			self.cache[pos].data.resize(CHUNK as usize, 0);
 			self.cache[pos].dirty = true;
 			self.size = self.size.max((i + 1) * CHUNK);
@@ -158,7 +157,7 @@ impl Writer {
 			let within = (at % CHUNK) as usize;
 			let take = rest.len().min(CHUNK as usize - within);
 			self.fill_before(store, index)?;
-			let pos = self.load(store, index)?;
+			let pos = self.load(store, index, if within == 0 { take as u64 } else { 0 })?;
 			let current = &mut self.cache[pos];
 			if current.data.len() < within + take {
 				current.data.resize(within + take, 0);
@@ -218,7 +217,7 @@ impl Writer {
 			if size > self.size {
 				let index = (size - 1) / CHUNK;
 				self.fill_before(store, index)?;
-				let pos = self.load(store, index)?;
+				let pos = self.load(store, index, 0)?;
 				self.cache[pos].data.resize(chunk_len(size, index) as usize, 0);
 				self.cache[pos].dirty = true;
 				self.size = size;
@@ -228,7 +227,7 @@ impl Writer {
 		let count = size.div_ceil(CHUNK);
 		let inside = count > 0 && size % CHUNK != 0;
 		if inside {
-			self.load(store, count - 1)?;
+			self.load(store, count - 1, 0)?;
 		}
 		self.cache.retain(|c| c.index < count);
 		self.held.truncate(count as usize);
@@ -456,5 +455,35 @@ mod tests {
 		assert_eq!(size, 4 * CHUNK + 11);
 		assert_eq!(*store.puts.borrow(), [0, 1, 2, 3, 4]);
 		assert_eq!(*store.gets.borrow(), 0);
+	}
+
+	#[test]
+	fn a_write_over_all_a_chunk_holds_does_not_read_it_back() {
+		let store = Store::with(b"the old text");
+		let mut w = Writer::new(1, 12);
+		w.write(&store, 0, b"the new text, longer").unwrap();
+		assert_eq!(*store.gets.borrow(), 0);
+		assert_eq!(w.finish(&store).unwrap(), 20);
+		assert_eq!(store.file(20), b"the new text, longer");
+		let store = Store::with(b"the old text");
+		let mut w = Writer::new(1, 12);
+		w.write(&store, 0, b"THE").unwrap();
+		assert_eq!(*store.gets.borrow(), 1, "a shorter write keeps the rest");
+		assert_eq!(w.finish(&store).unwrap(), 12);
+		assert_eq!(store.file(12), b"THE old text");
+	}
+
+	#[test]
+	fn a_chunk_in_reused_memory_shows_nothing_of_the_one_before() {
+		let store = Store::default();
+		let mut w = Writer::new(1, 0);
+		let data = bytes(5 * CHUNK as usize, 7);
+		w.write(&store, 0, &data).unwrap();
+		w.write(&store, 5 * CHUNK + 100, b"x").unwrap();
+		let size = w.finish(&store).unwrap();
+		let file = store.file(size);
+		assert_eq!(&file[..data.len()], &data[..]);
+		assert!(file[data.len()..data.len() + 100].iter().all(|b| *b == 0));
+		assert_eq!(&file[data.len() + 100..], b"x");
 	}
 }

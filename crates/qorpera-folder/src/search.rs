@@ -1010,7 +1010,7 @@ impl CompactTree {
 		upserts: Vec<WorkerEntry>,
 		removes: Vec<String>,
 		media: &MediaInterner,
-	) -> (Self, Vec<u32>, bool) {
+	) -> (Self, Vec<u32>, Option<Vec<u32>>) {
 		let upserts_count = upserts.len();
 		let upsert_path_bytes: usize = upserts.iter().map(|w| w.p.len()).sum();
 		let mut ops: Vec<DeltaOp> = Vec::with_capacity(removes.len() + upserts_count);
@@ -1084,15 +1084,24 @@ impl CompactTree {
 		if !reset_inverted && (out.next_doc_id as usize) > out.entries.len().saturating_mul(2).max(1024) {
 			reset_inverted = true;
 		}
-		if reset_inverted {
+		let new_ids = reset_inverted.then(|| {
+			let kept = if out.next_doc_id >= base.next_doc_id { base.next_doc_id as usize } else { 0 };
+			let mut new_ids = vec![NO_DOC; kept];
 			for (idx, entry) in out.entries.iter_mut().enumerate() {
-				entry.doc_id = u32::try_from(idx).expect("tree entry count exceeds u32");
+				let id = u32::try_from(idx).expect("tree entry count exceeds u32");
+				if let Some(new_id) = new_ids.get_mut(entry.doc_id as usize) {
+					*new_id = id;
+				}
+				entry.doc_id = id;
 			}
+			new_ids
+		});
+		if reset_inverted {
 			out.next_doc_id = u32::try_from(out.entries.len()).expect("tree entry count exceeds u32");
 			removed_docs.clear();
 		}
 		out.shrink_to_fit();
-		(out, removed_docs, reset_inverted)
+		(out, removed_docs, new_ids)
 	}
 
 	fn shrink_to_fit(&mut self) {
@@ -1342,6 +1351,7 @@ enum CachedObject {
 	Chunk(Arc<Vec<u8>>),
 }
 
+const NO_DOC: u32 = u32::MAX;
 const DOC_UNINDEXED: u8 = 0;
 const DOC_INDEXED: u8 = 1;
 const DOC_BLOOM_ONLY: u8 = 2;
@@ -1506,6 +1516,20 @@ impl InvertedBase {
 		self.budget.charge(delta);
 		true
 	}
+
+	fn insert_postings(&mut self, tri: u32, list: PostingList) {
+		if list.count > 0 {
+			let cost = list.bytes.len() + 48;
+			self.postings_bytes += cost;
+			self.budget.charge(cost);
+			self.postings.insert(tri, list);
+		}
+	}
+}
+
+struct CarriedIndex {
+	index: InvertedIndex,
+	new_ids: Vec<u32>,
 }
 
 struct InvertedIndex {
@@ -1520,6 +1544,7 @@ struct InvertedIndex {
 	indexed_docs: usize,
 	next_doc_id: u32,
 	generation: u64,
+	carried: Option<Arc<CarriedIndex>>,
 }
 
 impl Drop for InvertedIndex {
@@ -1542,7 +1567,54 @@ impl InvertedIndex {
 			indexed_docs: 0,
 			next_doc_id: doc_count as u32,
 			generation: 0,
+			carried: None,
 		}
+	}
+
+	fn renumbered(&self, new_ids: Vec<u32>, doc_count: usize) -> Self {
+		let mut out = Self::new(doc_count, self.budget.clone());
+		if self.indexed_docs > 0 && !new_ids.is_empty() {
+			let index = self.patch_from(&[], self.next_doc_id, self.live_docs);
+			out.carried = Some(Arc::new(CarriedIndex { index, new_ids }));
+		}
+		out
+	}
+
+	// WHY: Runs in a search worker like compaction; the tree_handle thread only renumbers. Call before reading generation.
+	fn adopt_carried(&mut self) {
+		let Some(carried) = self.carried.take() else { return };
+		let old = &carried.index;
+		let new_id = |id: u32| {
+			carried.new_ids.get(id as usize).copied().filter(|id| *id != NO_DOC && !self.removed_docs.contains(id))
+		};
+		let doc_len = (self.next_doc_id as usize).max(self.base.doc_info.len());
+		let mut base = InvertedBase::with_docs(doc_len, self.live_docs, self.budget.clone());
+		let mut indexed_docs = 0;
+		for old_id in 0..carried.new_ids.len() as u32 {
+			let info = old.doc_info_of(old_id);
+			if info.kind != DOC_UNINDEXED {
+				if let Some(id) = new_id(old_id) {
+					base.doc_info[id as usize] = info;
+					indexed_docs += 1;
+				}
+			}
+		}
+		base.postings.reserve(old.base.postings.len());
+		let added_only = old.added_postings.keys().filter(|tri| !old.base.postings.contains_key(*tri));
+		for &tri in old.base.postings.keys().chain(added_only) {
+			let mut ids: Vec<u32> = old.postings_for(tri).into_iter().filter_map(new_id).collect();
+			ids.sort_unstable();
+			let mut list = PostingList::default();
+			for id in ids {
+				let _ = list.try_push_monotonic(id);
+			}
+			base.insert_postings(tri, list);
+		}
+		self.profile_uuid = old.profile_uuid;
+		self.base = Arc::new(base);
+		self.removed_docs.clear();
+		self.indexed_docs = indexed_docs;
+		self.generation = self.generation.wrapping_add(1);
 	}
 
 	fn ensure_capacity(&mut self, doc_count: usize) {
@@ -1598,6 +1670,7 @@ fn insert_sorted_posting(list: &mut Vec<u32>, doc_id: u32) -> bool {
 }
 
 	fn record_doc(&mut self, profile_uuid: [u8; 16], doc_id: u32, mut info: DocInfo, trigrams: Option<&[u32]>) -> Option<u8> {
+		self.adopt_carried();
 		if self.profile_uuid.is_none() {
 			self.profile_uuid = Some(profile_uuid);
 		}
@@ -1685,6 +1758,7 @@ fn insert_sorted_posting(list: &mut Vec<u32>, doc_id: u32) -> bool {
 			indexed_docs: self.indexed_docs,
 			next_doc_id,
 			generation: self.generation.wrapping_add(1),
+			carried: self.carried.clone(),
 		};
 		for &doc_id in removed {
 			if let Some(prev) = out.added_docs.remove(&doc_id) {
@@ -1728,12 +1802,7 @@ fn insert_sorted_posting(list: &mut Vec<u32>, doc_id: u32) -> bool {
 		for (&tri, plist) in &self.base.postings {
 			let added = self.added_postings.get(&tri).map_or(&[][..], Vec::as_slice);
 			let np = encode_merged_postings(plist.iter(), added, &self.removed_docs);
-			if np.count > 0 {
-				let cost = np.bytes.len() + 48;
-				new_base.postings_bytes += cost;
-				new_base.budget.charge(cost);
-				new_base.postings.insert(tri, np);
-			}
+			new_base.insert_postings(tri, np);
 		}
 		for (&tri, added) in &self.added_postings {
 			if self.base.postings.contains_key(&tri) {
@@ -1744,12 +1813,7 @@ fn insert_sorted_posting(list: &mut Vec<u32>, doc_id: u32) -> bool {
 				added.as_slice(),
 				&self.removed_docs,
 			);
-			if np.count > 0 {
-				let cost = np.bytes.len() + 48;
-				new_base.postings_bytes += cost;
-				new_base.budget.charge(cost);
-				new_base.postings.insert(tri, np);
-			}
+			new_base.insert_postings(tri, np);
 		}
 		self.base = Arc::new(new_base);
 		self.removed_docs.clear();
@@ -2233,22 +2297,18 @@ impl TreeCache {
 		removes: Vec<String>,
 		media: &MediaInterner,
 	) -> bool {
-		let (base, budget) = {
+		let base = {
 			let guard = self.inner.lock().unwrap();
-			(
-				guard.slots.get(&base_snapshot_id).map(|s| (s.tree.clone(), s.inverted.clone())),
-				guard.inverted_budget.clone(),
-			)
+			guard.slots.get(&base_snapshot_id).map(|s| (s.tree.clone(), s.inverted.clone()))
 		};
 		let Some((base_tree, base_inv)) = base else {
 			return false;
 		};
-		let (patched, removed_docs, reset_inverted) = CompactTree::patch(&base_tree, upserts, removes, media);
+		let (patched, removed_docs, new_ids) = CompactTree::patch(&base_tree, upserts, removes, media);
 		let next_doc_id = patched.next_doc_id;
-		let new_inv = if reset_inverted {
-			InvertedIndex::new(patched.len(), budget)
-		} else {
-			base_inv.read().unwrap().patch_from(&removed_docs, next_doc_id, patched.len())
+		let new_inv = match new_ids {
+			Some(new_ids) => base_inv.read().unwrap().renumbered(new_ids, patched.len()),
+			None => base_inv.read().unwrap().patch_from(&removed_docs, next_doc_id, patched.len()),
 		};
 		let bytes = patched.mem_bytes();
 		let mut guard = self.inner.lock().unwrap();
@@ -4153,6 +4213,7 @@ impl<'a> InvFlushGuard<'a> {
 		// WHY: parallel prefetch workers collect updates out of doc_id order; sorting preserves O(1) monotonic varint appends.
 		self.updates.sort_unstable_by_key(|u| u.doc_id);
 		let mut guard = inv.write().unwrap();
+		guard.adopt_carried();
 		let can_update = *inv_candidates_gen == Some(guard.generation);
 		let had_indexed = guard.indexed_docs > 0;
 		let query_is_all = matches!(trigram_query, CompiledTrigramQuery::All);
@@ -6529,7 +6590,7 @@ mod tests {
 		let mut base = CompactTree::from_wire(&[e0], &media);
 		base.next_doc_id = u32::MAX - 1;
 		let (patched, removed, reset) = CompactTree::patch(&base, vec![e1.clone()], Vec::new(), &media);
-		assert!(reset);
+		assert_eq!(reset, Some(Vec::new()));
 		assert!(removed.is_empty());
 		assert_eq!(patched.len(), 2);
 		assert_eq!(patched.entries[0].doc_id, 0);
@@ -6539,7 +6600,8 @@ mod tests {
 		let mut churned = patched;
 		churned.next_doc_id = 1025;
 		let (dense, dense_removed, dense_reset) = CompactTree::patch(&churned, vec![e1], Vec::new(), &media);
-		assert!(dense_reset);
+		let new_ids = dense_reset.unwrap();
+		assert_eq!((new_ids[0], new_ids[1]), (0, NO_DOC), "b.ts was written again");
 		assert!(dense_removed.is_empty());
 		assert_eq!(dense.len(), 2);
 		assert_eq!(dense.entries[0].doc_id, 0);
@@ -6620,6 +6682,40 @@ mod tests {
 		let compiled = CompiledTrigramQuery::from_query(&TrigramQuery::Exact(tri));
 		let got = patched.eval_query(&compiled).unwrap();
 		assert_eq!(got, vec![1, 2, 3, 5, 7, 8, 9, 10]);
+	}
+
+	#[test]
+	fn a_renumbered_index_keeps_what_was_indexed() {
+		let budget = Arc::new(InvertedBudget::new(4 * 1024 * 1024));
+		let profile = [7u8; 16];
+		let info = DocInfo { kind: DOC_INDEXED, long_lines_1m: 0, max_line_bytes: 32 };
+		let (common, late) = (0x616263u32, 0x646566u32);
+		let hits = |inv: &InvertedIndex, tri: u32| {
+			inv.eval_query(&CompiledTrigramQuery::from_query(&TrigramQuery::Exact(tri))).unwrap()
+		};
+		{
+			let mut old = InvertedIndex::new(4, budget.clone());
+			for doc_id in 0..4 {
+				old.record_doc(profile, doc_id, info, Some(&[common]));
+			}
+			let mut old = old.patch_from(&[1], 6, 5);
+			old.record_doc(profile, 5, info, Some(&[common, late]));
+
+			let new_ids = vec![3, NO_DOC, 0, 2, 4, 1];
+			let renumbered = old.renumbered(new_ids, 5);
+			drop(old);
+			assert_eq!(renumbered.indexed_docs, 0);
+			let mut patched = renumbered.patch_from(&[2], 6, 5);
+			let bloom = DocInfo { kind: DOC_BLOOM_ONLY, ..info };
+			assert_eq!(patched.record_doc(profile, 3, bloom, None), None, "an exact entry is not downgraded");
+			assert_eq!(patched.record_doc(profile, 5, info, Some(&[common])), Some(DOC_INDEXED));
+			assert_eq!(hits(&patched, common), vec![0, 1, 3, 5]);
+			assert_eq!(hits(&patched, late), vec![1]);
+			assert_eq!(patched.indexed_docs, 4);
+			assert_eq!(patched.doc_info_of(2).kind, DOC_UNINDEXED);
+			assert_eq!(patched.doc_info_of(4).kind, DOC_UNINDEXED);
+		}
+		assert_eq!(budget.used(), 0);
 	}
 
 	#[test]
