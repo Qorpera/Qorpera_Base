@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1054,
-	lastMigration: "20261001538000_a_threads_letters.sql",
-	migrationsSha256: "31d2438a068b944f7f31a4633e3813f60215459625e2a20c86ec4ec01372a1d9",
-	rpcCount: 3756,
+	migrationCount: 1055,
+	lastMigration: "20261001542000_a_thread_asks_aloud.sql",
+	migrationsSha256: "848597dad3a2960ac351889bb42a6e0720b2ba7aec062d64b78978854e819829",
+	rpcCount: 3757,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3525,6 +3525,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_answered: { overloads: [{ r: ["p_thread_id","p_call","p_key"], o: [] }], roles: [] },
 	qorpera_thread_answers_with: { overloads: [{ r: ["p_thread_id","p_call","p_key","p_answer"], o: [] }], roles: [] },
 	qorpera_thread_asks: { overloads: [{ r: ["p_binding","p_key","p_question"], o: [] }], roles: ["service_role"] },
+	qorpera_thread_asks_now: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_thread_begins: { overloads: [{ r: ["p_profile_id","p_payer","p_started_by","p_goal","p_name","p_client_id"], o: [] }], roles: [] },
 	qorpera_thread_build_fails: { overloads: [{ r: ["p_session","p_kind","p_change","p_error"], o: [] }], roles: [] },
 	qorpera_thread_bundle: { overloads: [{ r: ["p_hand_in","p_base"], o: [] }], roles: [] },
@@ -3642,7 +3643,7 @@ export const RPC_CATALOG = {
 	qorpera_threads_open: { overloads: [{ r: ["p_owner"], o: [] }], roles: [] },
 	qorpera_threads_pass: { overloads: [{ r: ["p_at"], o: [] }], roles: [] },
 	qorpera_threads_payer: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
-	qorpera_threads_wait_for_a_yes: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
+	qorpera_threads_wait_for_somebody: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_to_prove_add: { overloads: [{ r: ["p_profile_id","p_place","p_says"], o: ["p_shown_when","p_if_false","p_rank"] }], roles: [] },
 	qorpera_to_prove_asks: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_to_prove_asks_verdict: { overloads: [{ r: [], o: [] }], roles: [] },
