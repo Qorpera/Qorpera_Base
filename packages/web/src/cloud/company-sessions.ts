@@ -242,6 +242,9 @@ function parseWork(value: unknown): CompanyWork[] {
 }
 
 const MAIL_THREAD = /^[A-Za-z0-9_-]{43}$/;
+// WHY: anybody outside writes their name and subject as they like, blank or without an end, and that must not hide their letter.
+const written = (value: unknown): unknown =>
+	typeof value === "string" ? [...value.trim()].slice(0, 300).join("") || null : value;
 
 function parseNeed(value: unknown): CompanyNeed[] {
 	const need = cloudRecord(value, "company need");
@@ -251,8 +254,8 @@ function parseNeed(value: unknown): CompanyNeed[] {
 	return [
 		{
 			kind,
-			title: text(need.title, "company need title"),
-			what: text(need.what, "company need"),
+			title: text(mailThread ? written(need.title) : need.title, "company need title"),
+			what: text(mailThread ? written(need.what) : need.what, "company need"),
 			count: boundedInteger(need.count, "company need count", 0, MANY),
 			surfaceSlug: text(need.surfaceSlug, "company need interface"),
 			surfaceTitle: text(need.surfaceTitle, "company need interface"),

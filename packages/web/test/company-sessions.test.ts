@@ -353,6 +353,19 @@ describe("the read", () => {
 		expect(parseCompanySessions(answer).needs.map(({ kind, mailThread }) => [kind, mailThread])).toEqual([
 			["letter_unanswered", "m".repeat(43)],
 		]);
+		answer.needs = [
+			{ ...letter, title: "  ", what: "" },
+			{ ...letter, title: "\u2003", what: "\n" },
+		];
+		const blank = parseCompanySessions(answer).needs;
+		expect(blank.map(({ title, what }) => [title, what])).toEqual([
+			[null, null],
+			[null, null],
+		]);
+		expect(needName(blank[0]!, names)).toBe("Letter from Unknown sender");
+		answer.needs = [{ ...letter, title: "😀".repeat(5_000), what: "x".repeat(9_000) }];
+		const [long] = parseCompanySessions(answer).needs;
+		expect([[...long!.title!].length, long!.what!.length]).toEqual([300, 300]);
 	});
 
 	it("leaves out the one element it cannot read, not the whole page", () => {
