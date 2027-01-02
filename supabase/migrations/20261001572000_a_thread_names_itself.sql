@@ -13,20 +13,28 @@ returns text language sql immutable set search_path = '' as $$
 	select regexp_replace(normalize(p_name, NFC), '[\u0001-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffc]', '', 'g')
 $$;
 
+create function public.qorpera_name_words(p_name text)
+returns text[] language sql immutable set search_path = '' as $$
+	select array_remove(regexp_split_to_array(lower(normalize(coalesce(p_name, ''), NFC)), '[^[:alnum:]]+'), '')
+$$;
+
 create function public.qorpera_thread_name_refused(p_thread public.qorpera_threads, p_name text)
 returns jsonb language sql stable security definer set search_path = '' as $$
 	select case
 		when p_name !~ '^[A-Za-zÀ-ÖØ-öø-ɏ][A-Za-zÀ-ÖØ-öø-ɏ0-9&''’+,-]*( [A-Za-zÀ-ÖØ-öø-ɏ0-9&''’+,-]+){0,2}$' collate "C" or char_length(p_name) > 40 then
 			public.qorpera_thread_refuses('not_allowed', 'A name is two or three words in the language of the company, at most 40 characters, for what you take care of and not for how. Letters, no address and no quotation marks. For example: Bookings and repairs.')
-		when exists (select 1 from public.qorpera_threads as other where other.profile_id = p_thread.profile_id and other.id <> p_thread.id and other.state <> 'ended' and public.qorpera_same_words(other.name, p_name)) then
-			public.qorpera_thread_refuses('taken', 'Another thread is called that already. Take a name that says what you take care of and it does not.')
-		when public.qorpera_same_words(p_name, any_name.it) then public.qorpera_thread_refuses('taken', 'Somebody is called that. A name is for the work, and nobody may take you for somebody else.') end
-	from (select (select known.it from (
-			select 'Qorpera' as it union all select 'Claude' union all select 'Co-Founder' union all select 'Cofounder' union all select 'Admin' union all select 'Support'
-			union all select member.display_name from public.qorpera_profile_members as member where member.profile_id = p_thread.profile_id
-			union all select split_part(btrim(member.display_name), ' ', 1) from public.qorpera_profile_members as member where member.profile_id = p_thread.profile_id
-			union all select staff.display_name from public.qorpera_profile_staff as staff where staff.profile_id = p_thread.profile_id) as known
-		where nullif(btrim(known.it), '') is not null and public.qorpera_same_words(known.it, p_name) limit 1) as it) as any_name
+		when lower(p_name) ~ 'qorpera|claude|co-?founder' or exists (select 1 from public.qorpera_profile_members as member cross join lateral unnest(public.qorpera_name_words(member.display_name)) as part(word)
+				where member.profile_id = p_thread.profile_id and char_length(part.word) > 1 and (part.word = any (said.words) or part.word || 's' = any (said.words)))
+			or exists (select 1 from public.qorpera_profile_staff as staff where staff.profile_id = p_thread.profile_id and public.qorpera_name_words(staff.display_name) <> '{}'
+				and position(' ' || array_to_string(public.qorpera_name_words(staff.display_name), ' ') || ' ' in said.spaced) > 0) then
+			public.qorpera_thread_refuses('taken', 'Somebody is called that. A name is for the work, and nobody may take you for somebody else.')
+		when exists (select 1 from public.qorpera_threads as other where other.profile_id = p_thread.profile_id and other.id <> p_thread.id and other.state <> 'ended' and public.qorpera_name_words(other.name) <> '{}'
+				and position(' ' || array_to_string(public.qorpera_name_words(other.name), ' ') || ' ' in said.spaced) > 0) then
+			public.qorpera_thread_refuses('taken', 'Another thread is called that already, or a part of it. Take a name that says what you take care of and it does not.')
+		-- WHY: these stand on the page for how something is or what somebody is to do. The list is a help and no wall: the page also shows what kind of thing it is.
+		when said.words && '{yes,no,waits,waiting,error,failed,stopped,paused,ready,live,done,approve,approved,account,locked,login,password,urgent,admin,support,ja,nej,venter,fejl,fejlet,stoppet,pause,klar,færdig,godkend,godkendt,konto,spærret,låst,adgangskode,haster}'::text[] then
+			public.qorpera_thread_refuses('not_allowed', 'One of these words says how something stands, or what somebody is to do. Take a name for what you take care of.') end
+	from (select public.qorpera_name_words(p_name) as words, ' ' || array_to_string(public.qorpera_name_words(p_name), ' ') || ' ' as spaced) as said
 $$;
 
 create function public.qorpera_thread_names_itself(p_binding jsonb, p_name text)
@@ -88,6 +96,6 @@ begin
 	end loop;
 end $do$;
 
-revoke all on function public.qorpera_thread_goal_name(text), public.qorpera_thread_plain_name(text), public.qorpera_thread_name_refused(public.qorpera_threads, text), public.qorpera_thread_names_itself(jsonb, text), public.qorpera_thread_name_wanted(public.qorpera_threads, integer)
+revoke all on function public.qorpera_thread_goal_name(text), public.qorpera_name_words(text), public.qorpera_thread_plain_name(text), public.qorpera_thread_name_refused(public.qorpera_threads, text), public.qorpera_thread_names_itself(jsonb, text), public.qorpera_thread_name_wanted(public.qorpera_threads, integer)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 grant execute on function public.qorpera_thread_names_itself(jsonb, text) to service_role;
