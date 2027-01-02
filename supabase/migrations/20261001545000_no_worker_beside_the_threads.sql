@@ -28,7 +28,7 @@ returns boolean language sql stable security definer set search_path = '' as $$
 	select p_session.surface_session_id is null and not public.qorpera_surface_is_preview_builder(p_session.worker_id) and public.qorpera_threads_would_hand_in(p_session.profile_id, p_session.repository)
 $$;
 
--- WHY: the switch and the claim wait for each other, so that no turn is claimed unseen while threads are switched on.
+-- WHY: the switch and the claim wait for each other, so that no turn is claimed unseen while threads are switched on. A turn whose lease has run out puts nothing on main any more, and the next claim ends it.
 create function public.qorpera_threads_wait_for_workers()
 returns trigger language plpgsql security definer set search_path = '' as $$
 declare v_turns text;
@@ -37,7 +37,7 @@ begin
 	select string_agg(format('"%s" (%s, in %s/%s)', worker.title, staff.display_name, session.repository ->> 'owner', session.repository ->> 'name'), ' and ' order by session.started_at, worker.id) into v_turns
 	from public.qorpera_coding_sessions as session join public.qorpera_runtime_workers as worker on worker.id = session.worker_id
 	join public.qorpera_profile_staff as staff on staff.profile_id = worker.profile_id and staff.staff_agent_id = worker.staff_agent_id
-	where session.profile_id = new.profile_id and session.phase in ('preparing', 'running', 'publishing') and public.qorpera_coding_lands_beside_threads(session);
+	where session.profile_id = new.profile_id and session.phase in ('preparing', 'running', 'publishing') and session.lease_until > clock_timestamp() and public.qorpera_coding_lands_beside_threads(session);
 	if v_turns is not null then raise exception 'Threads stay off. Wait until % has finished: what it makes goes past the hand-in', v_turns using errcode = '55000'; end if;
 	return new;
 end $$;

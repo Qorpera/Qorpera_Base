@@ -105,6 +105,12 @@ begin
 	update public.qorpera_coding_sessions set claim_after = null where worker_id = v_worker;
 	v_turn := pg_temp.cwf_coding_turn(v_worker);
 	perform pg_temp.nw_is('4: also while it works', pg_temp.nw_switch(), v_waits);
+	begin
+		update public.qorpera_coding_sessions set lease_until = clock_timestamp() - interval '1 second' where worker_id = v_worker;
+		perform pg_temp.nw_is('4: but not for one whose machine is gone', pg_temp.nw_switch(), 'on');
+		perform pg_temp.nw_is('4: the next claim ends that', pg_temp.nw_claimed(v_worker) || ', ' || pg_temp.nw_worker(v_worker), 'nothing, failed, failed, waiting, executor-lease-expired');
+		raise exception using errcode = 'PT001';
+	exception when sqlstate 'PT001' then null; end;
 	perform pg_temp.nw_done(v_turn, v_worker);
 	perform pg_temp.nw_is('4: not any more when it has finished', pg_temp.nw_switch(), 'on');
 	perform pg_temp.nw_is('4: and nothing is taken from it', pg_temp.nw_worker(v_worker), 'succeeded, completed, waiting');
