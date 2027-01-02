@@ -46,7 +46,7 @@ end $$;
 set local session_replication_role = replica;
 update public.qorpera_profile_members set role = 'viewer' where profile_id = pg_temp.clp_company() and user_id not in (pg_temp.cis_dana(), pg_temp.ag_ida(), pg_temp.ag_olga());
 set local session_replication_role = origin;
-create function pg_temp.ag_mails() returns void language sql as $$ create or replace function public.qorpera_agreement_mails_on() returns boolean language sql stable security definer set search_path = '' as 'select true' $$;
+create function pg_temp.ag_mails() returns void language sql as $$ select pg_temp.tr_letters_on() $$;
 savepoint ag_ready;
 
 do $$

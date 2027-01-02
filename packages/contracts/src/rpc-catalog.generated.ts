@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1060,
-	lastMigration: "20261001553000_a_first_letter_waits_for_a_yes.sql",
-	migrationsSha256: "b200347f67b3bf8aa78c31260f5e7985dd8fea8b3859c9fa5041b47c01a5de35",
-	rpcCount: 3784,
+	migrationCount: 1061,
+	lastMigration: "20261001568000_letters_for_one_company.sql",
+	migrationsSha256: "2f358ec0cfdaeebf61437e301ee60ee8ddba04f484e0ddd32b35e7f0b92fb2f1",
+	rpcCount: 3789,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3499,6 +3499,7 @@ export const RPC_CATALOG = {
 	qorpera_switch_off_login_pair: { overloads: [{ r: ["p_profile_id","p_member_id","p_old_connection_id","p_new_connection_id"], o: [] }], roles: [] },
 	qorpera_switch_off_replaced_by_account_logins: { overloads: [{ r: ["p_principal_id","p_capability_sha256"], o: [] }], roles: [] },
 	qorpera_switch_off_replaced_node_logins: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256"], o: [] }], roles: [] },
+	qorpera_switch_thread_letters: { overloads: [{ r: ["p_profile_id","p_on"], o: [] }], roles: [] },
 	qorpera_sync_account_display_name: { overloads: [{ r: [], o: [] }], roles: ["service_role"] },
 	qorpera_sync_company_file_listener: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_sync_machine_standbys: { overloads: [{ r: ["p_owner","p_machine_id_sha256","p_placement_ids"], o: [] }], roles: ["service_role"] },
@@ -3581,8 +3582,12 @@ export const RPC_CATALOG = {
 	qorpera_thread_letter_asks: { overloads: [{ r: ["p_binding","p_request"], o: [] }], roles: ["service_role"] },
 	qorpera_thread_letter_goes: { overloads: [{ r: ["p_review"], o: [] }], roles: [] },
 	qorpera_thread_letter_held: { overloads: [{ r: ["p_run_id","p_request"], o: [] }], roles: [] },
+	qorpera_thread_letter_may_go: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_thread_letter_subject: { overloads: [{ r: ["p_arguments"], o: [] }], roles: [] },
 	qorpera_thread_letters_lock: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
+	qorpera_thread_letters_on: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
+	qorpera_thread_letters_switched_on: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
+	qorpera_thread_letters_taken_back: { overloads: [{ r: [], o: ["p_profile_id"] }], roles: [] },
 	qorpera_thread_line: { overloads: [{ r: ["p_text","p_key","p_chars"], o: ["p_needed"] }], roles: [] },
 	qorpera_thread_mails: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_thread_main_moved: { overloads: [{ r: [], o: [] }], roles: [] },

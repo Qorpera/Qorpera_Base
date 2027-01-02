@@ -58,7 +58,7 @@ create function pg_temp.mr_is(p_what text, p_got text, p_wanted text) returns vo
 	select pg_temp.base_assert(p_got is not distinct from p_wanted, format('%s: %s instead of %s', p_what, coalesce(p_got, 'nothing'), coalesce(p_wanted, 'nothing')))
 $$;
 select pg_temp.mr_ready();
-create or replace function public.qorpera_agreement_mails_on() returns boolean language sql stable security definer set search_path = '' as 'select true';
+select pg_temp.tr_letters_on();
 create function pg_temp.mr_has(p_letters jsonb) returns text language sql as $$
 	select coalesce(string_agg(format('%s: %s', letter.value ->> 'subject', coalesce((letter.value #>> '{hasIt,agent}') || ', ' || (letter.value #>> '{hasIt,routine}'), case when letter.value ? 'hasIt' then 'nobody' else 'not said' end)),
 		'; ' order by letter.value ->> 'subject'), 'none') from jsonb_array_elements(p_letters) as letter(value)

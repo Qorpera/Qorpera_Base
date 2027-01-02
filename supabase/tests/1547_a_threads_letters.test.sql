@@ -41,6 +41,7 @@ begin
 	update public.qorpera_profile_members set role = 'admin' where profile_id = pg_temp.clp_company() and user_id = pg_temp.cis_dana();
 	perform pg_temp.lw_mailbox();
 	v := pg_temp.tr_starts();
+	perform pg_temp.tr_letters_on();
 	perform public.qorpera_thread_begins(pg_temp.clp_company(), pg_temp.cis_dana(), 'Dana', 'People nearby find us by themselves.', 'Being found', null);
 	perform pg_temp.lw_as(pg_temp.cis_dana());
 	return v;
