@@ -39,7 +39,7 @@ create function pg_temp.mw_to(p_jobs jsonb) returns text language sql as $$
 	select coalesce(string_agg(format('%s %s/%s', split_part(job.value ->> 'recipient_email', '@', 1), job.value ->> 'still', job.value ->> 'count'), ', ' order by job.value ->> 'recipient_email'), 'nobody') from jsonb_array_elements(p_jobs) as job(value)
 $$;
 create function pg_temp.mw_says(p_jobs jsonb, p_who text) returns text language sql as $$
-	select string_agg(concat_ws(', ', thing.value ->> 'kind', thing.value ->> 'name', thing.value ->> 'says', thing.value ->> 'stands'), '; ' order by thing.place) from jsonb_array_elements(p_jobs) as job(value), jsonb_array_elements(job.value -> 'things') with ordinality as thing(value, place) where job.value ->> 'recipient_email' like p_who || '%'
+	select string_agg(concat_ws(', ', thing.value ->> 'kind', thing.value ->> 'name', thing.value ->> 'named_by', thing.value ->> 'says', thing.value ->> 'stands'), '; ' order by thing.place) from jsonb_array_elements(p_jobs) as job(value), jsonb_array_elements(job.value -> 'things') with ordinality as thing(value, place) where job.value ->> 'recipient_email' like p_who || '%'
 $$;
 create function pg_temp.mw_ends(p_job jsonb, p_error text default null, p_again boolean default false) returns text language sql as $$
 	select pg_temp.cis_service(format('select to_jsonb(public.qorpera_finish_waiting_mail(%L, %L, %L, %L, %L))', p_job ->> 'mail_id', p_job ->> 'lease_id', case when p_error is null then 'sent-1' end, p_error, p_again)) #>> '{}'
@@ -65,7 +65,7 @@ begin
 	perform pg_temp.base_assert(public.qorpera_login_mail_tick(), '1: it is handed over, with the login mails off');
 	v := pg_temp.mw_claims();
 	v_job := v -> 0;
-	perform pg_temp.mw_is('2: one mail, with what it asks, in its own words', pg_temp.mw_to(v) || ': ' || pg_temp.mw_says(v, pg_temp.mw_dana()), pg_temp.mw_dana() || ' 0/1: question, Booking, Which hours are right?, goes_on');
+	perform pg_temp.mw_is('2: one mail, with what it asks, in its own words', pg_temp.mw_to(v) || ': ' || pg_temp.mw_says(v, pg_temp.mw_dana()), pg_temp.mw_dana() || ' 0/1: question, Booking, member, Which hours are right?, goes_on');
 	perform pg_temp.base_assert(v_job @> jsonb_build_object('language', 'da', 'things', jsonb_build_array(jsonb_build_object('link', format('thread/%s/%s', (pg_temp.tr_thread()).id, v_ask), 'profile_id', pg_temp.clp_company(), 'number', 1)))
 		and v_job ? 'time_zone' and v_job #> '{things,0}' ? 'company' and not v_job #> '{things,0}' ? 'key' and (v_job #>> '{things,0,since}')::timestamptz < clock_timestamp() - interval '119 minutes', '2: with its link, since when, and the clock of the one who reads it: ' || v_job::text);
 	perform pg_temp.mw_is('2: while it is being sent no other takes it', pg_temp.mw_to(pg_temp.mw_claims()), 'nobody');
@@ -73,7 +73,7 @@ begin
 	perform pg_temp.tr_over(v_binding);
 	update public.qorpera_waiting_mails set next_try_at = clock_timestamp();
 	v := pg_temp.mw_claims();
-	perform pg_temp.mw_is('3: goes as the same mail, as things stand then', pg_temp.mw_says(v, pg_temp.mw_dana()), 'question, Booking, Which hours are right?, still');
+	perform pg_temp.mw_is('3: goes as the same mail, as things stand then', pg_temp.mw_says(v, pg_temp.mw_dana()), 'question, Booking, member, Which hours are right?, still');
 	perform pg_temp.base_assert(v #> '{0,mail_id}' = v_job -> 'mail_id' and v #>> '{0,still}' = '1' and pg_temp.cis_error(format('select to_jsonb(pg_temp.mw_ends(%L))', v_job)) like '55000%' and pg_temp.mw_ends(v -> 0) = 'sent', '3: held by one sender: ' || v::text);
 
 	perform pg_temp.mw_later('1 hour');
@@ -135,7 +135,7 @@ begin
 	perform pg_temp.mw_is('9: and to no viewer', public.qorpera_waiting_for(pg_temp.ag_rita(), clock_timestamp())::text, '[]');
 	v := pg_temp.mw_claims();
 	v_shop := pg_temp.tr_hand_in('shop');
-	perform pg_temp.mw_is('9: each in one mail', pg_temp.mw_says(v, 'ida39'), 'changes, Booking, Work 2, goes_on; changes, Booking, Work 3, goes_on');
+	perform pg_temp.mw_is('9: each in one mail', pg_temp.mw_says(v, 'ida39'), 'changes, Booking, member, Work 2, goes_on; changes, Booking, member, Work 3, goes_on');
 	perform pg_temp.base_assert(v::text like '%' || format('thread/%s/%s', v_shop.thread_id, v_shop.id) || '%', '9: with a link for each to its card: ' || v::text);
 	perform pg_temp.mw_ends(job.value) from jsonb_array_elements(v) as job(value);
 
@@ -149,7 +149,7 @@ begin
 	perform pg_temp.mw_later('10 minutes');
 	perform pg_temp.mw_is('10: the day after something new waits', pg_temp.mw_look(), 'Dana, Ida, Olga');
 	v := pg_temp.mw_claims();
-	perform pg_temp.mw_is('10: an ordinary session as well, first what stands still, and what waited before beside it', pg_temp.mw_says(v, 'ida39'), 'question, Opening hours, Are you open at Easter?, still; changes, Booking, Work 2, goes_on; changes, Booking, Work 3, goes_on');
+	perform pg_temp.mw_is('10: an ordinary session as well, first what stands still, and what waited before beside it', pg_temp.mw_says(v, 'ida39'), 'question, Opening hours, Are you open at Easter?, still; changes, Booking, member, Work 2, goes_on; changes, Booking, member, Work 3, goes_on');
 	perform pg_temp.base_assert(v::text like '%session/15570000-0000-4000-8000-000000000001%', '10: with its link: ' || v::text);
 end $$;
 rollback to savepoint mw_ready;
@@ -160,8 +160,12 @@ begin
 	perform pg_temp.mw_on();
 	perform pg_temp.ag_makes(v_binding, 'a');
 	perform pg_temp.mw_is('11: an agreement has its own mail', (public.qorpera_waiting_for(pg_temp.ag_olga(), clock_timestamp() + interval '2 hours'))::text, '[]');
-	perform pg_temp.mw_is('12: letters nobody has answered', (select concat_ws(', ', thing.name, thing.says, thing.number, thing.stands, thing.link) from public.qorpera_waiting_in_needs(pg_temp.clp_company(), jsonb_build_array(jsonb_build_object('kind', 'letter_unanswered', 'title', 'Anna', 'what', 'Prices',
-		'count', 2, 'sessionId', null, 'mailThread', repeat('x', 43), 'since', clock_timestamp()))) as thing), 'Anna, Prices, 2, s/inbox/' || repeat('x', 43));
+	perform pg_temp.mw_is('12: letters nobody has answered', (select concat_ws(', ', thing.name, coalesce(thing.named_by, 'a stranger'), thing.says, thing.number, thing.stands, thing.link) from public.qorpera_waiting_in_needs(pg_temp.clp_company(), jsonb_build_array(jsonb_build_object('kind', 'letter_unanswered', 'title', 'Anna', 'what', 'Prices',
+		'count', 2, 'sessionId', null, 'mailThread', repeat('x', 43), 'since', clock_timestamp()))) as thing), 'Anna, a stranger, Prices, 2, s/inbox/' || repeat('x', 43));
+	perform pg_temp.mw_is('12: an agent''s name is the company''s, a title nobody''s, and a kind without words is left out', (select string_agg(concat_ws(' ', thing.kind, coalesce(thing.named_by, 'nobody')), ', ' order by thing.kind) from public.qorpera_waiting_in_needs(pg_temp.clp_company(), jsonb_build_array(
+		jsonb_build_object('kind', 'approval', 'title', null, 'what', 'Pay', 'count', 1, 'staffAgentId', pg_temp.cwf_alice(), 'conversationId', extensions.gen_random_uuid(), 'since', clock_timestamp()),
+		jsonb_build_object('kind', 'question', 'title', 'Opening hours', 'what', 'When?', 'count', 1, 'surfaceSlug', 'shop', 'sessionId', extensions.gen_random_uuid(), 'since', clock_timestamp()),
+		jsonb_build_object('kind', 'something_new', 'title', 'X', 'count', 1, 'since', clock_timestamp()))) as thing), 'approval company, question nobody');
 	perform pg_temp.mw_is('13: a stranger to all this', pg_temp.cis_error('select public.qorpera_read_mail_choices()') || ' ' || pg_temp.cis_member_error(pg_temp.cis_dana(), 'select public.qorpera_set_mail_choice(''login'', true)') || ' ' || pg_temp.cis_member_error(pg_temp.cis_dana(), 'select to_jsonb(public.qorpera_tell_app_time_zone(''Mars/Base'')::text)'),
 		'42501 Sign in to choose your mails 22023 There is no such mail to choose 22023 Time zone is unknown');
 end $$;
@@ -186,4 +190,20 @@ begin
 		exception when sqlstate 'PT001' then null; end;
 		perform pg_temp.mw_is('14: one that is to be tried again, and ' || v_what.what, v::text, case v_what.what when 'nothing' then '{"goes": true, "over": false}' else '{"goes": false, "over": true}' end);
 	end loop;
+end $$;
+rollback to savepoint mw_ready;
+
+do $$
+declare v_binding jsonb := pg_temp.tr_starts(); v jsonb;
+begin
+	perform pg_temp.mw_on();
+	perform pg_temp.mw_asks(v_binding, 'a', 'Which hours are right?');
+	perform pg_temp.mw_later('2 hours');
+	perform pg_temp.mw_look();
+	v := pg_temp.mw_claims();
+	perform pg_temp.mw_is('15: a sender that had nothing to say', pg_temp.mw_ends(v -> 0, 'NOTHING_TO_SAY'), 'nothing');
+	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_waiting_mails), '15: and that was no mail');
+	perform pg_temp.base_assert(pg_temp.cis_error(format('select to_jsonb(pg_temp.mw_ends(%L, ''NOTHING_TO_SAY''))', v -> 0)) like '55000%', '15: once');
+	perform pg_temp.mw_later('10 minutes');
+	perform pg_temp.mw_is('15: has not used up the day', pg_temp.mw_look(), 'Dana');
 end $$;

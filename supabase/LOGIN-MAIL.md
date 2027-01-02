@@ -127,8 +127,15 @@ function `login-mail` sends this mail, at the same tick, with the same settings.
 question to the one whose plan pays and work that waits for a yes. An agreement has its own mail. A viewer gets none.
 
 **What it says:** who, in the agent's own words what, since when, and whether the agent stands still or works on something else,
-where the platform knows it. A link for each thing to its card; no yes by mail. In the words of an agent, nothing stays that a mail
-program would make a link of: `shop.dk` is written `shop·dk`. What a stranger called their letter is left out.
+where the platform knows it. A link for each thing to its card; no yes by mail.
+
+**What a stranger chose leads nothing.** The subject and the headings are words of ours. A name leads the subject only when a member gave it: that is a thread's
+name. An agent's name may lead a heading. The title of a session may have come from a stranger through an agent, so it stands in the body, in quotation
+marks. What somebody outside calls themself stands there too, at most 40 characters, without a number to call and without a colon; if nothing
+sensible is left, it is left out. What they called their letter is always left out. In all of it, nothing stays that a mail program would make a
+link of: `shop.dk` is written `shop·dk`.
+
+A kind in "Needs you" that the mail has no words for is left out and stops nobody's mail. If nothing else is left, no mail goes and the day is not used up.
 
 ## Switch
 

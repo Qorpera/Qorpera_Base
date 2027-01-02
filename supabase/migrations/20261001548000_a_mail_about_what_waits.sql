@@ -74,22 +74,23 @@ $$;
 
 -- WHY: what stands still is said only where the platform knows it. An agent that asked may be at work elsewhere, and then the page says nothing of it either.
 create function public.qorpera_waiting_in_threads(p_profile_id uuid, p_user_id uuid)
-returns table (key text, kind text, name text, says text, number integer, since timestamptz, stands text, link text) language sql stable security definer set search_path = '' as $$
+returns table (key text, kind text, name text, named_by text, says text, number integer, since timestamptz, stands text, link text) language sql stable security definer set search_path = '' as $$
 	with own as (
 		select thread as itself, case when standing.now = 'needs_you' then 'still' when standing.now in ('working', 'next', 'being_tried', 'waits_for_place') then 'goes_on' end as stands
 		from public.qorpera_threads as thread cross join lateral public.qorpera_thread_now(thread) as standing where thread.profile_id = p_profile_id and thread.state <> 'ended'
 	)
-	select 'ask:' || (asks.told ->> 'askId'), 'question', (own.itself).name, asks.told ->> 'says', 1, (asks.told ->> 'at')::timestamptz, own.stands, format('thread/%s/%s', (own.itself).id, asks.told ->> 'askId')
+	select 'ask:' || (asks.told ->> 'askId'), 'question', (own.itself).name, 'member', asks.told ->> 'says', 1, (asks.told ->> 'at')::timestamptz, own.stands, format('thread/%s/%s', (own.itself).id, asks.told ->> 'askId')
 	from own cross join lateral (select public.qorpera_thread_asks_now(own.itself) as told offset 0) as asks where (own.itself).payer_user_id = p_user_id and asks.told is not null
 	union all
-	select format('hand_in:%s:%s', waits.told ->> 'handInId', waits.told ->> 'since'), 'changes', (own.itself).name, waits.told ->> 'title', 1, (waits.told ->> 'since')::timestamptz, own.stands, format('thread/%s/%s', (own.itself).id, waits.told ->> 'handInId')
+	select format('hand_in:%s:%s', waits.told ->> 'handInId', waits.told ->> 'since'), 'changes', (own.itself).name, 'member', waits.told ->> 'title', 1, (waits.told ->> 'since')::timestamptz, own.stands, format('thread/%s/%s', (own.itself).id, waits.told ->> 'handInId')
 	from own cross join lateral jsonb_array_elements(public.qorpera_thread_waits(own.itself)) as waits(told)
 $$;
 
+-- WHY: only the kinds the mail has words for, so that a new one in Needs you stops nobody's mail. named_by says whose name leads: a member gave a thread its name, an agent's name is the company's, and a title may have come from a stranger through an agent.
 create function public.qorpera_waiting_in_needs(p_profile_id uuid, p_needs jsonb)
-returns table (key text, kind text, name text, says text, number integer, since timestamptz, stands text, link text) language sql stable security definer set search_path = '' as $$
+returns table (key text, kind text, name text, named_by text, says text, number integer, since timestamptz, stands text, link text) language sql stable security definer set search_path = '' as $$
 	select concat_ws(':', need.told ->> 'kind', coalesce(need.told ->> 'sessionId', need.told ->> 'mailThread', need.told ->> 'conversationId', need.told ->> 'surfaceSlug'), need.told ->> 'count', md5(coalesce(need.told ->> 'what', ''))), need.told ->> 'kind',
-		coalesce((select staff.display_name from public.qorpera_profile_staff as staff where staff.profile_id = p_profile_id and staff.staff_agent_id = (need.told ->> 'staffAgentId')::uuid), need.told ->> 'title', need.told ->> 'surfaceTitle'),
+		coalesce(agent.display_name, need.told ->> 'title', need.told ->> 'surfaceTitle'), case when agent.display_name is not null then 'company' end,
 		need.told ->> 'what', (need.told ->> 'count')::integer, (need.told ->> 'since')::timestamptz, case when need.told ->> 'kind' = 'question' then 'still' end,
 		case when need.told ->> 'kind' like 'letter%' and need.told ->> 'sessionId' is not null then 'letters/' || (need.told ->> 'sessionId')
 			when need.told ->> 'mailThread' is not null then 's/inbox/' || (need.told ->> 'mailThread')
@@ -97,7 +98,8 @@ returns table (key text, kind text, name text, says text, number integer, since 
 			when need.told ->> 'surfaceSlug' is not null and need.told ->> 'sessionId' is not null then 'session/' || (need.told ->> 'sessionId')
 			when need.told ->> 'surfaceSlug' is not null then 'thing/' || (need.told ->> 'surfaceSlug')
 			when need.told ->> 'conversationId' is not null then 'chat/' || (need.told ->> 'conversationId') end
-	from jsonb_array_elements(p_needs) as need(told) where need.told ->> 'kind' <> 'agreement'
+	from jsonb_array_elements(p_needs) as need(told) left join public.qorpera_profile_staff as agent on agent.profile_id = p_profile_id and agent.staff_agent_id = (need.told ->> 'staffAgentId')::uuid
+	where need.told ->> 'kind' in ('question', 'card', 'approval', 'letter', 'letter_failed', 'letter_unsure', 'letter_unanswered', 'changes', 'choice', 'publish', 'publish_failed', 'failed')
 $$;
 
 -- WHY: Needs you is asked as the member themself would ask it, and answers what their own page shows. One company that can not be read hides no other.
@@ -196,6 +198,12 @@ declare v_mail public.qorpera_waiting_mails%rowtype;
 begin
 	if auth.role() is distinct from 'service_role' then raise exception 'Mails about what waits are the platform''s own' using errcode = '42501'; end if;
 	if (nullif(btrim(p_provider_message_id), '') is null) = (p_error is null) then raise exception 'a mail is sent or it is not' using errcode = '22023'; end if;
+	-- WHY: an older sender may not know what a newer database names. Then there was no mail, and the day is not used up.
+	if p_error = 'NOTHING_TO_SAY' then
+		delete from public.qorpera_waiting_mails where id = p_mail_id and lease_id = p_lease_id and not over returning * into v_mail;
+		if v_mail.id is null then raise exception 'the mail is not held by this sender' using errcode = '55000'; end if;
+		return 'nothing';
+	end if;
 	update public.qorpera_waiting_mails set sent_at = case when p_error is null then clock_timestamp() end, provider_message_id = left(btrim(p_provider_message_id), 256),
 		last_error = left(coalesce(nullif(btrim(p_error), ''), case when p_error is not null then 'The mail failed' end), 500), over = p_error is null or p_retryable is not true,
 		next_try_at = case when p_error is not null and p_retryable is true then clock_timestamp() + interval '10 minutes' end, lease_id = null

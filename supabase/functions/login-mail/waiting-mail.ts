@@ -36,6 +36,8 @@ const LINK = /^[a-z]+(?:\/[A-Za-z0-9_-]{1,64}){1,2}$/;
 const MOST_THINGS = 10;
 const SAYS_LENGTH = 300;
 const NAME_LENGTH = 60;
+const OUTSIDE_NAME_LENGTH = 40;
+export const NOTHING_TO_SAY = "NOTHING_TO_SAY";
 const DAY_MS = 86_400_000;
 
 type Kind = (typeof KINDS)[number];
@@ -44,6 +46,8 @@ export interface WaitingThing {
 	readonly company: string;
 	readonly profileId: string;
 	readonly name: string | null;
+	// WHY: only a name a member gave may lead the subject. A title may have come from a stranger through an agent, so it leads nothing.
+	readonly namedBy: "member" | "company" | null;
 	readonly says: string | null;
 	readonly number: number;
 	readonly since: string;
@@ -60,27 +64,36 @@ export interface WaitingMailJob extends MailLease {
 }
 
 const quoted = (says: string) => `“${says}”`;
+type Said = { readonly name: string | null; readonly company: string };
+const by =
+	(named: (name: string) => string, otherwise: string) =>
+	({ name }: Said): string =>
+		name === null ? otherwise : named(name);
 const WORDS = {
 	en: {
 		locale: "en-GB",
-		somebody: "An agent",
-		oneStill: (name: string) => `${name} stands still until you answer`,
+		oneStill: by((name) => `${name} stands still until you answer`, "Something stands still until you answer"),
 		many: (count: number, still: number) =>
 			`${count} things wait for you${still > 0 ? `, and ${still} of them ${still === 1 ? "stands" : "stand"} still` : ""}`,
 		head: {
-			question: (name: string) => `${name} asks you`,
-			card: (name: string) => `${name} asks you`,
-			approval: (name: string) => `${name} asks for your yes`,
-			letter: (name: string, to: string | null) => `${name} wants to send a letter${to ? ` to ${to}` : ""}`,
-			letter_failed: (_: string, to: string | null) => `A letter${to ? ` to ${to}` : ""} did not go out`,
-			letter_unsure: (_: string, to: string | null) => `A letter${to ? ` to ${to}` : ""} may not have arrived`,
-			letter_unanswered: (name: string) => `${name} has written, and nobody has answered`,
-			changes: (name: string) => `${name} has finished something and waits for your yes`,
-			choice: (name: string) => `${name} has several versions for you to pick from`,
-			publish: (name: string) => `${name} is ready to go live`,
-			publish_failed: (name: string) => `${name} could not go live`,
-			failed: (name: string) => `${name} stopped before it was done`,
-		} satisfies Record<Kind, (name: string, to: string | null) => string>,
+			question: by((name) => `${name} asks you`, "A question waits for you"),
+			card: by((name) => `${name} asks you`, "A question waits for you"),
+			approval: by((name) => `${name} asks for your yes`, "Something waits for your yes"),
+			letter: by((name) => `${name} wants to send a letter`, "A letter waits for your yes"),
+			letter_failed: () => "A letter did not go out",
+			letter_unsure: () => "A letter may not have arrived",
+			letter_unanswered: ({ company }) => `Somebody has written to ${company}, and nobody has answered`,
+			changes: by(
+				(name) => `${name} has finished something and waits for your yes`,
+				"Something is finished and waits for your yes",
+			),
+			choice: () => "There are several versions for you to pick from",
+			publish: () => "Something is ready to go live",
+			publish_failed: () => "Something could not go live",
+			failed: () => "Something stopped before it was done",
+		} satisfies Record<Kind, (said: Said) => string>,
+		receiver: (name: string) => `To ${quoted(name)}.`,
+		sender: (name: string) => `They call themselves ${quoted(name)}.`,
 		more: (number: number) => `${number} in all.`,
 		since: (when: string) => `Since ${when}.`,
 		today: (time: string) => `today at ${time}`,
@@ -88,8 +101,8 @@ const WORDS = {
 		weekday: (weekday: string, time: string) => `${weekday} at ${time}`,
 		date: (day: number, month: string, time: string) => `${day} ${month} at ${time}`,
 		stands: {
-			still: (name: string) => `${name} stands still until you answer.`,
-			goes_on: (name: string) => `${name} works on something else meanwhile.`,
+			still: by((name) => `${name} stands still until you answer.`, "It stands still until you answer."),
+			goes_on: by((name) => `${name} works on something else meanwhile.`, "Other work goes on meanwhile."),
 		},
 		open: "Open it in Qorpera",
 		rest: (number: number) => `And ${number} more in Qorpera.`,
@@ -99,24 +112,28 @@ const WORDS = {
 	},
 	da: {
 		locale: "da-DK",
-		somebody: "En agent",
-		oneStill: (name: string) => `${name} står stille, til du svarer`,
+		oneStill: by((name) => `${name} står stille, til du svarer`, "Noget står stille, til du svarer"),
 		many: (count: number, still: number) =>
 			`${count} ting venter på dig${still > 0 ? `, og ${still} af dem står stille` : ""}`,
 		head: {
-			question: (name: string) => `${name} spørger dig`,
-			card: (name: string) => `${name} spørger dig`,
-			approval: (name: string) => `${name} beder om dit ja`,
-			letter: (name: string, to: string | null) => `${name} vil sende et brev${to ? ` til ${to}` : ""}`,
-			letter_failed: (_: string, to: string | null) => `Et brev${to ? ` til ${to}` : ""} kom ikke af sted`,
-			letter_unsure: (_: string, to: string | null) => `Et brev${to ? ` til ${to}` : ""} er måske ikke kommet frem`,
-			letter_unanswered: (name: string) => `${name} har skrevet, og ingen har svaret`,
-			changes: (name: string) => `${name} er færdig med noget og venter på dit ja`,
-			choice: (name: string) => `${name} har flere udgaver, du kan vælge imellem`,
-			publish: (name: string) => `${name} er klar til at gå live`,
-			publish_failed: (name: string) => `${name} kunne ikke gå live`,
-			failed: (name: string) => `${name} gik i stå, før det var færdigt`,
-		} satisfies Record<Kind, (name: string, to: string | null) => string>,
+			question: by((name) => `${name} spørger dig`, "Et spørgsmål venter på dig"),
+			card: by((name) => `${name} spørger dig`, "Et spørgsmål venter på dig"),
+			approval: by((name) => `${name} beder om dit ja`, "Noget venter på dit ja"),
+			letter: by((name) => `${name} vil sende et brev`, "Et brev venter på dit ja"),
+			letter_failed: () => "Et brev kom ikke af sted",
+			letter_unsure: () => "Et brev er måske ikke kommet frem",
+			letter_unanswered: ({ company }) => `Nogen har skrevet til ${company}, og ingen har svaret`,
+			changes: by(
+				(name) => `${name} er færdig med noget og venter på dit ja`,
+				"Noget er færdigt og venter på dit ja",
+			),
+			choice: () => "Der er flere udgaver, du kan vælge imellem",
+			publish: () => "Noget er klar til at gå live",
+			publish_failed: () => "Noget kunne ikke gå live",
+			failed: () => "Noget gik i stå, før det var færdigt",
+		} satisfies Record<Kind, (said: Said) => string>,
+		receiver: (name: string) => `Til ${quoted(name)}.`,
+		sender: (name: string) => `De kalder sig ${quoted(name)}.`,
 		more: (number: number) => `${number} i alt.`,
 		since: (when: string) => `Siden ${when}.`,
 		today: (time: string) => `i dag kl. ${time}`,
@@ -124,8 +141,8 @@ const WORDS = {
 		weekday: (weekday: string, time: string) => `${weekday} kl. ${time}`,
 		date: (day: number, month: string, time: string) => `den ${day}. ${month} kl. ${time}`,
 		stands: {
-			still: (name: string) => `${name} står stille, til du svarer.`,
-			goes_on: (name: string) => `${name} arbejder videre med andet.`,
+			still: by((name) => `${name} står stille, til du svarer.`, "Det står stille, til du svarer."),
+			goes_on: by((name) => `${name} arbejder videre med andet.`, "Andet arbejde går videre imens."),
 		},
 		open: "Åbn det i Qorpera",
 		rest: (number: number) => `Og ${number} mere i Qorpera.`,
@@ -152,9 +169,21 @@ function ownWords(value: unknown, maximum: number): string | null {
 	const words = value
 		.normalize("NFC")
 		.replace(/[\p{Cc}\p{Cf}\p{DI}]/gu, (sign) => (/\s/.test(sign) ? " " : ""))
+		.replace(/[“”„‟«»]/g, '"')
 		.split(/\s+/)
 		.filter(Boolean);
 	return words.length === 0 ? null : nameShown(words.map(unlinked).join(" "), maximum);
+}
+
+// WHY: whoever writes to a company chooses this, and it stands in a mail of ours. So no number to call, nothing that reads like a label, and never outside its quotation marks.
+function outsideName(value: unknown): string | null {
+	const name = ownWords(value, 1_000)
+		?.normalize("NFKC")
+		.replace(/\p{Nd}(?:[\s\p{P}\p{S}]*\p{Nd}){3,}/gu, " ")
+		.replace(/:/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+	return name && /\p{L}{2}/u.test(name) ? nameShown(name, OUTSIDE_NAME_LENGTH) : null;
 }
 
 function whole(value: unknown): number {
@@ -162,25 +191,27 @@ function whole(value: unknown): number {
 	return value;
 }
 
-function waitingThing(value: unknown): WaitingThing {
+function waitingThing(value: unknown): WaitingThing | undefined {
 	const raw = mailRecord(value);
 	const kind = KINDS.find((item) => item === raw.kind);
+	if (!kind) return undefined;
 	const link = raw.link ?? null;
 	if (
-		!kind ||
 		typeof raw.company !== "string" ||
 		typeof raw.since !== "string" ||
 		!Number.isFinite(Date.parse(raw.since)) ||
 		(link !== null && (typeof link !== "string" || !LINK.test(link)))
 	)
 		throw new Error("Invalid waiting mail");
+	const isFromOutside = kind === "letter_unanswered";
 	return {
 		kind,
 		company: nameShown(raw.company, NAME_LENGTH),
 		profileId: mailUuid(raw.profile_id),
-		name: ownWords(raw.name, NAME_LENGTH),
+		name: isFromOutside ? outsideName(raw.name) : ownWords(raw.name, NAME_LENGTH),
+		namedBy: !isFromOutside && (raw.named_by === "member" || raw.named_by === "company") ? raw.named_by : null,
 		// WHY: what a stranger calls their letter is not ours to send on.
-		says: kind === "letter_unanswered" ? null : ownWords(raw.says, SAYS_LENGTH),
+		says: isFromOutside ? null : kind.startsWith("letter") ? outsideName(raw.says) : ownWords(raw.says, SAYS_LENGTH),
 		number: whole(raw.number),
 		since: raw.since,
 		stands: raw.stands === "still" || raw.stands === "goes_on" ? raw.stands : null,
@@ -194,15 +225,20 @@ function waitingMailJob(value: unknown): WaitingMailJob {
 		throw new Error("Invalid waiting mail");
 	const timeZone = typeof raw.time_zone === "string" ? raw.time_zone : "";
 	new Intl.DateTimeFormat("en-GB", { timeZone });
+	const read = raw.things.map((thing) => ({
+		thing: waitingThing(thing),
+		isStill: mailRecord(thing).stands === "still",
+	}));
+	const unknown = read.filter(({ thing }) => thing === undefined);
 	return {
 		mailId: mailUuid(raw.mail_id),
 		leaseId: mailUuid(raw.lease_id),
 		recipientEmail: mailAddress(raw.recipient_email),
 		language: raw.language === "da" ? "da" : "en",
 		timeZone,
-		count: whole(raw.count),
-		still: whole(raw.still),
-		things: raw.things.map(waitingThing),
+		count: whole(raw.count) - unknown.length,
+		still: whole(raw.still) - unknown.filter(({ isStill }) => isStill).length,
+		things: read.flatMap(({ thing }) => thing ?? []),
 	};
 }
 
@@ -230,35 +266,45 @@ export function buildWaitingMail(job: WaitingMailJob, appUrl: string, now: numbe
 	const origin = appOrigin(appUrl);
 	const account = `${origin}/#/account`;
 	const several = new Set(job.things.map((thing) => thing.profileId)).size > 1;
-	const nameOf = (thing: WaitingThing) => thing.name ?? say.somebody;
 	const saidAbove = job.count === 1 && job.still === 1;
-	const told = job.things.map((thing) => ({
-		head: say.head[thing.kind](nameOf(thing), thing.says),
-		says: !thing.says || thing.kind.startsWith("letter") ? null : quoted(thing.says),
-		rest: [
-			several && `${thing.company}.`,
-			thing.number > 1 && say.more(thing.number),
-			say.since(when(job.language, thing.since, now, job.timeZone)),
-			thing.stands && !saidAbove && say.stands[thing.stands](nameOf(thing)),
-		]
-			.filter(Boolean)
-			.join(" "),
-		link: `${origin}/#/c/${thing.profileId}${thing.link ? `/${thing.link}` : ""}`,
-	}));
+	const inside = (thing: WaitingThing): string | null => {
+		if (thing.kind === "letter_unanswered") return thing.name && say.sender(thing.name);
+		if (thing.kind.startsWith("letter")) return thing.says && say.receiver(thing.says);
+		const title = thing.namedBy === null ? thing.name : null;
+		return [title, thing.says].flatMap((words) => (words ? [quoted(words)] : [])).join(": ") || null;
+	};
+	const told = job.things.map((thing) => {
+		const named = { name: thing.namedBy && thing.name, company: thing.company };
+		return {
+			head: say.head[thing.kind](named),
+			says: inside(thing),
+			rest: [
+				several && `${thing.company}.`,
+				thing.number > 1 && say.more(thing.number),
+				say.since(when(job.language, thing.since, now, job.timeZone)),
+				thing.stands && !saidAbove && say.stands[thing.stands](named),
+			]
+				.filter(Boolean)
+				.join(" "),
+			link: `${origin}/#/c/${thing.profileId}${thing.link ? `/${thing.link}` : ""}`,
+		};
+	});
 	const [only] = job.things;
+	const leads = { name: only?.namedBy === "member" ? only.name : null, company: only?.company ?? "" };
 	const first =
 		job.count > 1 || !only
 			? say.many(job.count, job.still)
 			: job.still > 0
-				? say.oneStill(nameOf(only))
-				: (told[0]?.head ?? say.many(1, 0));
+				? say.oneStill(leads)
+				: say.head[only.kind](leads);
+	const isSaidAbove = (head: string) => job.count === 1 && head === first;
 	const more = job.count - told.length;
 	const line = (size: number, color: string, margin: string) =>
 		`margin:${margin};font-family:${FONT};font-size:${size}px;line-height:1.55;color:${color}`;
 	const html = told
 		.map(
 			(thing) =>
-				`<div style="padding:16px 0 0;margin:16px 0 0;border-top:1px solid rgba(11,11,11,0.08)"><p style="${line(16, "#161615", "0 0 4px")};font-weight:600">${escapeHtml(thing.head)}</p>${thing.says ? `<p style="${line(15, "#161615", "0 0 4px")}">${escapeHtml(thing.says)}</p>` : ""}<p style="${line(14, "#5f6168", "0 0 8px")}">${escapeHtml(thing.rest)}</p><a href="${escapeHtml(thing.link)}" style="font-family:${FONT};font-size:15px;font-weight:600;color:#161615">${escapeHtml(say.open)}</a></div>`,
+				`<div style="padding:16px 0 0;margin:16px 0 0;border-top:1px solid rgba(11,11,11,0.08)">${isSaidAbove(thing.head) ? "" : `<p style="${line(16, "#161615", "0 0 4px")};font-weight:600">${escapeHtml(thing.head)}</p>`}${thing.says ? `<p style="${line(15, "#161615", "0 0 4px")}">${escapeHtml(thing.says)}</p>` : ""}<p style="${line(14, "#5f6168", "0 0 8px")}">${escapeHtml(thing.rest)}</p><a href="${escapeHtml(thing.link)}" style="font-family:${FONT};font-size:15px;font-weight:600;color:#161615">${escapeHtml(say.open)}</a></div>`,
 		)
 		.join("");
 	const [before = ""] = say.why(account).split(say.off);
@@ -268,7 +314,9 @@ export function buildWaitingMail(job: WaitingMailJob, appUrl: string, now: numbe
 		text: [
 			`${first}.`,
 			...told.map((thing) =>
-				[thing.head, thing.says, thing.rest, `${say.open}: ${thing.link}`].filter(Boolean).join("\n"),
+				[!isSaidAbove(thing.head) && thing.head, thing.says, thing.rest, `${say.open}: ${thing.link}`]
+					.filter(Boolean)
+					.join("\n"),
 			),
 			more > 0 && say.rest(more),
 			say.why(account),
@@ -283,15 +331,18 @@ export function buildWaitingMail(job: WaitingMailJob, appUrl: string, now: numbe
 	};
 }
 
-export function sendWaitingMails(
+export async function sendWaitingMails(
 	claimed: ClaimedMails<WaitingMailJob>,
 	appUrl: string,
 	send: (mail: PlatformMail, idempotencyKey: string) => Promise<ResendAnswer>,
 	store: MailStore,
 	options: { readonly budgetMs: number; readonly paceMs: number; readonly now?: () => number },
 ): Promise<MailResult> {
-	return sendMails(
-		claimed,
+	const empty = claimed.jobs.filter((job) => job.things.length === 0);
+	for (const job of empty)
+		await store.finish(job, { error: NOTHING_TO_SAY, retryable: false, refused: true }).catch(() => undefined);
+	return await sendMails(
+		{ ...claimed, jobs: claimed.jobs.filter((job) => job.things.length > 0) },
 		(job) => buildWaitingMail(job, appUrl, Date.now()),
 		"qorpera-waiting-mail",
 		send,
