@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- What a thread has to ask a member gets a card, and the answer comes back to the thread (`threads.ts`, migration `20261001540000`): `approved` in its turn, `resend` on its letters, and a member's words with a no. A yes to its letter sends exactly that letter.
 - Every letter of a thread stands in its turn, whoever sent it (`threads.ts`, migration `20261001538000`), each once with its state.
 - `threads` on `StandingWord` (`threads.ts`, migration `20261001533000`): who has heard a word to everybody, by name.
 - `answered` on `ThreadHandIn` and `whyOwn` on `ThreadSummary` (`threads.ts`, migration `20261001525500`): who answered a card and when, and the agent's own sentence when it gives its goal back.

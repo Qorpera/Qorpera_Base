@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1054,
-	lastMigration: "20261001538000_a_threads_letters.sql",
-	migrationsSha256: "31d2438a068b944f7f31a4633e3813f60215459625e2a20c86ec4ec01372a1d9",
-	rpcCount: 3756,
+	migrationCount: 1055,
+	lastMigration: "20261001540000_a_threads_question_gets_its_card.sql",
+	migrationsSha256: "a21634150de6f6d375c7ca23bddcff9ca21bdc9f735361a86e9dcbc048ec8b5d",
+	rpcCount: 3763,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2538,6 +2538,7 @@ export const RPC_CATALOG = {
 	qorpera_put_staff_provider_model: { overloads: [{ r: ["p_profile_id","p_staff_agent_id","p_provider","p_model_id"], o: ["p_expected_version"] }], roles: ["anon","authenticated","service_role"] },
 	qorpera_quarantine_runner_model_requests: { overloads: [{ r: ["p_job_id","p_reason"], o: [] }], roles: [] },
 	qorpera_queue_agent_first_run: { overloads: [{ r: ["p_profile_id","p_staff_agent_id","p_sponsor"], o: [] }], roles: [] },
+	qorpera_queue_agent_mail: { overloads: [{ r: ["p_run_id","p_binding","p_call_id","p_request"], o: [] }], roles: [] },
 	qorpera_queue_connector_token_revocations: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_queue_surface_ops_mail: { overloads: [{ r: ["p_profile_id","p_environment_id","p_user_id","p_send_id","p_payload"], o: [] }], roles: [] },
 	qorpera_queue_website_previews: { overloads: [{ r: ["s","p_head","p_retry"], o: [] }], roles: [] },
@@ -3524,6 +3525,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_ahead: { overloads: [{ r: ["p_hand_in"], o: [] }], roles: [] },
 	qorpera_thread_answered: { overloads: [{ r: ["p_thread_id","p_call","p_key"], o: [] }], roles: [] },
 	qorpera_thread_answers_with: { overloads: [{ r: ["p_thread_id","p_call","p_key","p_answer"], o: [] }], roles: [] },
+	qorpera_thread_approved: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_thread_asks: { overloads: [{ r: ["p_binding","p_key","p_question"], o: [] }], roles: ["service_role"] },
 	qorpera_thread_begins: { overloads: [{ r: ["p_profile_id","p_payer","p_started_by","p_goal","p_name","p_client_id"], o: [] }], roles: [] },
 	qorpera_thread_build_fails: { overloads: [{ r: ["p_session","p_kind","p_change","p_error"], o: [] }], roles: [] },
@@ -3560,6 +3562,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_keeps_checkouts: { overloads: [{ r: ["p_worker_id"], o: [] }], roles: [] },
 	qorpera_thread_lately: { overloads: [{ r: ["p_thread","p_heard","p_newest"], o: [] }], roles: [] },
 	qorpera_thread_leaves: { overloads: [{ r: ["p_binding","p_heard_to","p_leaves"], o: [] }], roles: ["service_role"] },
+	qorpera_thread_letter_goes: { overloads: [{ r: ["p_review"], o: [] }], roles: [] },
 	qorpera_thread_letter_subject: { overloads: [{ r: ["p_arguments"], o: [] }], roles: [] },
 	qorpera_thread_line: { overloads: [{ r: ["p_text","p_key","p_chars"], o: ["p_needed"] }], roles: [] },
 	qorpera_thread_mails: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
@@ -3575,6 +3578,10 @@ export const RPC_CATALOG = {
 	qorpera_thread_person_waits: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_thread_platform_notes: { overloads: [{ r: ["p_thread_id","p_kind","p_says","p_hand_in_id","p_word","p_wakes"], o: ["p_title","p_saw"] }], roles: [] },
 	qorpera_thread_platform_says: { overloads: [{ r: ["p_thread_id","p_kind","p_says","p_hand_in_id","p_word","p_wakes"], o: ["p_title","p_saw"] }], roles: [] },
+	qorpera_thread_question_answered: { overloads: [{ r: ["p_review","p_held","p_words"], o: [] }], roles: [] },
+	qorpera_thread_question_says: { overloads: [{ r: ["p_review"], o: [] }], roles: [] },
+	qorpera_thread_questions: { overloads: [{ r: ["p_thread_id"], o: [] }], roles: [] },
+	qorpera_thread_questions_pass: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_thread_reason: { overloads: [{ r: ["p_thread","p_at"], o: [] }], roles: [] },
 	qorpera_thread_refuses: { overloads: [{ r: ["p_refused","p_says"], o: [] }], roles: [] },
 	qorpera_thread_repository: { overloads: [{ r: ["p_surface"], o: [] }], roles: [] },

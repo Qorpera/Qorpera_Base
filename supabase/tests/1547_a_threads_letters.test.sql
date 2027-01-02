@@ -1,7 +1,7 @@
 -- @fixture 1541_letters_and_who_decided.test.sql until "savepoint lw_ready;"
 create function pg_temp.tl_list(p_number integer default 1, p_newest integer default 8) returns text language sql as $$
 	select coalesce(string_agg((letter.value #>> '{to,0}') || ' "' || (letter.value ->> 'subject') || '" ' || (letter.value ->> 'state') || coalesce(' by ' || (letter.value ->> 'wordsBy'), '')
-		|| case when letter.value - array['at', 'to', 'subject', 'state', 'wordsBy'] <> '{}' then ' AND MORE' else '' end, ', ' order by letter.place), 'none')
+		|| case when letter.value - array['at', 'to', 'subject', 'state', 'wordsBy', 'resend'] <> '{}' then ' AND MORE' else '' end, ', ' order by letter.place), 'none')
 	from jsonb_array_elements(public.qorpera_thread_sent_letters(pg_temp.tr_thread(p_number), p_newest)) with ordinality as letter(value, place)
 $$;
 create function pg_temp.tl_is(p_what text, p_got text, p_wanted text) returns void language sql as $$
