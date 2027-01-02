@@ -410,6 +410,14 @@ export interface ThreadLiveGets {
 	readonly sameAsLastYes: boolean;
 }
 
+/** Why nobody can open a hand-in that waits: the work does not start, our own server could not start it, or nobody knows. */
+export interface ThreadCannotOpen {
+	readonly kind: "does_not_start" | "our_server" | "unknown";
+	/** What was seen, only for what does not start. */
+	readonly saw?: string;
+	readonly since: string;
+}
+
 export interface ThreadHandIn {
 	readonly handInId: string;
 	readonly thing: { readonly surfaceId: string; readonly slug: string; readonly title: string };
@@ -427,6 +435,7 @@ export interface ThreadHandIn {
 	readonly changedAt: string;
 	readonly previewWithout?: readonly string[];
 	readonly previewWithoutDatabase?: string;
+	readonly cannotOpen?: ThreadCannotOpen;
 	readonly liveGets?: ThreadLiveGets;
 }
 
@@ -701,6 +710,7 @@ export const THREAD_PROMISES = {
 		"A thread is given only secrets that somebody has read and released for agents, by the secret and its version and not by its name alone: another value behind a released name is held back until it is read anew. They are read when an operator switches a company's threads on, and each later one by itself. One that is not released is in no command and in no check of a hand-in; notReleased in threadSecrets names it with the things whose secret it is, none of them when it is the home's, also when the name stands for two secrets and only one of them is not released. qorpera_authorize_coding_environment answers such a session with notReleased, names and ids without a value, and only when there are any. secretsNotReleased on the list of threads holds the names for who may see them, the company's for its owners and admins, their own for a member, and changed says that an earlier value was released. What is taken away has to be released anew when it comes back. A thread is signed in to no MCP server, uses no connector and opens no account of the company; connectionsNotReleased in threadSecrets names the servers where others are signed in. An ordinary coding session is not concerned.",
 		"The secrets of an app are granted to the app and not to a thread. A session of a thread is no proof for those it is built or tested with: qorpera_authorize_app_secrets refuses it for the scopes build and test, which no executor asks for yet. The preview of a hand-in runs what the thread wrote before anybody has looked, so it starts with those of the app's dev secrets only that are released for agents. The others are left out and never refused, or nobody would see the work. What a deployment runs is known by the previews it was registered for: one that shows an unlanded change of a thread is a thread's. Without a preview it counts as one if any change of a thread in that app was open since the deployment was made and has not landed with a yes, dropped or not; a build without a deployment, as soon as there is any such change. startedWithout on the preview itself names them to whoever opens it. previewWithout on an open hand-in, in the turn and on the page, names what the newest preview of it went without. A change of a thread's whose app has a secret that is not released for agents never goes live by itself, whatever rule lets changes go live without a person's yes.",
 		"liveGets on a hand-in that waits for a yes names the secrets the live app gets and who granted each: a member by name, agent for the Co-Founder or another agent, session for a coding session. Which agent it was is not kept. sameAsLastYes is true when none was granted, taken away or given another value since a person last said yes to something there. It is absent when the live app gets none and nothing has changed.",
+		"A preview that was built and does not open: when the work itself does not start, the hand-in comes back to its thread with what was seen, once for each version. When our own server could not start it, or nobody knows why, or the same version does not start a second time, the hand-in stays where it is and cannotOpen says so. While it stands nobody can say yes: both calls for a yes refuse it with the reason. A no is possible all the time. Opening the preview again makes it anew, and once it opens, or has opened for that version before, the yes counts. A preview with the work of several sessions in it says nothing about one of them.",
 		"A hand-in of which a stranger could not try a part for want of a secret goes on to a person, with the word untried. It counts neither as tried nor as a failed try: its sentence has not come true and goes back to the drawer, and holds does not grow. Nothing but a person's yes ever lets it go live. The stranger starts the work on a machine of its own, without any secret of the company, released or not, and never opens the preview. So any secret the thing has may be the one that was missing, and only such a name counts, at the end as well as when it is said; a wish that is not met sends the hand-in back all the same.",
 		"qorpera_switch_threads_on also takes the names of the company databases that the apps of the company are linked to, as qorpera_threads_linked_databases lists them, and switches nothing on while one is missing or no longer there. The preview of a hand-in reads a linked database only when somebody has named it, then or later with qorpera_name_thread_database; one that is linked afterwards waits, and one that no app is linked to any more has to be named anew. The registration of its deployment answers threadDatabase with the database it may read, or none, and the executor signs in to no other. An executor that does not say that it knows this gets no such preview registered while the database has no name for agents, and everything else as before. startedWithoutDatabase on the preview and previewWithoutDatabase on the hand-in name the one it was built without, and naming it builds nothing anew. What is not a thread's work is not concerned.",
 		"Nothing of a thread is applied directly, whatever its thing allows: every hand-in waits for a yes.",
