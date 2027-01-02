@@ -416,4 +416,5 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"Waits for a yes on its agent's page": "Venter på et ja på agentens side",
 	"This company works in threads now, so this session does not go on. Tell the thread the work belongs to. What was made here is kept.":
 		"Virksomheden arbejder i tråde nu, så denne session går ikke videre. Sig det til den tråd, arbejdet hører til. Det, der er lavet her, er gemt.",
+	"The oldest since {time}.": "Det ældste siden {time}.",
 };

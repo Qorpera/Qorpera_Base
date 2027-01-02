@@ -471,6 +471,9 @@ describe("the words of a thread", () => {
 		expect(line({ now: "working", needsYou: 2 })).toContain("Which hours are right? 1 more thing waits for you.");
 		expect(line({ now: "working", needsYou: 4 })).toContain("Which hours are right? 3 more things wait for you.");
 		expect(line({ now: "working", needsYou: 0 })).toBe("Reads");
+		const waits = [{ handInId: SITE.handInId, title: "Prices", before: 0, since: back(90) }];
+		const long = threadStands(thread({ doing: null, asks, now: "needs_you", needsYou: 2, waits }), NOW).doing;
+		expect(long).toMatch(/^Which hours are right\? 1 more thing waits for you\. The oldest since [^,]+\./);
 	});
 
 	it("says calmly that a waiting piece no longer fits", () => {

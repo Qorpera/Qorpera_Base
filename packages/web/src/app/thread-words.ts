@@ -169,9 +169,11 @@ function waitsLong(thread: ThreadSummary, now: number): string | undefined {
 	const what =
 		waits.length === 1 && !(yours && asksSomething(thread))
 			? t("{what}, since {time}.", { what: waitShort(first, yours), time })
-			: yours
-				? t("{what}, the oldest since {time}.", { what: waitsForYou(thread) ?? "", time })
-				: t("{count} things wait for a member's yes, the oldest since {time}.", { count: waits.length, time });
+			: yours && thread.asks
+				? `${waitsForYou(thread) ?? ""} ${t("The oldest since {time}.", { time })}`
+				: yours
+					? t("{what}, the oldest since {time}.", { what: waitsForYou(thread) ?? "", time })
+					: t("{count} things wait for a member's yes, the oldest since {time}.", { count: waits.length, time });
 	if (thread.now !== "needs_you" || asksSomething(thread)) return what;
 	return restsUntil
 		? `${what} ${t("It goes on with something else {time}.", { time: whenWords(restsUntil, now) })}`
