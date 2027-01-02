@@ -98,6 +98,9 @@ export interface AskedYes {
 	readonly behind?: string;
 	readonly stillOpen?: readonly string[];
 	readonly hold?: string;
+	readonly along?: string;
+	readonly nothing?: string;
+	readonly cannotOpen?: { readonly says: string; readonly again?: PressThing };
 	askForChange?(says: string): Promise<boolean>;
 	readonly version?: string;
 	readonly newer?: string;

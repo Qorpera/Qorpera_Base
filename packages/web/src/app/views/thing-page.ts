@@ -8,8 +8,7 @@ import { companySessionsOf } from "../company-sessions.ts";
 import { ago, clockWords, stateWords, whenWords } from "../company-words.ts";
 import { decidedWords } from "../decided-words.ts";
 import { sessionHash, surfaceHash, threadHash } from "../router.ts";
-import { othersShown } from "../session-words.ts";
-import { formatTrackTitle, isOpenChange, isRunningSession, type SurfacesStore } from "../surfaces-store.ts";
+import { formatTrackTitle, isOpenChange, isRunningSession, type SurfacesStore, showsAlone } from "../surfaces-store.ts";
 import { nowTone, threadLine } from "../thread-words.ts";
 import { type Threads, threadsOf } from "../threads.ts";
 import { fitPage } from "./fit-page.ts";
@@ -295,8 +294,8 @@ export class ThingPage {
 	#drawView(surface: SurfaceSummary, waiting: readonly SurfaceSession[]): void {
 		const picked = waiting.find((session) => session.id === this.#picked);
 		const frame = this.#store.workspace(surface.id)?.previewState.primary;
-		const others = picked && frame ? othersShown(picked, frame.toggledChangeIds) : undefined;
-		const ready = frame?.status === "ready" && others !== undefined;
+		const exact = picked && frame && showsAlone(picked, this.#store.workspace(surface.id), frame.toggledChangeIds);
+		const ready = frame?.status === "ready" && exact;
 		const key = picked ? (ready ? "door" : `waits:${picked.id}:${frame?.status}`) : "thing";
 		if (this.#shown?.key !== key) {
 			this.#shown?.stop.abort();
@@ -332,12 +331,10 @@ export class ThingPage {
 		this.#shown?.mount?.update();
 		const caption = picked
 			? ready
-				? others
-					? t("How it will look, together with {count} other changes that wait", { count: others })
-					: t("How it will look")
-				: frame?.status === "failed"
+				? t("How it will look")
+				: frame?.status === "failed" && exact
 					? t("The page itself could not be built.")
-					: t("The page itself is being built, and shows here when it is ready.")
+					: t("Being built, it takes a few minutes.")
 			: "";
 		this.#caption.hidden = !caption;
 		if (this.#caption.textContent !== caption) this.#caption.textContent = caption;

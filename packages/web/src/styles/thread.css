@@ -224,6 +224,8 @@
 .thread-thing-words strong { font-size: 15px; font-weight: 640; }
 .thread-thing-words > span { color: var(--text-muted); }
 .thread-page .site-picture-page > .surface-door-stage { height: 100%; }
+.site-picture-page .surface-preview-pill { top: auto; right: 14px; bottom: 14px; left: 14px; width: fit-content; margin-inline: auto; border: 1px solid var(--border); background: var(--bg); box-shadow: 0 3px 14px rgb(0 0 0 / 14%); color: var(--text); }
+.thread-yes-picture:not(.is-whole) .surface-preview-pill.is-note { display: none; }
 .thread-thing-line { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; }
 .thread-thing-line a { flex: none; color: var(--text); font-size: 14px; font-weight: 640; text-decoration: none; }
 .thread-thing-line a:hover { text-decoration: underline; }

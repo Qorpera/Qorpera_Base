@@ -8,8 +8,15 @@ import type { CompanyController } from "./company.ts";
 import { clockWords } from "./company-words.ts";
 import { decidedWords } from "./decided-words.ts";
 import { thingHash } from "./router.ts";
-import { madeState, othersShown, sentenceWords, sessionState, startedWords } from "./session-words.ts";
-import { isOpenChange, isRunningSession, openExplorations, type SurfacesStore } from "./surfaces-store.ts";
+import { madeState, sentenceWords, sessionState, startedWords } from "./session-words.ts";
+import {
+	approvalBlockOf,
+	isOpenChange,
+	isRunningSession,
+	openExplorations,
+	type SurfacesStore,
+	showsAlone,
+} from "./surfaces-store.ts";
 import { takeBackRefused, takeBackState, takesBackNow } from "./take-back.ts";
 import type {
 	AskedYes,
@@ -30,6 +37,8 @@ import { SurfaceSessionDrawer } from "./views/surface-session-drawer.ts";
 const REFRESH_MS = 20_000;
 
 const PICTURE_MS = 60_000;
+const BUILD_MS = 10 * 60_000;
+const BUILDING: ReadonlySet<string> = new Set(["composing", "reconciling", "building"]);
 
 export interface SessionThreadHost {
 	read(signal: AbortSignal): Promise<SessionPageFacts>;
@@ -271,7 +280,7 @@ export class SessionThread implements ThreadSource {
 		session: SurfaceSession | undefined,
 		choice: SurfaceExplorationSet | undefined,
 	): AskedYes | undefined {
-		if (!session || choice || session.question || session.approvalBlock) return undefined;
+		if (!session || choice || session.question || approvalBlockOf(session)) return undefined;
 		if (isRunningSession(session) || session.state === "needs_input") return undefined;
 		const waiting = session.changes.filter(isOpenChange);
 		if (!waiting.length || waiting.some((change) => change.status === "merging")) return undefined;
@@ -339,9 +348,9 @@ export class SessionThread implements ThreadSource {
 		const frame = this.#page && this.#store.workspace(this.#page.surfaceId)?.previewState.primary;
 		if (frame?.status === "failed") return false;
 		const from = this.#pictureFrom.get(key);
-		if (from !== undefined) return Date.now() - from < PICTURE_MS;
+		if (from !== undefined) return Date.now() - from < (frame && BUILDING.has(frame.status) ? BUILD_MS : PICTURE_MS);
 		this.#pictureFrom.set(key, Date.now());
-		setTimeout(() => this.#changed(), PICTURE_MS);
+		for (const end of [PICTURE_MS, BUILD_MS]) setTimeout(() => this.#changed(), end);
 		return true;
 	}
 
@@ -409,25 +418,21 @@ export class SessionThread implements ThreadSource {
 		if (!surface || page.goesLive === null) return undefined;
 		const now = this.#host.hasLive(surface) ? { now: this.#liveSide(surface, "now") } : {};
 		const frame = this.#store.workspace(page.surfaceId)?.previewState.primary;
-		const others = frame ? othersShown(session, frame.toggledChangeIds) : undefined;
-		if (frame?.status !== "ready" || others === undefined)
+		const exact =
+			frame !== undefined && showsAlone(session, this.#store.workspace(page.surfaceId), frame.toggledChangeIds);
+		if (frame?.status !== "ready" || !exact)
 			return {
 				...now,
 				instead:
-					frame?.status === "failed" && others !== undefined
+					frame?.status === "failed" && exact
 						? t("There is no picture of this version. The page could not be built for a look.")
-						: Date.now() - (this.#pictureFrom.get(session.id) ?? Date.now()) < PICTURE_MS
-							? t("The page is being built, and shows here when it is ready.")
-							: t("There is no picture of this version yet. It is still being built."),
+						: t("Being built, it takes a few minutes."),
 			};
 		return {
 			...now,
 			next: {
 				key: "next",
 				caption: t("How it will look"),
-				...(others
-					? { note: t("How it will look, together with {count} other changes that wait", { count: others }) }
-					: {}),
 				draw: (view, signal) => {
 					const fit = h("span", { class: "site-picture-page" }, this.#door.el);
 					view.classList.add("is-door", "is-shown");
@@ -526,13 +531,15 @@ export class SessionThread implements ThreadSource {
 			};
 		}
 		const frame = this.#store.workspace(page.surfaceId)?.previewState.primary;
-		const others = session && frame ? othersShown(session, frame.toggledChangeIds) : undefined;
-		if (choosing && frame?.status === "ready" && others !== undefined)
+		if (
+			choosing &&
+			session &&
+			frame?.status === "ready" &&
+			showsAlone(session, this.#store.workspace(page.surfaceId), frame.toggledChangeIds)
+		)
 			return {
 				key: "door",
-				caption: others
-					? t("How it will look, together with {count} other changes that wait", { count: others })
-					: t("How it will look"),
+				caption: t("How it will look"),
 				draw: (view, signal) => {
 					const fit = h("span", { class: "site-picture-page" }, this.#door.el);
 					view.classList.add("is-door", "is-shown");
