@@ -858,7 +858,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "behaviour",
 		date: "2027-01-02",
 		title: "What no stranger could open waits for a yes",
-		text: "When only one of the company's own live addresses kept a stranger from seeing a sentence come true, and everything else they could try works, the work is no longer sent back. It comes to you as untried and waits for a member's yes, also where work is applied directly. The summary names the address and what the stranger saw. Nobody has tried the part behind that address: never say that it works, and tell the member which address they can open to see it. The sentence is not proven and lies in the drawer.",
+		text: "When only one of the company's own live addresses kept a stranger from seeing a sentence come true, and everything else they could try works, the work is no longer sent back. It comes to you as untried, also after a review, and waits for a member's yes, also where work is applied directly. Nobody has tried the part behind the address in the summary: never say that it works, and tell the member to open it there. The sentence is not proven and lies in the drawer. The live address of the thing itself is no such reason: a stranger opens the same page on the version they start.",
 	},
 ]);
 

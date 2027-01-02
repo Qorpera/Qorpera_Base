@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1064,
 	lastMigration: "20261001560000_what_a_stranger_could_not_open.sql",
-	migrationsSha256: "d58f16f4c0f503c92e96cca3a5e66621a00923d5d2d628cde8d8b1dbb822dd8a",
-	rpcCount: 3812,
+	migrationsSha256: "4fa4e608c4cc84f2ad8b0a48ab1c8181b293a964bc3feabbb2d2f1adf173de6f",
+	rpcCount: 3814,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1882,6 +1882,7 @@ export const RPC_CATALOG = {
 	qorpera_list_wake_occurrences: { overloads: [{ r: ["p_environment_id"], o: ["p_limit"] }], roles: ["anon","authenticated","service_role"] },
 	qorpera_listener_source: { overloads: [{ r: ["p_source_kind"], o: [] }], roles: [] },
 	qorpera_live_addresses: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
+	qorpera_live_addresses_for: { overloads: [{ r: ["p_profile_id","p_surface_id"], o: [] }], roles: [] },
 	qorpera_live_hint_access_topics: { overloads: [{ r: ["p_profile_id","p_user_id"], o: [] }], roles: [] },
 	qorpera_live_hint_internal: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_live_hint_member: { overloads: [{ r: ["p_topic"], o: [] }], roles: ["authenticated"] },
@@ -3706,6 +3707,7 @@ export const RPC_CATALOG = {
 	qorpera_to_prove_finding_settles: { overloads: [{ r: ["p_finding_id","p_same","p_saw"], o: [] }], roles: [] },
 	qorpera_to_prove_finish: { overloads: [{ r: ["p_session","p_summary"], o: [] }], roles: [] },
 	qorpera_to_prove_found_line: { overloads: [{ r: ["p_session_id"], o: [] }], roles: [] },
+	qorpera_to_prove_kept_shut: { overloads: [{ r: ["p_session_id"], o: [] }], roles: [] },
 	qorpera_to_prove_may_steer: { overloads: [{ r: ["p_session"], o: [] }], roles: [] },
 	qorpera_to_prove_mended: { overloads: [{ r: ["p_change"], o: [] }], roles: [] },
 	qorpera_to_prove_nobody_looks: { overloads: [{ r: ["p_session_id"], o: [] }], roles: [] },

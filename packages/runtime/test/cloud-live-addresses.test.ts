@@ -50,10 +50,39 @@ it("tells a stranger what cannot be opened from there, and that any other dead l
 	expect(liveLinksForStranger([], true)).toBe("");
 	const untried = strangerBrief(STRANGER, "Website", LIVE, true);
 	expect(untried).toContain("you have not seen, so never call it `passed`");
-	expect(untried).toContain("The one exception is `skipped`, for what only one of the live addresses kept from you.");
+	expect(untried).toContain(
+		"The one exception is `skipped`, for what only another live address of the company kept from you.",
+	);
 	expect(untried).not.toContain("and then it is `failed`.\n  https://");
 	expect(brief).not.toContain("`skipped`");
 	expect(strangerBrief(STRANGER, "Website", [], true)).not.toContain("`skipped`");
+});
+
+it("sends a stranger to the version it started for pages of the thing itself, and lets them stay untried never", () => {
+	const own = parseLiveAddresses([{ ...LIVE[0], own: true }]);
+	expect(own).toEqual([{ ...LIVE[0], own: true }]);
+	expect(parseLiveAddresses([{ ...LIVE[0], own: false }])).toEqual([LIVE[0]]);
+	const alone = strangerBrief(STRANGER, "Website", own, true);
+	expect(alone).toContain("anyone can open it. It shows this very thing as it was last published.");
+	expect(alone).toContain("open the same path there, and judge what you see like anything else");
+	expect(alone).not.toContain("Not opened from here:");
+	expect(alone).not.toContain("`skipped`");
+	const both = strangerBrief(STRANGER, "Website", [...own, LIVE[1]!], true);
+	expect(both).toContain("What is behind any other of them you cannot see");
+	expect(both).toContain("`skipped`");
+	expect(liveLinksForMaker(own)).toContain("A page of this very thing you look at on the version you start");
+	expect(liveLinksForMaker(LIVE)).not.toContain("this very thing");
+
+	const skipped = { status: "skipped", summary: "Not opened from here: https://shop.example.test/ It leads there." };
+	expect(staysUntried(skipped, own)).toBe(false);
+	const failed = {
+		status: "failed",
+		summary: "https://shop.example.test/book and https://club.example.test/ refused",
+	};
+	const doubt = doubtAboutLiveLink(failed, false, [LIVE[1]!, ...own], true);
+	expect(doubt).toContain("open the same path on the version you started");
+	expect(doubt).not.toContain("`skipped`");
+	expect(doubtAboutLiveLink({ ...failed, status: "passed" }, true, own)).toContain("only if you see the same there");
 });
 
 it("tells whoever looks at a finding, whoever makes and whoever reviews the same", () => {
