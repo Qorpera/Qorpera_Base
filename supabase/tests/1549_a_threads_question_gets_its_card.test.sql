@@ -299,7 +299,7 @@ begin
 	perform pg_temp.tl_answered('known@example.com');
 	perform pg_temp.qc_pause(true);
 	v := pg_temp.tr_calls(v_binding, 'qorpera_send_agent_mail', jsonb_build_object('p_call_id', 'p3', 'p_request', pg_temp.qc_call('known@example.com')));
-	perform pg_temp.base_assert(v ->> 'error' is not null and not exists (select 1 from public.qorpera_company_mail_outbox as mail where 'known@example.com' = any (mail.recipients_to)), '21: while the company is paused no run sends: ' || v::text);
+	perform pg_temp.base_assert(v ->> 'error' is not null and not exists (select 1 from public.qorpera_company_mail_outbox as mail where 'known@example.com' = any (mail.recipients_to) and mail.subject <> 'Long ago'), '21: while the company is paused no run sends: ' || v::text);
 	perform pg_temp.tl_is('21: and no yes does', pg_temp.qc_answers(v_paused.id, 'allow_once'), '55000 Company execution is paused');
 	perform pg_temp.qc_pause(false);
 	set local session_replication_role = replica;

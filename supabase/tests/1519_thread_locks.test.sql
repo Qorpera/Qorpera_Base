@@ -206,6 +206,8 @@ begin
 	insert into public.qorpera_mail_received select (jsonb_populate_record(null::public.qorpera_mail_received, jsonb_build_object('delivery_id', extensions.gen_random_uuid(), 'thread_id', repeat('a', 43), 'profile_id', pg_temp.clp_company(),
 		'environment_id', v_environment, 'mailbox_id', v_box, 'received_at', v_at, 'from_address', 'known@example.com', 'subject', 'A question', 'delivered_to', '{}', 'recipients_to', '[]'::jsonb, 'recipients_cc', '[]'::jsonb,
 		'authentication', '{}'::jsonb, 'automated', false, 'attachments', '[]'::jsonb, 'sender_unchecked', false))).*;
+	insert into public.qorpera_company_mail_outbox(id, profile_id, environment_id, mailbox_id, run_id, call_id, staff_agent_id, from_name, recipients_to, subject, body, status, created_at, thread)
+	values (extensions.gen_random_uuid(), pg_temp.clp_company(), v_environment, v_box, extensions.gen_random_uuid(), 'call long ago', pg_temp.cis_agent(), 'Co-Founder at Bikes', array['known@example.com'], 'Long ago', 'Hello.', 'sent', v_at - interval '200 days', repeat('o', 43));
 end $$;
 create function pg_temp.tl_letter(p_to text) returns jsonb language sql as $$ select jsonb_build_object('from', 'hello', 'to', jsonb_build_array(p_to), 'subject', 'A time', 'text', 'Hello.') $$;
 select dblink_exec('tl_other', format('set request.jwt.claims = %L', jsonb_build_object('role', 'authenticated', 'sub', pg_temp.cis_dana())::text));
@@ -236,7 +238,7 @@ do $$
 declare v jsonb; v_call constant text := 'public.qorpera_send_agent_mail(%L, %L, %L)';
 begin
 	v := pg_temp.tl_race('run', format(v_call, pg_temp.tl('run 2'), 'k1', pg_temp.tl_letter('known@example.com')), 'again', format(v_call, pg_temp.tl('run 3'), 'k2', pg_temp.tl_letter('known@example.com')));
-	perform pg_temp.base_assert(v -> 'waited' = 'true' and v -> 'error' = 'null' and v #>> '{first,schema}' = 'qorpera.agent-mail/v1' and v #>> '{second,schema}' = 'qorpera.agent-mail-held/v1' and (select count(*) = 1 from public.qorpera_company_mail_outbox where 'known@example.com' = any (recipients_to)),
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v -> 'error' = 'null' and v #>> '{first,schema}' = 'qorpera.agent-mail/v1' and v #>> '{second,schema}' = 'qorpera.agent-mail-held/v1' and (select count(*) = 1 from public.qorpera_company_mail_outbox where 'known@example.com' = any (recipients_to) and subject <> 'Long ago'),
 		'8: of two threads that write to the same person at the same moment the second is told: ' || v::text);
 end $$;
 do $$

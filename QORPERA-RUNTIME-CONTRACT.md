@@ -3114,7 +3114,8 @@ company until an operator sets `threads_from`. The shapes and the promises of ev
    offers and comes back. Who can't, or had taken it and leaves the company, makes it an offer again and wakes the thread at once, or the check-in when the
    thread has ended; where neither can run, every owner and admin is told. What changes has to be seen again. Who took it is reminded; what nobody has taken a
    day ahead is told to every owner and admin.
-7. **A first letter** to somebody who has never written to the company needs a member's yes. Each round is told the last eight
+7. **A first letter** of a thread to anybody outside needs a member's yes, an answer too: what counts is whether the company has
+   written to them before, not whether they have written to it. Other agents of the company may answer who has written. Each round is told the last eight
    letters its thread has sent, copies included, also those whose fate nobody knows. Of an older one it knows only what it remembers.
 8. **The night.** Between 01:00 and 05:00 UTC no new round begins for an hour from when the care of a repository is due, or
    until it is done, because a company that is always at work has no quiet hour otherwise.
