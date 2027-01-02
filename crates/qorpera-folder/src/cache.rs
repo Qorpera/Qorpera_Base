@@ -96,17 +96,20 @@ pub struct CacheList {
 	worktrees: HashMap<String, Worktree>,
 	file: Option<File>,
 	marker: Option<PathBuf>,
+	/// The file may end in part of a line.
+	torn: bool,
 }
 
 impl CacheList {
 	pub fn memory() -> CacheList {
-		CacheList { worktrees: HashMap::new(), file: None, marker: None }
+		CacheList { worktrees: HashMap::new(), file: None, marker: None, torn: false }
 	}
 
 	pub fn open(path: &Path, marker: Option<PathBuf>) -> io::Result<CacheList> {
 		let mut out = CacheList::memory();
 		match std::fs::read(path) {
 			Ok(text) => {
+				out.torn = text.last().is_some_and(|b| *b != b'\n');
 				for line in text.split(|b| *b == b'\n') {
 					let Ok(l) = serde_json::from_slice::<Line>(line) else { continue };
 					let w = out.worktrees.entry(l.w).or_default();
@@ -231,8 +234,11 @@ impl CacheList {
 
 	fn write(&mut self, line: &Line) {
 		let Some(file) = self.file.as_mut() else { return };
-		let text = serde_json::to_string(line).unwrap() + "\n";
-		if let Err(e) = file.write_all(text.as_bytes()) {
+		let start = if self.torn { "\n" } else { "" };
+		let text = format!("{start}{}\n", serde_json::to_string(line).unwrap());
+		let written = file.write_all(text.as_bytes());
+		self.torn = written.is_err();
+		if let Err(e) = written {
 			eprintln!("qorpera-folder: the cache list could not be written ({e}); it goes on in memory");
 		}
 	}
@@ -289,6 +295,21 @@ mod tests {
 		assert!(!list.listed(w, "build"));
 		let again = CacheList::open(&file, None).unwrap();
 		assert!(!again.listed(w, "build") && again.listed(w, "dist") && !again.read(w));
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn a_line_cut_short_does_not_spoil_the_next_one() {
+		let dir = std::env::temp_dir().join(format!("qorpera-cache-torn-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let file = dir.join("left.jsonl");
+		let w = "code/o/n/worktrees/w";
+		std::fs::write(&file, br#"{"w":"code/o/n/work"#).unwrap();
+		let mut list = CacheList::open(&file, None).unwrap();
+		list.indexed(w, &["build/a".to_string(), "dist/b".to_string()]);
+		let again = CacheList::open(&file, None).unwrap();
+		assert!(!again.listed(w, "build") && !again.listed(w, "dist"));
+		assert!(std::fs::read_to_string(&file).unwrap().lines().all(|line| !line.is_empty()));
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 
