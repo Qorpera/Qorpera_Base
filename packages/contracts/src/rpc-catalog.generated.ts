@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1059,
 	lastMigration: "20261001559000_what_could_go_live_by_itself.sql",
-	migrationsSha256: "452624fc9074d5e53f90b02d03182c223aea8f56270b044783260612cd54c340",
-	rpcCount: 3754,
+	migrationsSha256: "9b8dcb2a5dd1655d410112ee2d33d14e3ba8d521ffc88b206351f43f738114d9",
+	rpcCount: 3755,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -260,6 +260,7 @@ export const RPC_CATALOG = {
 	qorpera_by_itself_is_real: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_by_itself_known: { overloads: [{ r: ["p_hand_in"], o: [] }], roles: [] },
 	qorpera_by_itself_may: { overloads: [{ r: ["p_change"], o: [] }], roles: [] },
+	qorpera_by_itself_opens: { overloads: [{ r: ["p_verdict_id"], o: [] }], roles: [] },
 	qorpera_by_itself_out: { overloads: [{ r: ["p_verdict"], o: [] }], roles: [] },
 	qorpera_by_itself_says: { overloads: [{ r: ["p_verdict_id","p_part","p_head_sha","p_answer"], o: [] }], roles: ["service_role"] },
 	qorpera_by_itself_to_ask: { overloads: [{ r: ["p_part"], o: ["p_limit"] }], roles: ["service_role"] },

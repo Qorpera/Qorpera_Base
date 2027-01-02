@@ -54,7 +54,7 @@ create table public.qorpera_by_itself_verdicts (
 	held text[] not null default '{}',
 	went_at timestamptz,
 	seen_at timestamptz,
-	answer text check (answer in ('yes', 'no', 'sent_back', 'another_version')),
+	answer text check (answer in ('yes', 'no', 'sent_back', 'another_version', 'ended')),
 	answered_at timestamptz,
 	answered_by uuid references auth.users(id) on delete set null,
 	answer_kind text,
@@ -227,6 +227,7 @@ declare
 	v_hand_in public.qorpera_thread_hand_ins%rowtype;
 	v_change public.qorpera_surface_changes%rowtype;
 	v_verdict public.qorpera_by_itself_verdicts%rowtype;
+	v_refused_by uuid;
 begin
 	select hand_in.* into v_hand_in from public.qorpera_thread_hand_ins as hand_in where hand_in.id = new.id;
 	if not found or v_hand_in.change_id is null or not exists (select 1 from public.qorpera_by_itself_companies as company join public.qorpera_surfaces as surface on surface.profile_id = company.profile_id where surface.id = v_hand_in.surface_id) then return null; end if;
@@ -240,14 +241,18 @@ begin
 		end if;
 		return null;
 	end if;
+	if split_part(current_setting('qorpera.said_no', true), ' ', 1) = v_hand_in.session_id::text then v_refused_by := split_part(current_setting('qorpera.said_no', true), ' ', 2)::uuid; end if;
 	if v_hand_in.state in ('landing', 'landed', 'live') and v_change.approved_by_user_id is not null and v_verdict.answer is distinct from 'yes' then
 		update public.qorpera_by_itself_verdicts set answer = 'yes', answered_at = coalesce(v_hand_in.yes_at, clock_timestamp()), answered_by = v_change.approved_by_user_id, answer_kind = null, answer_words = null where id = v_verdict.id;
-	elsif v_hand_in.state = 'dropped' and v_verdict.answer is distinct from 'no' then
-		update public.qorpera_by_itself_verdicts set answer = 'no', answered_at = clock_timestamp(), answer_kind = v_change.discard_category, answer_words = left(nullif(btrim(v_change.discard_reason), ''), 2000) where id = v_verdict.id;
+	elsif v_hand_in.state = 'dropped' and v_refused_by is not null and v_verdict.answer is distinct from 'no' then
+		update public.qorpera_by_itself_verdicts set answer = 'no', answered_at = clock_timestamp(), answered_by = v_refused_by, answer_kind = v_change.discard_category, answer_words = left(nullif(btrim(v_change.discard_reason), ''), 2000) where id = v_verdict.id;
+	elsif v_hand_in.state = 'dropped' and v_refused_by is null and (v_verdict.answer is null or v_verdict.answer = 'sent_back') then
+		update public.qorpera_by_itself_verdicts set answer = 'ended', answered_at = clock_timestamp() where id = v_verdict.id;
 	elsif v_hand_in.state = 'sent_back' and v_verdict.answer is null then
-		update public.qorpera_by_itself_verdicts set answer = 'sent_back', answered_at = clock_timestamp(), answer_words = left(v_hand_in.last_word, 2000) where id = v_verdict.id;
-	elsif v_hand_in.state = 'waiting' and v_verdict.answer = 'sent_back' then
-		update public.qorpera_by_itself_verdicts set answer = null, answered_at = null, answer_words = null where id = v_verdict.id;
+		update public.qorpera_by_itself_verdicts set answer = 'sent_back', answered_at = clock_timestamp(), answer_words = left(v_hand_in.last_word, 2000),
+			answered_by = (select message.author_user_id from public.qorpera_surface_session_messages as message where message.session_id = v_hand_in.session_id and message.author_kind = 'member' and message.created_at > v_verdict.created_at order by message.created_at desc limit 1) where id = v_verdict.id;
+	elsif v_hand_in.state = 'waiting' and v_verdict.answer in ('sent_back', 'ended') then
+		update public.qorpera_by_itself_verdicts set answer = null, answered_at = null, answered_by = null, answer_words = null where id = v_verdict.id;
 	end if;
 	update public.qorpera_by_itself_verdicts set live_at = coalesce(live_at, v_change.published_at), taken_back_at = case when v_hand_in.state = 'undone' then coalesce(taken_back_at, clock_timestamp()) end
 	where id = v_verdict.id and (live_at is null and v_change.published_at is not null or (taken_back_at is null) = (v_hand_in.state = 'undone'));
@@ -267,12 +272,23 @@ create function public.qorpera_by_itself_may(p_change public.qorpera_surface_cha
 returns boolean language sql stable security definer set search_path = '' as $$
 	select public.qorpera_by_itself_is_real() and p_change.approved_by_user_id is null and exists (select 1 from public.qorpera_by_itself_verdicts as verdict
 		join public.qorpera_thread_hand_ins as hand_in on hand_in.id = verdict.hand_in_id
-		where verdict.id::text = current_setting('qorpera.by_itself', true) and verdict.change_id = p_change.id and verdict.head_sha = p_change.head_sha
+		where verdict.id || ' ' || pg_catalog.pg_current_xact_id() = current_setting('qorpera.by_itself', true) and verdict.change_id = p_change.id and verdict.head_sha = p_change.head_sha
 			and verdict.real and verdict.goes and verdict.went_at is null and verdict.answer is null and verdict.decided_at > clock_timestamp() - interval '15 minutes'
 			and public.qorpera_by_itself_known(hand_in) = '{}' and public.qorpera_by_itself_holds(verdict, clock_timestamp()) = '{}')
 $$;
 comment on function public.qorpera_by_itself_may(public.qorpera_surface_changes) is
 	'20261001559000: the one exception to a person''s yes for what a thread handed in: a fresh verdict for exactly this commit, asked for by name in this transaction, with everything looked at again at this moment.';
+
+create function public.qorpera_by_itself_opens(p_verdict_id uuid)
+returns void language plpgsql security definer set search_path = '' set lock_timeout = '5s' as $$
+begin
+	perform 1 from public.qorpera_by_itself_companies as company
+	where company.profile_id = (select verdict.profile_id from public.qorpera_by_itself_verdicts as verdict where verdict.id = p_verdict_id) for no key update;
+	if not found then raise exception 'There is no such verdict' using errcode = 'P0002'; end if;
+	perform set_config('qorpera.by_itself', p_verdict_id || ' ' || pg_catalog.pg_current_xact_id(), true);
+end $$;
+comment on function public.qorpera_by_itself_opens(uuid) is
+	'20261001559000: the only way to ask at the door. It holds the company until the transaction ends, so that two pieces, or a piece and somebody switching off, never pass at the same moment without seeing each other. The change itself is then landed in a statement of its own.';
 
 create function public.qorpera_name_by_itself_company(p_profile_id uuid, p_named_by text)
 returns void language plpgsql security definer set search_path = '' as $$
@@ -318,7 +334,7 @@ end $$;
 create function public.qorpera_by_itself_compared(p_profile_id uuid)
 returns table (reading text, title text, head_sha text, judged_at timestamptz, goes boolean, against jsonb, held text[], answer text, answer_kind text, answer_words text, minutes_to_answer integer, live_at timestamptz, taken_back_at timestamptz)
 language sql stable security definer set search_path = '' as $$
-	select case when verdict.goes is null then case when verdict.answer is null then 'open' else 'answered_before_judged' end
+	select case when verdict.answer = 'ended' then 'no_answer_to_this_version' when verdict.goes is null then case when verdict.answer is null then 'open' else 'answered_before_judged' end
 			when verdict.answer is null or verdict.answer in ('sent_back', 'another_version') then 'no_answer_to_this_version'
 			when verdict.goes and (verdict.answer = 'no' or verdict.taken_back_at is not null) then 'too_open'
 			when verdict.goes then 'same' when verdict.answer = 'yes' and verdict.taken_back_at is null then 'too_strict' else 'right_to_wait' end,
@@ -328,7 +344,7 @@ language sql stable security definer set search_path = '' as $$
 	from public.qorpera_by_itself_verdicts as verdict where verdict.profile_id = p_profile_id order by verdict.created_at, verdict.id
 $$;
 comment on function public.qorpera_by_itself_compared(uuid) is
-	'20261001559000: what would have gone live by itself beside what the person said. too_open is the one that counts: it would have gone, and a person refused it or took it back.';
+	'20261001559000: what would have gone live by itself beside what the person said. too_open is the one that counts: it would have gone, and a person refused it or took it back. A piece that ended without anybody refusing it counts for nothing.';
 
 do $do$
 declare
@@ -336,7 +352,9 @@ declare
 		array['public.qorpera_surface_guard_track_approval()', 'not public.qorpera_yes_was_shown(new) then', 'not public.qorpera_yes_was_shown(new) and not public.qorpera_by_itself_may(new) then'],
 		array['public.qorpera_thread_turn(jsonb)', E'\tv_words := public.qorpera_thread_words_after(v_thread.id, v_heard);\n', E'\tv_words := public.qorpera_thread_words_after(v_thread.id, v_heard);\n'
 			|| E'\tif exists (select 1 from jsonb_array_elements(public.qorpera_threads_letters(v_thread.profile_id, 8)) as letter(value) where letter.value ->> ''from'' is not null or letter.value ->> ''subject'' is not null) then\n'
-			|| E'\t\tperform public.qorpera_thread_marks(v_thread.id, ''letters'');\n\tend if;\n']];
+			|| E'\t\tperform public.qorpera_thread_marks(v_thread.id, ''letters'');\n\tend if;\n'],
+		array['public.qorpera_discard_surface_session(uuid,text,text)', E' into v_discarded_ids from discarded;\n', E' into v_discarded_ids from discarded;\n\tperform set_config(''qorpera.said_no'', p_session_id || '' '' || auth.uid(), true);\n'],
+		array['public.qorpera_discard_surface_change(uuid,text,text)', E'\tget diagnostics v_discarded_count = row_count;\n', E'\tget diagnostics v_discarded_count = row_count;\n\tperform set_config(''qorpera.said_no'', v_lookup.session_id || '' '' || v_user_id, true);\n']];
 	v_definition text;
 	v_i integer;
 begin
@@ -350,7 +368,7 @@ end $do$;
 
 revoke all on function public.qorpera_by_itself_is_real(), public.qorpera_network_list_held(uuid), public.qorpera_thread_marks(uuid, text), public.qorpera_thread_heard(jsonb, text), public.qorpera_threads_heard_outside(uuid),
 	public.qorpera_by_itself_known(public.qorpera_thread_hand_ins), public.qorpera_by_itself_out(public.qorpera_by_itself_verdicts), public.qorpera_by_itself_holds(public.qorpera_by_itself_verdicts, timestamptz), public.qorpera_by_itself_decides(uuid),
-	public.qorpera_by_itself_to_ask(text, integer), public.qorpera_by_itself_says(uuid, text, text, jsonb), public.qorpera_by_itself_follows(), public.qorpera_by_itself_may(public.qorpera_surface_changes),
+	public.qorpera_by_itself_to_ask(text, integer), public.qorpera_by_itself_says(uuid, text, text, jsonb), public.qorpera_by_itself_follows(), public.qorpera_by_itself_opens(uuid), public.qorpera_by_itself_may(public.qorpera_surface_changes),
 	public.qorpera_name_by_itself_company(uuid, text), public.qorpera_read_by_itself(uuid), public.qorpera_set_by_itself(uuid, boolean, uuid), public.qorpera_by_itself_compared(uuid) from public, anon, authenticated, service_role, qorpera_secret_broker;
 grant execute on function public.qorpera_thread_heard(jsonb, text), public.qorpera_by_itself_to_ask(text, integer), public.qorpera_by_itself_says(uuid, text, text, jsonb) to service_role;
 grant execute on function public.qorpera_read_by_itself(uuid), public.qorpera_set_by_itself(uuid, boolean, uuid) to authenticated;

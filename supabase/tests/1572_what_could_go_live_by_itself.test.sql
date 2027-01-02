@@ -92,7 +92,37 @@ declare v public.qorpera_by_itself_verdicts;
 begin
 	perform pg_temp.bi_waits('3'); perform pg_temp.bi_judged();
 	perform pg_temp.tr_dana(format('select public.qorpera_discard_surface_session(%L, ''The hours are wrong.'')', (pg_temp.tr_hand_in('shop')).session_id)); v := pg_temp.bi_verdict();
-	perform pg_temp.po_is('7: a no to what would have gone is the one that counts, with the person''s words', v.answer || ', ' || v.answer_words || ' ' || pg_temp.bi_reading(), 'no, The hours are wrong. too_open');
+	perform pg_temp.po_is('7: a no to what would have gone is the one that counts, with who said it and the words', v.answer || ' ' || (v.answered_by = pg_temp.cis_dana()) || ', ' || v.answer_words || ' ' || pg_temp.bi_reading(), 'no true, The hours are wrong. too_open');
+end $$;
+rollback to savepoint bi_ready;
+
+do $$
+declare v public.qorpera_by_itself_verdicts; v_hand_in public.qorpera_thread_hand_ins;
+begin
+	perform pg_temp.bi_waits('3'); perform pg_temp.bi_judged(); v_hand_in := pg_temp.tr_hand_in('shop');
+	perform pg_temp.tr_dana(format('select public.qorpera_refuse_hand_in(%L, %L, ''{}'', ''Not now.'')', v_hand_in.id, jsonb_build_object(v_hand_in.change_id, v_hand_in.head_sha))); v := pg_temp.bi_verdict();
+	perform pg_temp.po_is('7: the same from the list of what waits', v.answer || ' ' || (v.answered_by = pg_temp.cis_dana()) || ', ' || v.answer_words || ' ' || pg_temp.bi_reading(), 'no true, Not now. too_open');
+end $$;
+rollback to savepoint bi_ready;
+
+do $$
+declare v public.qorpera_by_itself_verdicts;
+begin
+	perform pg_temp.bi_waits('3'); perform pg_temp.bi_judged();
+	perform pg_temp.tr_dana(format('select public.qorpera_discard_surface_change(%L, ''Too loud.'')', (pg_temp.tr_hand_in('shop')).change_id)); v := pg_temp.bi_verdict();
+	perform pg_temp.po_is('7: and where only the change is thrown away', v.answer || ' ' || (v.answered_by = pg_temp.cis_dana()) || ', ' || v.answer_words || ' ' || pg_temp.bi_reading(), 'no true, Too loud. too_open');
+end $$;
+rollback to savepoint bi_ready;
+
+do $$
+declare v public.qorpera_by_itself_verdicts;
+begin
+	perform pg_temp.bi_waits('3'); perform pg_temp.bi_judged();
+	perform pg_temp.tr_dana(format('select public.qorpera_reply_surface_session(%L, ''Make the button bigger.'')', (pg_temp.tr_hand_in('shop')).session_id)); v := pg_temp.bi_verdict();
+	perform pg_temp.po_is('7: sent back by a person, with who it was', (pg_temp.tr_hand_in('shop')).state || ' ' || v.answer || ' ' || (v.answered_by = pg_temp.cis_dana()) || ' ' || pg_temp.bi_reading(), 'sent_back sent_back true no_answer_to_this_version');
+	perform set_config('qorpera.said_no', extensions.gen_random_uuid() || ' ' || pg_temp.cis_dana(), true);
+	perform pg_temp.tr_dana(format('select public.qorpera_change_thread(%L, ''{"state":"ended"}'')', (pg_temp.tr_thread()).id)); v := pg_temp.bi_verdict();
+	perform pg_temp.po_is('7: a piece that goes because its thread ended is nobody''s no, whatever else was refused in the same breath', (pg_temp.tr_hand_in('shop')).state || ' ' || v.answer || ' ' || v.goes || ' ' || pg_temp.bi_reading(), 'dropped ended true no_answer_to_this_version');
 end $$;
 rollback to savepoint bi_ready;
 
@@ -243,7 +273,7 @@ rollback to savepoint bi_ready;
 create function pg_temp.bi_through(p_change uuid, p_verdict uuid, p_by uuid default null) returns text language plpgsql as $$
 declare v_said text := 'goes in';
 begin
-	perform set_config('qorpera.by_itself', coalesce(p_verdict::text, ''), true);
+	perform set_config('qorpera.by_itself', coalesce(p_verdict || ' ' || pg_current_xact_id(), ''), true);
 	begin
 		update public.qorpera_surface_changes set status = 'merging', approved_by_user_id = p_by where id = p_change;
 		raise exception 'undone' using errcode = 'BI000';
@@ -263,6 +293,11 @@ begin
 	create or replace function public.qorpera_network_list_held(p_profile_id uuid) returns boolean language sql stable security definer set search_path = '' as 'select true';
 	perform pg_temp.po_is('18: with everything in place exactly this commit goes through', pg_temp.bi_through(v.change_id, v.id), 'goes in');
 	perform pg_temp.po_is('18: but not unless the verdict is named', pg_temp.bi_through(v.change_id, null) || ' ' || pg_temp.bi_through(v.change_id, extensions.gen_random_uuid()), c_refused || ' ' || c_refused);
+	perform set_config('qorpera.by_itself', v.id::text, true);
+	perform pg_temp.base_assert(not public.qorpera_by_itself_may((select change from public.qorpera_surface_changes as change where change.id = v.change_id)), '18: nor if it was named without holding the company');
+	perform public.qorpera_by_itself_opens(v.id);
+	perform pg_temp.base_assert(public.qorpera_by_itself_may((select change from public.qorpera_surface_changes as change where change.id = v.change_id)), '18: whoever holds the company may ask');
+	perform set_config('qorpera.by_itself', '', true);
 	perform pg_temp.po_is('18: nor in a person''s name', pg_temp.bi_through(v.change_id, v.id, pg_temp.cis_dana()), c_refused);
 	for v_case in select * from (values
 		(1, 'another commit', 'update public.qorpera_surface_changes set head_sha = repeat(''9'', 40) where id = '''|| v.change_id || ''''), (2, 'a verdict that only watched', 'update public.qorpera_by_itself_verdicts set real = false'),
