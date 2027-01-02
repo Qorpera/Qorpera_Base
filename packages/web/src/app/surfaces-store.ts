@@ -3415,6 +3415,7 @@ export class SurfacesStore {
 		if (this.#activeSurfaceId === surfaceId || clearingOpening) {
 			if (this.#activeSurfaceId === surfaceId) {
 				this.#activeSurfaceId = undefined;
+				if (this.state.layersOn?.surfaceId === surfaceId) this.store.set({ layersOn: undefined });
 				this.#clearPreviewSyncRetry(surfaceId, false);
 			}
 			this.#openSeq += 1;
@@ -7370,6 +7371,12 @@ export class SurfacesStore {
 
 	showOnly(surfaceId: string, sessionId: string): void {
 		void this.#showLayers(surfaceId, [sessionId]);
+	}
+
+	askedFor(surfaceId: string, sessionId: string): void {
+		if (!this.state.layered[surfaceId] || !this.isActiveSurface(surfaceId)) return;
+		const on = this.state.layersOn?.surfaceId === surfaceId ? this.state.layersOn.sessionIds : [];
+		this.store.set({ layersOn: { surfaceId, sessionIds: [...new Set([...on, sessionId])] } });
 	}
 
 	async setLayerOn(surfaceId: string, sessionId: string, on: boolean): Promise<void> {

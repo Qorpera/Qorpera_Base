@@ -1174,6 +1174,73 @@ describe("reviewing website proposals", () => {
 			done();
 		});
 
+		it("switches everything off again when somebody leaves the page for the front page and comes back", async () => {
+			const { store, view, press, text, settle, done } = await sitePanel({ sessions: two(), off: true });
+			await press(`layer:${HERO}`);
+			expect(store.layers(SURFACE).filter((item) => item.on)).toHaveLength(1);
+			view.park();
+			expect(store.state.layersOn).toBeUndefined();
+			view.activate();
+			await settle();
+			expect(store.layers(SURFACE).filter((item) => item.on)).toHaveLength(0);
+			expect(text(".surface-site-waits")).toBe("2 wait Switch a change on to see it.");
+			done();
+		});
+
+		it("leaves the view alone when somebody has gone to another page before what they asked for was sent", async () => {
+			const { store, client, view, type, settle, done } = await sitePanel({ sessions: two(), off: true });
+			const sent = deferred<SurfaceSession>();
+			vi.mocked(client.startSurfaceSession).mockReturnValueOnce(sent.promise);
+			const field = view.el.querySelector<HTMLTextAreaElement>(".surface-composer textarea")!;
+			await type(field, "Make the button green");
+			field.form!.requestSubmit();
+			await settle();
+			view.park();
+			store.setActiveSurface("another");
+			store.setMode("live");
+			sent.resolve(layer("green", "Green button", "green-change"));
+			await flush();
+			await flush();
+			expect([store.state.mode, store.state.layersOn]).toEqual(["live", undefined]);
+			done();
+		});
+
+		it("switches on what somebody asks for in the box of the versions, too", async () => {
+			const { sessions, exploration } = directions("home", "Homepage");
+			const { store, press, view, type, settle, done } = await sitePanel({
+				sessions,
+				explorations: [exploration],
+				off: true,
+			});
+			await press("exploration:home");
+			await press("modify");
+			const box = view.el.querySelector<HTMLTextAreaElement>('[data-key="brief"]')!;
+			await type(box, "None of them, something calmer");
+			await press("send-brief");
+			await settle();
+			expect(store.state.layersOn?.sessionIds).toEqual(["33333333-3333-4333-8333-3333333333b1"]);
+			done();
+		});
+
+		it("keeps the page as it is up while the choice is on its way, on an app Qorpera hosts", async () => {
+			const el = document.createElement("div");
+			const { store, view, press, text, settle, done } = await sitePanel({
+				sessions: two(),
+				off: true,
+				mount: () => ({ el, update: () => undefined, dispose: () => undefined }) as never,
+			});
+			expect(el.isConnected).toBe(true);
+			vi.spyOn(store, "isPreviewSyncing").mockReturnValue(true);
+			vi.spyOn(store, "shownPreviewChangeCount").mockReturnValue(1);
+			await press(`layer:${HERO}`);
+			view.update();
+			await settle();
+			expect(text(".surface-site-waits")).toContain("Until then you see the page as it is now.");
+			expect(el.isConnected).toBe(true);
+			expect(el.closest("[hidden]")).toBeNull();
+			done();
+		});
+
 		it("says which one holds the press back for the others", async () => {
 			const unchecked = { ...layer(SUMMIT, "Summit plan", SUMMIT_CHANGE), approvalBlock: "verification" as const };
 			const { text, press, done } = await sitePanel({
@@ -2187,7 +2254,8 @@ describe("the website site panel", () => {
 		expect(store.previewSelection(SURFACE).toggledChangeIds).toEqual([HERO_CHANGE]);
 		expect(store.isPreviewSyncing(SURFACE)).toBe(true);
 		expect(frames.hidden).toBe(true);
-		expect(loading.hidden).toBe(false);
+		const live = view.el.querySelector("iframe.surface-public-site");
+		expect([live !== null, live?.closest("[hidden]") ?? null, loading.hidden]).toEqual([true, null, true]);
 		refreshed.resolve(readyPreview([HERO_CHANGE]));
 		await settle();
 		expect(loading.hidden).toBe(true);

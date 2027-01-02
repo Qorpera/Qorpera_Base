@@ -513,6 +513,7 @@ export class LayerProposalPicker {
 				if (action === "send") {
 					const started = await store.startSession(surface.id, `Re: [${proposal.title}]\n${text}`);
 					if (!started) return;
+					store.askedFor(surface.id, started.id);
 					this.#sent.add(proposal.id);
 				}
 				success =

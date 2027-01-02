@@ -1328,7 +1328,8 @@ export class SurfaceView {
 					state.mode !== "live" &&
 					surface.sourceKind === "code_repo" &&
 					store.isPreviewSyncing(surface.id) &&
-					store.shownPreviewChangeCount(surface.id) > 0,
+					store.shownPreviewChangeCount(surface.id) > 0 &&
+					!(state.layered[surface.id] && store.isShownBeingBuilt(surface.id)),
 			);
 			const waitingForMount = Boolean(
 				!reportMode && !remoteCompare && !showPrimary && this.#isMountLoading(surface),
@@ -3140,8 +3141,7 @@ export class SurfaceView {
 		this.#images.set([]);
 		const session = await this.#host.store.startSession(surfaceId, text, options, files);
 		if (session && instead) void this.#host.store.discardExploration(instead);
-		if (session && this.#host.store.state.layered[surfaceId])
-			void this.#host.store.setLayerOn(surfaceId, session.id, true);
+		if (session) this.#host.store.askedFor(surfaceId, session.id);
 		if (this.#disposed || this.#deactivated || this.#parked || this.surface?.id !== surfaceId) return;
 		if (!session) {
 			if (!this.#input.value) {
