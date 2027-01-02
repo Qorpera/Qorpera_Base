@@ -3171,6 +3171,8 @@ describe("cold-boot waterfall optimizations", () => {
 		location.hash = `#/c/${profileA.profileId}/s/website`;
 		await draw();
 		await draw();
+		f.root.querySelector<HTMLButtonElement>('main [data-key^="layer:"]')!.click();
+		await draw();
 		const firstSiteFrame = f.root.querySelector<HTMLIFrameElement>("main iframe.surface-frame.is-staging")!;
 		expect(firstSiteFrame).not.toBeNull();
 		expect(firstSiteFrame.title).toBe("Preview of Website");
@@ -3198,6 +3200,7 @@ describe("cold-boot waterfall optimizations", () => {
 		location.hash = `#/c/${profileA.profileId}/s/website`;
 		await draw();
 		await draw();
+		f.root.querySelector<HTMLButtonElement>('main [data-key^="layer:"]')!.click();
 		await draw();
 		expect(f.root.querySelector("main iframe.surface-frame.is-shown")).toBeNull();
 		const recoveredSiteFrame = f.root.querySelector<HTMLIFrameElement>("main iframe.surface-frame.is-staging")!;

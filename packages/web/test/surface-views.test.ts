@@ -2280,6 +2280,7 @@ describe("the surface page", () => {
 
 		current = workspace([session(["staged"])], { surface: { ...connected, liveHeadSha: "b".repeat(40) } });
 		await store.refreshWorkspace(SURFACE);
+		await store.setLayerOn(SURFACE, SESSION, true);
 		await flush();
 		view.update();
 		expect(view.el.querySelector("iframe.surface-frame")?.getAttribute("src")).toBe(SITE_DOOR_URL);

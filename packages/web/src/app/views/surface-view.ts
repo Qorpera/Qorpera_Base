@@ -1328,7 +1328,8 @@ export class SurfaceView {
 					state.mode !== "live" &&
 					surface.sourceKind === "code_repo" &&
 					store.isPreviewSyncing(surface.id) &&
-					store.shownPreviewChangeCount(surface.id) > 0,
+					store.shownPreviewChangeCount(surface.id) > 0 &&
+					!(state.layered[surface.id] && store.isShownBeingBuilt(surface.id)),
 			);
 			const waitingForMount = Boolean(
 				!reportMode && !remoteCompare && !showPrimary && this.#isMountLoading(surface),
@@ -1724,10 +1725,12 @@ export class SurfaceView {
 		if (!external) {
 			if (primary.status === "live_baseline") return;
 			if (store.state.layered[surface.id] && !store.canShowEdgePreview(surface.id, primary)) return;
+			if (store.state.layered[surface.id] && store.isShownBeingBuilt(surface.id)) return;
 			return primary;
 		}
 		const selected = store.shownPreviewChangeCount(surface.id) > 0;
 		const syncing = store.isPreviewSyncing(surface.id);
+		if (website?.frame?.status === "ready" && store.isShownBeingBuilt(surface.id)) return website.frame;
 		if (selected && syncing) return;
 		if (selected && primary.status !== "live_baseline") {
 			if (primary.status === "failed" && primary.kept) {
@@ -1789,7 +1792,7 @@ export class SurfaceView {
 			const label = !version
 				? t("Preview")
 				: issue === "failed"
-					? t("Preview unavailable. Try again.")
+					? store.buildsOnLine(surface.id) || t("Preview unavailable. Try again.")
 					: issue === "conflicted"
 						? t("Needs a fix")
 						: !this.#layerPreviewReady(surface.id) || !version.session.changes.some(isOpenChange)
@@ -3138,6 +3141,7 @@ export class SurfaceView {
 		this.#images.set([]);
 		const session = await this.#host.store.startSession(surfaceId, text, options, files);
 		if (session && instead) void this.#host.store.discardExploration(instead);
+		if (session) this.#host.store.askedFor(surfaceId, session.id);
 		if (this.#disposed || this.#deactivated || this.#parked || this.surface?.id !== surfaceId) return;
 		if (!session) {
 			if (!this.#input.value) {

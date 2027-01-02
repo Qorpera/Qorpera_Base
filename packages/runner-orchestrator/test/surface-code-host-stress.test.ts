@@ -383,7 +383,7 @@ describe("surface code_repo parallel work, merge conflicts, previews, and scale 
 		});
 		expect(subRebase).toMatchObject({ status: "deferred", reason: "worktree_unsafe" });
 		const subCommands = f.log.slice(logCountBeforeSub);
-		expect(subCommands.some((cmd) => cmd.argv.includes("status") || cmd.argv.includes("reset"))).toBe(false);
+		expect(subCommands.some((cmd) => cmd.argv.includes("status") || cmd.argv.includes("read-tree"))).toBe(false);
 
 		const lockedPeer = await f.startSession(baseSha);
 		const lockedHead = await lockedPeer.commit({ "locked.js": "export const l = 1;\n" }, "Locked peer");

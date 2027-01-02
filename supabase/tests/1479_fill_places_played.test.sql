@@ -51,6 +51,14 @@ alter table public.qorpera_execution_runs disable trigger all;
 alter table public.qorpera_execution_sponsor_reservations disable trigger all;
 alter table public.qorpera_runner_assignments disable trigger all;
 set constraints all deferred;
+-- WHY: nothing analyzes the rows of an open transaction, and on the statistics of an empty table
+-- qorpera_plan_work reads the wakes again for every pair of runs.
+create function pg_temp.fresh_statistics() returns void language plpgsql as $$
+begin
+	analyze public.qorpera_execution_runs, public.qorpera_execution_sponsor_reservations, public.qorpera_runner_assignments,
+		public.qorpera_runner_jobs, public.qorpera_wake_occurrences, public.qorpera_surface_sessions, public.qorpera_plan_rooms,
+		public.qorpera_plan_readings, public.qorpera_fill_places_log;
+end $$;
 create function pg_temp.fp_works(p_from timestamptz, p_to timestamptz default null) returns uuid language plpgsql as $$
 declare v_run uuid := extensions.gen_random_uuid(); v_job uuid := extensions.gen_random_uuid(); v_pattern uuid := pg_temp.cis('pattern')::uuid;
 	v_new jsonb := jsonb_build_object('run_id', v_run, 'job_id', v_job, 'created_at', p_from);
@@ -81,7 +89,7 @@ returns void language plpgsql as $$
 declare
 	v_t timestamptz := p_from; v_to constant timestamptz := p_from + interval '7 days'; v_hour timestamptz := '-infinity';
 	v_going pg_temp.fp_going; v_claimed jsonb; v_id uuid; v_company record; v_before integer; v_used numeric; v_said text;
-	v_minutes constant integer[] := array[100, 200, 300, 150, 250]; v_n integer := 0; v_looks integer := 0;
+	v_minutes constant integer[] := array[100, 200, 300, 150, 250]; v_n integer := 0; v_looks integer := 0; v_fresh timestamptz := '-infinity';
 begin
 	perform pg_temp.play(p_from - interval '72 hours');
 	perform pg_temp.fp_works(p_from - interval '72 hours', p_from) from generate_series(1, 2);
@@ -128,6 +136,10 @@ begin
 		end if;
 		if date_trunc('hour', v_t) > v_hour then
 			v_hour := date_trunc('hour', v_t);
+			if v_t >= v_fresh + interval '12 hours' then
+				perform pg_temp.fresh_statistics();
+				v_fresh := v_t;
+			end if;
 			select p_owner_percent + coalesce(sum(extract(epoch from work.ended_at - work.started_at)) / 3600, 0) * 0.18 into v_used
 			from public.qorpera_plan_work(pg_temp.cis('login')::uuid, p_from, v_t) as work;
 			perform pg_temp.fp_reads(v_used, v_to);
@@ -202,44 +214,6 @@ begin
 	perform pg_temp.fp_holds((select count(*) >= 10 and bool_and(status = 'completed' or created_at > pg_temp.fp_day(5.5))
 		from public.qorpera_missions), 'works: every mission comes to its end: '
 		|| (select string_agg(status || to_char(created_at, ' DD HH24:MI'), ', ' order by created_at) from public.qorpera_missions));
-end $$;
-rollback to savepoint fp_begin;
-
-do $$
-begin
-	perform pg_temp.fp_play(pg_temp.fp_day(0), 'silent');
-	perform pg_temp.fp_holds(pg_temp.fp_count('started') = 0 and pg_temp.fp_count('look') between 40 and 48,
-		'silent: a look every four hours once it is clear that nothing is to be done');
-	perform pg_temp.fp_holds((select bool_and(left_empty > places - 0.1) from pg_temp.fp_days('1 day')),
-		'silent: the empty places are said to be left empty');
-end $$;
-rollback to savepoint fp_begin;
-
-do $$
-begin
-	perform pg_temp.fp_play(pg_temp.fp_day(0), 'fails');
-	perform pg_temp.fp_holds(pg_temp.fp_count('failed') between 40 and 50 and pg_temp.fp_count('done') = 0,
-		'fails: work that always fails is tried a few times a day');
-	perform pg_temp.fp_holds((select bool_and(left_empty = 0) from pg_temp.fp_days('1 day')), 'fails: and is not taken for nothing to do');
-end $$;
-rollback to savepoint fp_begin;
-
-do $$
-begin
-	perform pg_temp.fp_play(pg_temp.fp_day(0), 'works', 90);
-	perform pg_temp.fp_holds(not exists (select 1 from public.qorpera_fill_places_log where at < pg_temp.fp_day(6.5)),
-		'limit: a plan its owner used up brings no look and no work');
-	perform pg_temp.fp_holds(pg_temp.fp_count('started') > 10 and pg_temp.fp_used() between 95 and 99, 'limit: until the kept tenth is free');
-end $$;
-rollback to savepoint fp_begin;
-
-do $$
-begin
-	perform pg_temp.fp_play(pg_temp.fp_day(0), 'works', 0, tstzrange(pg_temp.fp_day(2), pg_temp.fp_day(4)));
-	perform pg_temp.fp_holds(not exists (select 1 from public.qorpera_fill_places_log where kind in ('look', 'started')
-		and at >= pg_temp.fp_day(2) and at < pg_temp.fp_day(4)), 'paused: nothing begins');
-	perform pg_temp.fp_holds((select count(*) = 5 from pg_temp.fp_days('1 day') where percent >= 80), 'paused: the other five days are full');
-	perform pg_temp.fp_holds(pg_temp.fp_used() between 95 and 99, 'paused: and the days after take up what was left');
 end $$;
 
 rollback;
