@@ -16,7 +16,7 @@ do $$
 declare
 	v_patches constant text[][] := array[
 		array['public.qorpera_surface_guard_track_approval()', E'\treturn new;\n', E'\tif exists (select 1 from public.qorpera_surface_sessions as own where own.id = new.session_id and own.thread_id is not null) and not public.qorpera_yes_was_shown(new) then\n'
-			|| E'\t\traise exception ''This has changed since you saw it. Look at it again.'' using errcode = ''55000'', detail = ''changed'';\n\tend if;\n\treturn new;\n'],
+			|| E'\t\traise exception ''Say yes to it on its own page, where you see what it is.'' using errcode = ''55000'', detail = ''own_page'';\n\tend if;\n\treturn new;\n'],
 		array['public.qorpera_answer_shown_work(uuid,jsonb,boolean,text)', E'\t\treturn public.qorpera_approve_session_all(p_session_id);\n',
 			E'\t\tperform set_config(''qorpera.shown_to_yes'', p_shown::text, true);\n\t\tv_open := public.qorpera_approve_session_all(p_session_id);\n\t\tperform set_config(''qorpera.shown_to_yes'', '''', true);\n\t\treturn v_open;\n'],
 		array['public.qorpera_review_surface_session(uuid,text,uuid,jsonb)', E'\t\tv_approved := public.qorpera_approve_session_all(p_session_id);\n',

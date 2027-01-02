@@ -32,7 +32,7 @@ savepoint ys_ready;
 
 do $$
 declare v_hand_in public.qorpera_thread_hand_ins := pg_temp.ys_waits('2'); v_other uuid := extensions.gen_random_uuid(); v_change uuid := extensions.gen_random_uuid(); v_way record;
-	c_refused constant text := '55000 This has changed since you saw it. Look at it again. changed';
+	c_refused constant text := '55000 Say yes to it on its own page, where you see what it is. own_page';
 begin
 	set local session_replication_role = replica;
 	insert into public.qorpera_surface_sessions select (jsonb_populate_record(session, jsonb_build_object('id', v_other, 'thread_id', null, 'worker_id', null, 'verification_request_id', null))).* from public.qorpera_surface_sessions as session where session.id = v_hand_in.session_id;
@@ -48,6 +48,7 @@ begin
 
 	v_hand_in := pg_temp.ys_waits('3');
 	perform pg_temp.ys_is('3: a page that shows the version before cannot say yes to this one', pg_temp.ys_shown(v_hand_in, '2'), '55000 This work has changed since it was shown changed');
+	perform pg_temp.ys_is('3: that the work has changed says only who has compared', pg_temp.ys_says(format('select public.qorpera_approve_session_all(%L)', v_hand_in.session_id)), c_refused);
 	perform pg_temp.ys_is('3: nor can the review', (pg_temp.ys_review(v_hand_in, '2') like '55000 The versions changed.%')::text, 'true');
 	perform pg_temp.ys_is('3: nor one that shows nothing', pg_temp.ys_says(format('select public.qorpera_answer_shown_work(%L, null, true)', v_hand_in.session_id)), '55000 This work has changed since it was shown changed');
 	perform set_config('qorpera.shown_to_yes', jsonb_build_object(v_hand_in.change_id, repeat('2', 40))::text, true);
