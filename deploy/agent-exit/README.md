@@ -644,7 +644,7 @@ machines (the entries LXD backs), and:
   machine here and the version of its rules that is in force, seen from the kernel's maps, its resolver and the connections
   still to end. A company keeps the version before until the newer one is all in force, and another's failure does not hold
   it back; null is an open company, or one with no version in force yet. `companies` is null above 500 companies. The node
-  observer sends it on as `rulesApplied` while the file is under a minute old.
+  observer sends it on as `rulesApplied` while the file is under a minute old. The file goes when the reconciler stops.
 
 `X status` lists the map `dns_port` (each machine's address and its resolver's port; 53 is the main dnsmasq).
 

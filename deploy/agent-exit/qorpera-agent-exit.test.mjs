@@ -1805,6 +1805,8 @@ steps["mode"] = oct(os.stat(os.path.join(run, "rules-applied.json")).st_mode & 0
 		assert.equal(s["more companies than fit"].companies, null);
 		assert.deepEqual(s["both answer"].rest, ["qorpera.agent-exit-rules-applied/v1", true, ["at", "companies", "schema"]]);
 		assert.equal(s.mode, "0o644");
+		const unit = readFileSync(join(here, "qorpera-agent-exit-names.service"), "utf8");
+		assert.match(unit, /^ExecStopPost=-\/bin\/rm -f \/run\/qorpera-agent-exit\/rules-applied\.json$/m, "a stopped reconciler vouches for nothing");
 	});
 
 	test("a company with rules gets a resolver of its own, its blocked names in a servers file, and its machines once it answers", () => {
