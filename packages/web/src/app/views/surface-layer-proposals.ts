@@ -279,7 +279,8 @@ export class LayerProposalPicker {
 		const status = version && reviewStatus(proposal, version);
 		const issue = store.layerPreviewIssue(surface.id);
 		const waiting = !this.#host.previewReady(surface.id);
-		const retry = version && !status && issue === "failed";
+		const buildsOn = version && !status ? store.buildsOnLine(surface.id) : "";
+		const retry = version && !status && !buildsOn && issue === "failed";
 		const other =
 			version &&
 			layerProposals(store.workspace(surface.id)).find(
@@ -340,15 +341,19 @@ export class LayerProposalPicker {
 			? t("Tap once to preview, again to switch off.")
 			: status
 				? status
-				: retry
-					? t("Preview unavailable. Try again.")
-					: waiting
-						? issue === "conflicted"
-							? t("These changes clash. Switch off a layer or ask for a fix.")
-							: t("Updating preview…")
-						: remaining
-							? t("This closes the other versions in this set. Finish the remaining choices to get one layer.")
-							: t("Choosing closes the other versions. Nothing goes live.");
+				: buildsOn
+					? buildsOn
+					: retry
+						? t("Preview unavailable. Try again.")
+						: waiting
+							? issue === "conflicted"
+								? t("These changes clash. Switch off a layer or ask for a fix.")
+								: t("Updating preview…")
+							: remaining
+								? t(
+										"This closes the other versions in this set. Finish the remaining choices to get one layer.",
+									)
+								: t("Choosing closes the other versions. Nothing goes live.");
 		items.push(
 			h(
 				"div",

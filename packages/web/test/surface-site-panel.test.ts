@@ -1038,6 +1038,7 @@ describe("reviewing website proposals", () => {
 				paths: readonly string[],
 				more: Partial<SurfaceChangeUnit> = {},
 				base = HERO_CHANGE,
+				below: Partial<SurfaceSession> = {},
 			) => {
 				const hero = session([], {
 					id: HERO,
@@ -1046,6 +1047,7 @@ describe("reviewing website proposals", () => {
 						change(HERO_CHANGE, 1, "staged", { sessionId: HERO, affectedPaths: ["src/a.ts", "src/b.ts"] }),
 					],
 					openChangeCount: 1,
+					...below,
 				});
 				const based = session([], {
 					id: SUMMIT,
@@ -1096,6 +1098,65 @@ describe("reviewing website proposals", () => {
 				expect(asked().at(-1)).toEqual([HERO_CHANGE, SUMMIT_CHANGE]);
 				expect(client.ensureSurfaceReconciliation).not.toHaveBeenCalled();
 				expect(panel().querySelector<HTMLButtonElement>('[data-key="publish"]')!.disabled).toBe(false);
+				done();
+			});
+
+			it("says what the other one still needs where it has no switch", async () => {
+				const option = (id: string, seq: number) =>
+					change(id, seq, "staged", { sessionId: HERO, affectedPaths: ["src/b.ts"], optionGroupKey: "tone" });
+				for (const [below, line] of [
+					[{ state: "running" }, "It can be seen once “New hero” is finished."],
+					[{ changes: [option(HERO_CHANGE, 1), option("other", 2)] }, "Pick a version of “New hero” first."],
+					[{ state: "failed" }, "“New hero” has to be fixed first."],
+				] as const) {
+					const { text, asked, done } = await stacked(["src/b.ts"], {}, HERO_CHANGE, below);
+					expect(text(".surface-site-publish-idle")).toBe(`It builds on another change. ${line}`);
+					expect(asked().flat()).toEqual([]);
+					done();
+				}
+			});
+
+			it("says so where one tries a version too, and while the page is being asked for, never that it failed", async () => {
+				const option = (id: string, seq: number) =>
+					change(id, seq, "staged", {
+						sessionId: SUMMIT,
+						title: id,
+						affectedPaths: ["src/b.ts"],
+						previewBaseChangeIds: [HERO_CHANGE],
+						optionGroupKey: "tone",
+						optionGroupTitle: "Tone",
+					});
+				const { store, client, view, press, text, settle, done } = await sitePanel({
+					sessions: [
+						session([], {
+							id: HERO,
+							title: "New hero",
+							changes: [change(HERO_CHANGE, 1, "staged", { sessionId: HERO, affectedPaths: ["src/b.ts"] })],
+							openChangeCount: 1,
+						}),
+						session([], {
+							id: SUMMIT,
+							title: "Tone",
+							changes: [option("day", 1), option("night", 2)],
+							openChangeCount: 2,
+						}),
+					],
+					shown: externalWebsite,
+					website: websitePreview,
+					off: true,
+				});
+				await press(`options:${SUMMIT}:tone`);
+				const answer = deferred<SurfacePreviewCompositionState>();
+				vi.mocked(client.setPreviewSelection).mockReturnValueOnce(answer.promise);
+				await press("try:night");
+				expect(store.isPreviewSyncing(SURFACE)).toBe(true);
+				expect(text(".surface-site-waits")).not.toContain("Being built");
+				answer.resolve(readyPreview([]));
+				await settle();
+				const line = "It builds on another change. Switch on “New hero” too.";
+				expect(text(".surface-proposal")).toContain(line);
+				expect(view.el.querySelector(".surface-trial-label")?.textContent).toBe(line);
+				expect(view.el.querySelector('[data-key="retry-version"]')).toBeNull();
 				done();
 			});
 
