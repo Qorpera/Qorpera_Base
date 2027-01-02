@@ -1032,16 +1032,13 @@ async fn gc_unused_oci_images_inner(
             }
 
             let mut referenced: HashSet<String> = HashSet::new();
-            if let Some(instances) = i_env.metadata.as_array() {
-                for inst in instances {
-                    if let Some(fp) = inst
-                        .get("config")
-                        .and_then(|c| c.get("volatile.base_image"))
-                        .and_then(|v| v.as_str())
-                    {
-                        if !fp.is_empty() {
-                            referenced.insert(fp.to_string());
-                        }
+            // WHY: An instance whose configuration can't be read would make its image look unused.
+            let invalid = || "lxd_gc_instances_invalid".to_string();
+            for inst in i_env.metadata.as_array().ok_or_else(invalid)? {
+                let config = inst.get("config").and_then(|c| c.as_object()).ok_or_else(invalid)?;
+                if let Some(fp) = config.get("volatile.base_image").and_then(|v| v.as_str()) {
+                    if !fp.is_empty() {
+                        referenced.insert(fp.to_string());
                     }
                 }
             }
