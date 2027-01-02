@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { parseFlagMap } from "./package-service.mjs";
 import { HostedDbCluster, migrationNames } from "./test-hosted-db-cluster.mjs";
 
@@ -66,6 +67,8 @@ if (before.length) console.log(`In the database before both lists, though newer 
 const database = "migration_order";
 const errorOf = (error) => String(error.message).match(/(?:\d+_\w+\.sql:\d+: )?ERROR: {2}.*/)?.[0] ?? String(error.message);
 
+const NOTHING_IS_GONE = readFileSync(new URL("../supabase/tests/1562_nothing_calls_what_is_gone.test.sql", import.meta.url), "utf8");
+
 let cluster;
 try {
 	({ cluster } = await HostedDbCluster.startBuilt({ snapshotBefore: [oldest], progress: false }));
@@ -77,6 +80,15 @@ try {
 function shape(of) {
 	const rows = cluster.psql(of, SHAPE, ["-qAt"]).split("\n").filter(Boolean);
 	return new Map(rows.map((row) => [row.slice(0, row.lastIndexOf(" ")), row]));
+}
+
+function callsWhatIsGone(when) {
+	try {
+		cluster.psql(database, NOTHING_IS_GONE);
+	} catch (error) {
+		process.exitCode = 1;
+		console.log(`${when}: ${errorOf(error)}`);
+	}
 }
 
 function attempt(order) {
@@ -92,9 +104,11 @@ function attempt(order) {
 }
 
 try {
+	if (!attempt(first)) callsWhatIsGone("After the first list");
 	const stopped = attempt([...first, ...then]);
 	if (!stopped) {
 		console.log(`All of them go through: ${first.length} first, then ${then.length}.`);
+		callsWhatIsGone("After both lists");
 		const live = shape(database);
 		cluster.create("numbered_order");
 		const numbered = shape("numbered_order");
