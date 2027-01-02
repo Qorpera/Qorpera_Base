@@ -54,7 +54,6 @@ begin
 			raise exception '% no longer calls %', v_through[i][1], v_through[i][2]; end if;
 	end loop;
 
-	-- The agent's email reads it one function further in (20261001540000).
 	if strpos((select prosrc from pg_proc where pronamespace = 'public'::regnamespace and proname = 'qorpera_send_agent_mail'), 'qorpera_queue_agent_mail(') = 0
 		or strpos((select prosrc from pg_proc where pronamespace = 'public'::regnamespace and proname = 'qorpera_queue_agent_mail'), 'qorpera_memory_run_resume_of(') = 0 then
 		raise exception 'The agent''s email no longer reads whether its resume is recorded'; end if;
