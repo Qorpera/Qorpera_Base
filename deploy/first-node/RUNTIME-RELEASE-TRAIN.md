@@ -98,7 +98,17 @@ live cuts.
    branch, regenerate and re-pin, and let CI run again. A pull request run
    tests the merge with master, so an old green run proves nothing about a
    newer master.
-5. Merge, then cut live from the merged master commit.
+5. Whoever cuts the release asks, before the merge, whether the order in which
+   migrations go live makes a difference. Tests apply them by number,
+   production in the order releases bring them, so a later one can find a text
+   gone or overwrite a change. Needed when an open pull request has a migration
+   with a lower number than one that goes live now. In a worktree of master
+   with those pull requests merged in, which is never pushed:
+   `node scripts/try-migration-order.mjs --first <numbers that go live now> --then <lower numbers still open>`.
+   It names the migration that stops and what caused it, or lists what comes
+   out different from the order of the numbers. Not compared: rows, comments,
+   default privileges, extensions and whatever stands outside the database.
+6. Merge, then cut live from the merged master commit.
 
 ## Rolls or pauses
 
