@@ -1,8 +1,8 @@
 # Changelog
 
 ## [Unreleased]
-- The coding executor finds what settled sessions left on the coding storage (`coding-storage-clearing.ts`; needs migration `20261001575000_coding_storage_is_cleared.sql`, SQL test `1597`). The text and output of every command stayed for good, also after a session was archived and after its company was deleted.
-  - Of a deleted company all of its sessions' folders go, of a session archived 30 days ago its commands. Only the database says which, by their ids, and only to the executor that works on exactly this storage.
+- A session's commands go with its company, and 30 days after it is archived (`coding-storage-clearing.ts`; needs migration `20261001575000_coding_storage_is_cleared.sql`, SQL test `1597`).
+  - Only the database says which, by their ids, and only to the executor that works on exactly this storage.
   - By default it only counts, once a day (`coding-storage-settled`). `"storageClearing": "remove"` in its configuration lets it remove, at most 50 folders an hour.
 - A coding turn whose claim carries `thread` has every repository of the thread checked out before it begins, and every hand-in answered before it completes (`coding-thread-repositories.ts`, `code-host-repositories.ts`, `coding-executor-host.ts`, `coding-executor.ts`, `deploy/coding-worker/control.ts`). Nothing sends `thread` yet, and a turn without it is as before.
   - What is there already is looked at in one code host job, side by side; a repository that is missing, being restored or broken is reported in words and costs the others nothing. A branch with nothing of its own goes to `main`; anything else is left and counted in `behindMain`. A first repository is made only for a thing that was never started.
