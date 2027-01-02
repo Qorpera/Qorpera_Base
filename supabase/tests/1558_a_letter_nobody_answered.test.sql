@@ -74,6 +74,7 @@ begin
 	perform pg_temp.lu_letter(4, 'Sales <Salg.Base@mail.example.test>');
 	perform pg_temp.lu_letter(5, 'Noise <noise@example.net>');
 	perform pg_temp.lu_letter(6, 'Bo <bo@example.org>', '{}', 'salg.base');
+	perform pg_temp.lu_letter(8, 'Info <info@example.org>', '{"automated": true, "precedence": "list", "listId": "<info.example.org>"}');
 	perform pg_temp.lu_is('4: nothing a machine sent, no newsletter, nobody of the company itself', pg_temp.lu(), 'Noise: Letter 5 (1), Bo: Letter 6 (1)');
 	perform pg_temp.cis_member(pg_temp.lu_owner(), format('select public.qorpera_member_mail_block_sender(%L, %L, false)', pg_temp.cwf_environment(), 'noise@example.net'));
 	perform pg_temp.lu_is('4: nor a blocked sender', pg_temp.lu(), 'Bo: Letter 6 (1)');
@@ -110,6 +111,12 @@ begin
 	perform pg_temp.lu_letter(23, 'Anna <anna@example.org>', '{"inReplyTo": "<1@mail.example.test>", "references": ["<1@mail.example.test>"], "automated": true, "listId": "<info.example.org>", "precedence": "bulk"}');
 	perform pg_temp.lu_letter(24, 'Anna <anna@example.org>', '{"inReplyTo": "<1@mail.example.test>", "references": ["<1@mail.example.test>"], "automated": true}');
 	perform pg_temp.lu_is('5: but what answers by itself is not, through a list or without', pg_temp.lu(), 'Anna: Letter 21 (2)');
+	set local session_replication_role = replica;
+	update public.qorpera_event_deliveries set received_at = received_at - interval '8 days', verified_at = verified_at - interval '8 days';
+	set local session_replication_role = origin;
+	perform public.qorpera_purge_event_deliveries();
+	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_event_deliveries where body is not null), '5: after a week the letters'' own headers are cleared');
+	perform pg_temp.lu_is('5: and she stands there all the same', pg_temp.lu(), 'Anna: Letter 21 (2)');
 	set local session_replication_role = replica;
 	delete from public.qorpera_mail_received where subject in ('Letter 21', 'Letter 22', 'Letter 23', 'Letter 24');
 	set local session_replication_role = origin;
