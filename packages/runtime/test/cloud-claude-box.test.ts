@@ -847,7 +847,10 @@ it("takes instructions from no file it finds, and an account's own memory only w
 	expect(environment).not.toHaveProperty("CLAUDE_CODE_DISABLE_ATTACHMENTS");
 	expect(claudeBoxEnvironment({ login: "folder" })).not.toHaveProperty("CLAUDE_CODE_DISABLE_ORG_MEMORY");
 	for (const login of ["token", "key", "folder"] as const)
-		expect(claudeBoxEnvironment({ login }).CLAUDE_CODE_DISABLE_CLAUDE_MDS).toBe("1");
+		expect(claudeBoxEnvironment({ login })).toMatchObject({
+			CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+			CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+		});
 	for (const options of [{}, { resumeSessionId: "s-1" }, { mcpConfig: true, systemNote: true }]) {
 		const given = claudeBoxArguments(options);
 		expect(given[given.indexOf("--setting-sources") + 1]).toBe("user");

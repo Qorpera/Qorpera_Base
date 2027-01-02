@@ -382,6 +382,7 @@ export function claudeBoxEnvironment(options: {
 		...(options.tmpDir ? { CLAUDE_CODE_TMPDIR: options.tmpDir } : {}),
 		// WHY: whether Claude Code takes instruction files from the folders it works in hangs on its start options and can change with its version. Here it never does.
 		CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+		CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
 		// WHY: Claude Code reads any file a message names after an @ into the model's context, even with no tools.
 		// It also adds an organisation's instructions and memory, which it fetches for the account.
 		...(options.ownContextOnly

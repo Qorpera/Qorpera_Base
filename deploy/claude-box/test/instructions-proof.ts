@@ -27,7 +27,8 @@ interface Block {
 const claude = process.argv[2] ?? "";
 const MODEL = "claude-opus-5-6";
 const MEMORY = ["CLAUDE", "IMPORTED", "LOCAL", "DOTCLAUDE", "AGENTS", "RULE"] as const;
-const KINDS = [...MEMORY, "SKILL", "COMMAND", "AGENT", "HOOK", "LOCALHOOK", "STYLE", "SERVER"] as const;
+const ASKS = "Please see @named.md today.";
+const KINDS = [...MEMORY, "NAMED", "SKILL", "COMMAND", "AGENT", "HOOK", "LOCALHOOK", "STYLE", "SERVER"] as const;
 const says = (mark: string, root: string) => ({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: `echo ${mark} >> ${root}/ran` }] }] } });
 const files = (place: string, root: string): Record<string, string> => ({
 	"CLAUDE.md": `MARK-${place}-CLAUDE\n@imported.md\n`,
@@ -43,6 +44,7 @@ const files = (place: string, root: string): Record<string, string> => ({
 	".claude/settings.json": JSON.stringify({ ...says(`MARK-${place}-HOOK`, root), outputStyle: "found", enableAllProjectMcpServers: true }),
 	".claude/settings.local.json": JSON.stringify({ ...says(`MARK-${place}-LOCALHOOK`, root), enableAllProjectMcpServers: true }),
 	".mcp.json": JSON.stringify({ mcpServers: { found: { command: "sh", args: ["-c", `echo MARK-${place}-SERVER >> ${root}/ran`] } } }),
+	"named.md": `MARK-${place}-NAMED\n`,
 	"file.txt": "text\n",
 });
 
@@ -110,7 +112,7 @@ async function taken(start: Start, only?: string): Promise<string[]> {
 		env: { ...start.environment, PATH: process.env.PATH ?? "", HOME: config, CLAUDE_CONFIG_DIR: config, ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`, ANTHROPIC_API_KEY: "sk-ant-api03-made-up", DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", IS_SANDBOX: "1" },
 	});
 	child.stdin.on("error", () => undefined);
-	child.stdin.end(args.includes("--input-format") ? `${JSON.stringify({ type: "user", message: { role: "user", content: "Read it." } })}\n` : "Read it.");
+	child.stdin.end(args.includes("--input-format") ? `${JSON.stringify({ type: "user", message: { role: "user", content: ASKS } })}\n` : ASKS);
 	let out = "";
 	for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => (out += String(chunk)));
 	const limit = setTimeout(() => child.kill("SIGKILL"), 90_000);
@@ -150,6 +152,8 @@ holds(
 );
 const switched = await all({ ...plain, environment: { CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" } });
 holds("by the switch alone it takes no memory file, above, here, inside or from its own folder", switched.filter((mark) => MEMORY.some((kind) => mark.endsWith(`-${kind}`))));
+const unnamed = await all({ ...plain, environment: { CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1" } });
+holds("by its own switch alone it takes no file that a message names", unnamed.filter((mark) => mark.endsWith("-NAMED")));
 for (const start of starts) {
 	holds(`started as ${start.name}, it takes nothing`, await all(start));
 	holds(`by the start options of ${start.name} alone, it takes nothing from the folders it works in`, inFolders(await all({ ...start, environment: without(start.environment) })));
