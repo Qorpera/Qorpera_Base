@@ -341,4 +341,27 @@ begin
 end $$;
 rollback to savepoint ag_ready;
 
+do $$
+declare v_binding jsonb := pg_temp.tr_starts(); v_agreement jsonb; v_events jsonb; v_others text; v jsonb;
+begin
+	perform pg_temp.ag_mails();
+	perform pg_temp.ag_makes(v_binding, 'a');
+	perform pg_temp.ag_answers(pg_temp.ag_ida(), 'seen');
+	perform pg_temp.ag_at('20 hours');
+	select to_jsonb(known) into strict v_agreement from public.qorpera_agreements as known;
+	select jsonb_agg(to_jsonb(event) order by event.id) into v_events from public.qorpera_agreement_events as event;
+	insert into public.qorpera_agreement_news(agreement_id, user_id, opened, occasion) values ((v_agreement ->> 'id')::uuid, pg_temp.ag_olga(), 1, 'untaken');
+	perform pg_temp.base_assert(exists (select 1 from public.qorpera_agreement_news where user_id = pg_temp.ag_ida()) and v_agreement ->> 'taken_by_name' = 'Ida', '17: Ida has taken it and was told of it: ' || pg_temp.ag_told());
+	delete from auth.users where id = pg_temp.ag_ida();
+	perform pg_temp.base_assert((select to_jsonb(known) from public.qorpera_agreements as known) = v_agreement
+		and (select jsonb_agg(to_jsonb(event) order by event.id) from public.qorpera_agreement_events as event where event.id <= (select max((was.value ->> 'id')::bigint) from jsonb_array_elements(v_events) as was(value))) = v_events,
+		'17: her account goes, the agreement, its history and who had taken it stay as they were: ' || (select to_jsonb(known) from public.qorpera_agreements as known)::text);
+	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_agreement_news where user_id = pg_temp.ag_ida()) and (select count(*) = 1 from public.qorpera_agreement_news where user_id = pg_temp.ag_olga()),
+		'17: only what she was told goes with her, and not what others were told');
+	perform public.qorpera_agreements_pass(clock_timestamp());
+	v := pg_temp.ag_sees();
+	perform pg_temp.base_assert(v ->> 'state' = 'waits' and v -> 'happened' @> '[{"kind":"seen","by":"Ida"}]', '17: and the card still says that she had it, while it waits for somebody again: ' || v::text);
+end $$;
+rollback to savepoint ag_ready;
+
 rollback;
