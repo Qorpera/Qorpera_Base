@@ -334,6 +334,8 @@ export class StandInDatabase {
 			case "qorpera_thread_found_false":
 			case "qorpera_thread_agrees":
 				return threadExample[method].answer;
+			case "qorpera_thread_names_itself":
+				return { name: args.p_name };
 			case "qorpera_thread_letter_asks":
 				return { schema: "qorpera.thread-letter/v1", held: false, says: null, others: [] };
 			default:

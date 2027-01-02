@@ -167,6 +167,7 @@ export const CLOUD_COMPANY_PATH_RPC_MANIFEST = {
 	qorpera_thread_agrees: STANDARD,
 	qorpera_thread_letter_asks: STANDARD,
 	qorpera_thread_found_false: STANDARD,
+	qorpera_thread_names_itself: STANDARD,
 	qorpera_thread_leaves: STANDARD,
 	qorpera_company_threads: STANDARD,
 	qorpera_native_mission_cancel: { hostBudget: "standard", maxResponseBytes: MIB },

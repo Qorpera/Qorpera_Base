@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- A thread that nobody gave a name is asked for one in one round, and gives it with `my_goal`, `name`: two or three words for what it takes care of (`qorpera_thread_names_itself`; `cloud-thread-words.ts`, `cloud-thread-tools.ts`, migration `20261001572000`). It hears why a name is refused, and what else it said with it is written down all the same.
 - A thread reads what the company says of itself in its prompt, from what is saved and word for word as its reviewer does, at most 6,000 characters of it. `my_goal` shows more of a longer one, and of one over 16,384 bytes both get the beginning (`cloud-thread-words.ts`). The text is released for the run before it is shown (`cloud-native-company-runtime.ts`).
 - While letters are off, a thread reads of one that came only when, to which mailbox and who has it (`cloud-thread-words.ts`). The turn may leave out who wrote it and the subject (`cloud-thread-calls.ts`, migration `20261001552000`).
 - A thread's letter is held before anybody judges it when somebody else here has just written to the same person, or when it has sent that very letter before (`qorpera_thread_letter_asks`; `cloud-thread-runtime.ts`, migration `20261001541000`). It hears who wrote what, and sends again with `knowsOf` if its own is still needed; the reviewer then reads the other letters beside it. An agent that is no thread can leave `knowsOf` out.

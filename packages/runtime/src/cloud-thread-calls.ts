@@ -13,6 +13,7 @@ import {
 	THREAD_LETTER_RESENDS,
 	THREAD_LIMITS,
 	THREAD_MEMORY_KEY,
+	THREAD_NAMES_FROM,
 	THREAD_REFUSALS,
 	THREAD_ROUND_REASONS,
 	THREAD_SENT_LETTER_STATES,
@@ -184,6 +185,10 @@ export function parseThreadTurn(
 			name: text(thread.name, "turn.thread.name", THREAD_LIMITS.nameChars),
 			goal: text(thread.goal, "turn.thread.goal", THREAD_LIMITS.goalChars),
 			sign: maybe(thread.sign, "turn.thread.sign", THREAD_LIMITS.signChars),
+			...(thread.nameFrom === undefined
+				? {}
+				: { nameFrom: oneOf(thread.nameFrom, THREAD_NAMES_FROM, "turn.thread.nameFrom") }),
+			...(typeof thread.nameWanted === "boolean" ? { nameWanted: thread.nameWanted } : {}),
 		},
 		round: { number: wake.round, reason: oneOf(round.reason, THREAD_ROUND_REASONS, "turn.round.reason") },
 		left: turn.left === null ? null : parseLeaves(turn.left),
@@ -378,6 +383,7 @@ export interface CloudThreadCalls {
 	tells(key: string, number: number, says: string, signal: AbortSignal): AnswerOf<"qorpera_thread_tells">;
 	handsIn(handIn: ThreadHandInAsk, signal: AbortSignal): AnswerOf<"qorpera_thread_hands_in">;
 	foundFalse(found: ThreadFoundFalse, signal: AbortSignal): AnswerOf<"qorpera_thread_found_false">;
+	namesItself(name: string, signal: AbortSignal): AnswerOf<"qorpera_thread_names_itself">;
 	agrees(agreement: ThreadAgreementAsk, signal: AbortSignal): Promise<ThreadAgreementAnswer | ThreadRefused>;
 	asksOfLetter(request: JsonValue, signal: AbortSignal): Promise<ThreadLetterHeld>;
 	leaves(heardTo: number, leaves: ThreadLeaves, signal: AbortSignal): Promise<void>;
@@ -444,6 +450,10 @@ export function cloudThreadCalls(
 			refusedOr(await call("qorpera_thread_found_false", { p_found: found }, signal), "foundFalse", (answer) =>
 				recorded(answer, "foundFalse"),
 			),
+		namesItself: async (name, signal) =>
+			refusedOr(await call("qorpera_thread_names_itself", { p_name: name }, signal), "namesItself", (answer) => ({
+				name: text(answer.name, "namesItself.name", THREAD_LIMITS.ownNameChars),
+			})),
 		agrees: async (agreement, signal) =>
 			refusedOr(await call("qorpera_thread_agrees", { p_agreement: agreement }, signal), "agrees", (answer) => {
 				if (typeof answer.mayPromise !== "boolean") throw new WireValueError("agrees.mayPromise");
