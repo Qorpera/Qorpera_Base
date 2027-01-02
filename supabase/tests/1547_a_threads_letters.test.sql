@@ -19,9 +19,13 @@ begin
 	set local session_replication_role = origin;
 	return v_mail;
 end $$;
+-- WHY: they answer a letter the company wrote long ago. A first letter to anybody waits for a yes, and that is 1565's.
 create function pg_temp.tl_answered(p_from text) returns void language plpgsql as $$
 begin
 	set local session_replication_role = replica;
+	insert into public.qorpera_company_mail_outbox(id, profile_id, environment_id, mailbox_id, run_id, call_id, staff_agent_id, from_name, recipients_to, subject, body, status, created_at, thread)
+	select extensions.gen_random_uuid(), pg_temp.clp_company(), mailbox.environment_id, mailbox.id, extensions.gen_random_uuid(), 'call long ago ' || p_from, pg_temp.cis_agent(), 'Co-Founder at Bikes', array[p_from], 'Long ago', 'Hello.', 'sent', clock_timestamp() - interval '200 days', repeat('o', 43)
+	from public.qorpera_company_mailboxes as mailbox where mailbox.profile_id = pg_temp.clp_company() and mailbox.removed_at is null order by mailbox.created_at limit 1;
 	insert into public.qorpera_mail_received select (jsonb_populate_record(null::public.qorpera_mail_received, jsonb_build_object('delivery_id', extensions.gen_random_uuid(), 'thread_id', repeat('a', 43), 'profile_id', pg_temp.clp_company(),
 		'environment_id', mailbox.environment_id, 'mailbox_id', mailbox.id, 'received_at', clock_timestamp(), 'from_address', p_from, 'subject', 'Yes please', 'delivered_to', '{}', 'recipients_to', '[]'::jsonb, 'recipients_cc', '[]'::jsonb,
 		'authentication', '{}'::jsonb, 'automated', false, 'attachments', '[]'::jsonb, 'sender_unchecked', false))).* from public.qorpera_company_mailboxes as mailbox where mailbox.profile_id = pg_temp.clp_company() limit 1;

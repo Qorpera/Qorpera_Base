@@ -26,6 +26,11 @@ begin
 		'recipients_to', '[]'::jsonb, 'recipients_cc', '[]'::jsonb, 'authentication', '{}'::jsonb, 'automated', false, 'attachments', '[]'::jsonb, 'sender_unchecked', false))).*;
 	set local session_replication_role = origin;
 	perform pg_temp.base_assert(pg_temp.lt_reads(pg_temp.cis_dana(), v_mine) @> '{"schema":"qorpera.letters/v1","letters":[],"more":false}', 'nobody has written yet');
+	set local session_replication_role = replica;
+	insert into public.qorpera_company_mail_outbox(id, profile_id, environment_id, mailbox_id, run_id, call_id, staff_agent_id, from_name, recipients_to, subject, body, status, created_at, thread)
+	select extensions.gen_random_uuid(), pg_temp.clp_company(), mailbox.environment_id, mailbox.id, extensions.gen_random_uuid(), 'call long ago ' || 'kim@example.com', pg_temp.cis_agent(), 'Co-Founder at Bikes', array['kim@example.com'], 'Long ago', 'Hello.', 'sent', clock_timestamp() - interval '200 days', repeat('o', 43)
+	from public.qorpera_company_mailboxes as mailbox where mailbox.profile_id = pg_temp.clp_company() and mailbox.removed_at is null order by mailbox.created_at limit 1;
+	set local session_replication_role = origin;
 	v_binding := pg_temp.tr_starts();
 	v_run := (v_binding ->> 'runId')::uuid;
 	v := pg_temp.tr_calls(v_binding, 'qorpera_send_agent_mail', '{"p_call_id":"m1","p_request":{"from":"hello","to":["kim@example.com"],"subject":"A time for your bike","text":"Hello Kim. We come on Wednesday at ten."}}');

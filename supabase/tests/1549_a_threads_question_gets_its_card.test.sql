@@ -299,7 +299,7 @@ begin
 	perform pg_temp.tl_answered('known@example.com');
 	perform pg_temp.qc_pause(true);
 	v := pg_temp.tr_calls(v_binding, 'qorpera_send_agent_mail', jsonb_build_object('p_call_id', 'p3', 'p_request', pg_temp.qc_call('known@example.com')));
-	perform pg_temp.base_assert(v ->> 'error' is not null and not exists (select 1 from public.qorpera_company_mail_outbox as mail where 'known@example.com' = any (mail.recipients_to)), '21: while the company is paused no run sends: ' || v::text);
+	perform pg_temp.base_assert(v ->> 'error' is not null and not exists (select 1 from public.qorpera_company_mail_outbox as mail where 'known@example.com' = any (mail.recipients_to) and mail.subject <> 'Long ago'), '21: while the company is paused no run sends: ' || v::text);
 	perform pg_temp.tl_is('21: and no yes does', pg_temp.qc_answers(v_paused.id, 'allow_once'), '55000 Company execution is paused');
 	perform pg_temp.qc_pause(false);
 	set local session_replication_role = replica;
@@ -419,8 +419,9 @@ begin
 	perform pg_temp.base_assert(not (pg_temp.qc_sends(v_binding, 'i8', v_call || '{"cc":["cy@example.com"]}')) ? 'already', '28: and to somebody more as well');
 	delete from public.qorpera_company_mail_outbox as mail where 'new@example.com' = any (mail.recipients_to) and mail.id <> v_first;
 	perform pg_temp.qc_status('new@example.com', 'failed', 1);
-	perform pg_temp.base_assert(not (pg_temp.qc_sends(v_binding, 'i9', v_call)) ? 'already', '28: one that surely reached nobody may be sent again');
-	perform pg_temp.tl_is('28: and is', pg_temp.qc_mails('new@example.com'), '2');
+	perform pg_temp.tl_is('28: one that surely reached nobody is written again as the first was', pg_temp.qc_sends(v_binding, 'i9', v_call) ->> 'error', 'The company has never written to that address; the first letter to it needs a member''s yes');
+	perform pg_temp.tl_is('28: with a yes', pg_temp.qc_answers((pg_temp.qc_asks(v_binding, 'i9b', v_call)).id, 'allow_once'), 'ok');
+	perform pg_temp.tl_is('28: it goes', pg_temp.qc_mails('new@example.com'), '2');
 	delete from public.qorpera_company_mail_outbox as mail where 'new@example.com' = any (mail.recipients_to) and mail.id <> v_first;
 	perform pg_temp.qc_status('new@example.com', 'sent', 1, '6 days 23 hours');
 	perform pg_temp.base_assert(pg_temp.qc_sends(v_binding, 'j1', v_call) ? 'already', '28: within a week');
