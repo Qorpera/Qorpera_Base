@@ -1,9 +1,11 @@
 import {
 	type CompanyCodeRepositorySummary,
 	type CrossSurfaceHandoffRequest,
+	type GoesLive,
 	OPEN_SURFACE_CHANGE_STATUSES,
 	type PointToChangeTarget,
 	parseCompanyCodeRepositorySummary,
+	parseGoesLive,
 	parsePointToChangeTarget,
 	parseStepSurfaceHistoryResult,
 	parseSurfaceAppRuntimeConfig,
@@ -661,11 +663,28 @@ export class CloudSurfacesClient {
 	async yesPutsItLive(
 		sessionId: string,
 		shown: Readonly<Record<string, string | null>>,
+		along: Readonly<Record<string, string | null>>,
 		signal?: AbortSignal,
 	): Promise<SurfaceSession> {
 		return sessionOf(
-			await this.#rpc("qorpera_yes_puts_it_live", { p_session_id: sessionId, p_shown: shown }, signal),
+			await this.#rpc(
+				"qorpera_yes_puts_it_live",
+				{ p_session_id: sessionId, p_shown: shown, p_along: along },
+				signal,
+			),
 		);
+	}
+
+	async readGoesLive(surfaceId: string, signal?: AbortSignal): Promise<GoesLive> {
+		return parseGoesLive(await this.#rpc("qorpera_read_goes_live", { p_surface_id: surfaceId }, signal));
+	}
+
+	async putLiveWhatWasShown(
+		surfaceId: string,
+		shown: Readonly<Record<string, string | null>>,
+		signal?: AbortSignal,
+	): Promise<void> {
+		await this.#rpc("qorpera_put_live_what_was_shown", { p_surface_id: surfaceId, p_shown: shown }, signal);
 	}
 
 	async answerShownWork(

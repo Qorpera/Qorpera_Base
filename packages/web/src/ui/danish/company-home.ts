@@ -296,4 +296,9 @@ export const COMPANY_HOME: Record<string, string> = {
 	"Make it public for everybody": "Gør den offentlig for alle",
 	"Open it to everybody on the internet?": "Åbn den for alle på internettet?",
 	"It is not public yet. Try again.": "Den er ikke offentlig endnu. Prøv igen.",
+	"Looking at what else goes live with it.": "Ser efter, hvad der ellers går live sammen med det.",
+	"More has come to the page since. Look at it, and say yes again.":
+		"Der er kommet mere til siden. Se det, og sig ja igen.",
+	"The page can not be put live from here right now.": "Siden kan ikke sættes live herfra lige nu.",
+	"It also takes away what was taken back: {titles}.": "Det tager også det væk, der blev taget tilbage: {titles}.",
 };

@@ -1049,6 +1049,47 @@ export function isSurfaceExternalHostUrl(value: unknown): value is string {
 	);
 }
 
+export interface GoesLive {
+	readonly surfaceId: string;
+	readonly public: boolean;
+	readonly goes: readonly {
+		readonly changeId: string;
+		readonly sessionId: string;
+		readonly title: string;
+		readonly headSha: string | null;
+		readonly landed: boolean;
+		readonly takenBack: boolean;
+	}[];
+}
+
+// WHY: a list that is not whole would let somebody put live what they were not told of, so an entry that can not be read refuses all of it.
+export function parseGoesLive(value: unknown, label = "goesLive"): GoesLive {
+	const raw = parseRecord(value, label);
+	if (raw.schema !== "qorpera.goes-live/v1" || typeof raw.public !== "boolean" || !Array.isArray(raw.goes))
+		throw new WireValueError(label);
+	return {
+		surfaceId: parseUuid(raw.surfaceId, `${label}.surfaceId`),
+		public: raw.public,
+		goes: raw.goes.map((item, index) => {
+			const entry = parseRecord(item, `${label}.goes[${index}]`);
+			if (
+				typeof entry.title !== "string" ||
+				typeof entry.landed !== "boolean" ||
+				typeof entry.takenBack !== "boolean"
+			)
+				throw new WireValueError(`${label}.goes[${index}]`);
+			return {
+				changeId: parseUuid(entry.changeId, `${label}.goes[${index}].changeId`),
+				sessionId: parseUuid(entry.sessionId, `${label}.goes[${index}].sessionId`),
+				title: entry.title,
+				headSha: parseOptionalText(entry.headSha, `${label}.goes[${index}].headSha`, 64),
+				landed: entry.landed,
+				takenBack: entry.takenBack,
+			};
+		}),
+	};
+}
+
 export function parseSurfaceSummary(value: unknown, label = "surface"): SurfaceSummary {
 	const raw = parseRecord(value, label);
 	if (typeof raw.autoPublish !== "boolean") throw new WireValueError(`${label}.autoPublish`);
