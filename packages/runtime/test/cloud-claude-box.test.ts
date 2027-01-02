@@ -841,12 +841,18 @@ it.skipIf(process.platform !== "linux")(
 	},
 );
 
-it("keeps an account's own memory out while a repository's CLAUDE.md files still load", () => {
+it("takes instructions from no file it finds, and an account's own memory only where nobody else's is meant", () => {
 	const environment = claudeBoxEnvironment({ login: "folder", noAccountMemory: true });
 	expect(environment.CLAUDE_CODE_DISABLE_ORG_MEMORY).toBe("1");
-	expect(environment).not.toHaveProperty("CLAUDE_CODE_DISABLE_CLAUDE_MDS");
 	expect(environment).not.toHaveProperty("CLAUDE_CODE_DISABLE_ATTACHMENTS");
 	expect(claudeBoxEnvironment({ login: "folder" })).not.toHaveProperty("CLAUDE_CODE_DISABLE_ORG_MEMORY");
+	for (const login of ["token", "key", "folder"] as const)
+		expect(claudeBoxEnvironment({ login }).CLAUDE_CODE_DISABLE_CLAUDE_MDS).toBe("1");
+	for (const options of [{}, { thread: true }, { mcpConfig: true, systemNote: true }]) {
+		const given = claudeBoxArguments(options);
+		expect(given[given.indexOf("--setting-sources") + 1]).toBe("user");
+		expect(given).toContain("--strict-mcp-config");
+	}
 });
 
 it("sets CLAUDE_CODE_TMPDIR when tmpDir is provided and rejects unsafe tmpDir paths", () => {
