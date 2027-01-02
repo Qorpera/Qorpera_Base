@@ -104,7 +104,7 @@ export interface SecretNotReleased {
 	readonly changed: boolean;
 }
 
-export type ThreadsRead = ThreadList & { readonly secretsNotReleased?: readonly SecretNotReleased[] };
+export type ThreadsRead = ThreadList;
 
 export function parseThreads(value: unknown): ThreadsRead {
 	const input = cloudRecord(value, "threads");
@@ -121,14 +121,10 @@ export function parseThreads(value: unknown): ThreadsRead {
 			waiting: count(places.waiting, "thread places"),
 		},
 		threads: each(input.threads, "threads", parseThread),
-		...(input.secretsNotReleased === undefined
-			? {}
-			: {
-					secretsNotReleased: each(input.secretsNotReleased, "threads", (item) => {
-						const secret = cloudRecord(item, "threads");
-						return { name: words(secret.name, "threads"), changed: secret.changed === true };
-					}),
-				}),
+		secretsNotReleased: each(input.secretsNotReleased ?? [], "threads", (item): SecretNotReleased => {
+			const secret = cloudRecord(item, "threads");
+			return { name: words(secret.name, "threads"), changed: secret.changed === true };
+		}),
 	};
 }
 
