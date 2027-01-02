@@ -208,6 +208,12 @@ a.surface-address-row:hover { text-decoration: none; }
 }
 .surface-address-switch.is-on { background: var(--ok); }
 .surface-address-switch.is-on::after { transform: translateX(14px); }
+.own-instructions { display: grid; gap: 3px; min-width: 0; }
+.own-instructions[hidden] { display: none; }
+.own-instructions > button:disabled { color: var(--text-muted); cursor: default; }
+.own-instructions > button:disabled:hover { background: none; }
+.own-instructions-note { margin: 0 10px 4px; color: var(--text-muted); font-size: 12.5px; line-height: 17px; overflow-wrap: anywhere; }
+.own-instructions-note[role="alert"] { color: var(--danger); }
 .surface-address-db-picks { display: flex; flex-wrap: wrap; gap: 5px; }
 .surface-address-db-chip {
 	display: inline-flex; align-items: center; height: 24px; padding: 0 9px; border: 1px solid var(--border);

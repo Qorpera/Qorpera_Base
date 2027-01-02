@@ -3,9 +3,11 @@ import {
 	type CrossSurfaceHandoffRequest,
 	type GoesLive,
 	OPEN_SURFACE_CHANGE_STATUSES,
+	type OwnInstructions,
 	type PointToChangeTarget,
 	parseCompanyCodeRepositorySummary,
 	parseGoesLive,
+	parseOwnInstructions,
 	parsePointToChangeTarget,
 	parseStepSurfaceHistoryResult,
 	parseSurfaceAppRuntimeConfig,
@@ -457,6 +459,18 @@ export class CloudSurfacesClient {
 	async archiveSurface(surfaceId: string, signal?: AbortSignal): Promise<SurfaceSummary> {
 		const data = await this.#rpc("qorpera_archive_surface", { p_surface_id: surfaceId }, signal);
 		return parseSurfaceSummary(data, "surface");
+	}
+
+	async readOwnInstructions(surfaceId: string, signal?: AbortSignal): Promise<OwnInstructions> {
+		return parseOwnInstructions(
+			await this.#rpc("qorpera_read_own_instructions", { p_surface_id: surfaceId }, signal),
+		);
+	}
+
+	async followOwnInstructions(surfaceId: string, follows: boolean, signal?: AbortSignal): Promise<OwnInstructions> {
+		return parseOwnInstructions(
+			await this.#rpc("qorpera_follow_own_instructions", { p_surface_id: surfaceId, p_follows: follows }, signal),
+		);
 	}
 
 	async setSurfaceAutoPublish(surfaceId: string, enabled: boolean, signal?: AbortSignal): Promise<SurfaceSummary> {

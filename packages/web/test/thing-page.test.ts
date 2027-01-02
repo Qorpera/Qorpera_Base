@@ -61,7 +61,23 @@ async function opened(surface = summary(), manage = true, space = workspace([], 
 			},
 		],
 	}));
+	const ownInstructions = {
+		read: vi.fn(async (surfaceId: string) => ({
+			surfaceId,
+			rule: "follows" as const,
+			files: ["CLAUDE.md"],
+			fromGitHub: false,
+			sharedWith: [],
+			changedAt: null,
+			changedBy: null,
+		})),
+		follow: vi.fn(),
+		mayWrite: () => true,
+		mayManage: () => manage,
+		own: () => false,
+	};
 	const page = new ThingPage(company, surface.slug, {
+		ownInstructions,
 		store,
 		mount: () => undefined,
 		address: () => undefined,
@@ -84,6 +100,16 @@ async function opened(surface = summary(), manage = true, space = workspace([], 
 }
 
 describe("the page of a thing", () => {
+	it("says beside the agents that work on it what they follow of its own code, also before it has an address", async () => {
+		const { page } = await opened(summary({ sourceKind: "code_repo", liveUrl: null }));
+		const side = page.el.querySelector(".thing-page-side")!;
+		expect(side.querySelector(".own-instructions button")?.textContent).toBe(
+			"Agents also follow what stands in CLAUDE.md",
+		);
+		const plain = await opened(summary({ sourceKind: "folder" }));
+		expect(plain.page.el.querySelector<HTMLElement>(".own-instructions")?.hidden).toBe(true);
+	});
+
 	it("opens its address where it stands, and leads nowhere else for it", async () => {
 		const { page, press, sheet } = await opened();
 		expect([sheet().hidden, press()!.textContent]).toEqual([true, "Address and settings"]);

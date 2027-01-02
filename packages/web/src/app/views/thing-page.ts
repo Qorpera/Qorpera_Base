@@ -12,6 +12,7 @@ import { formatTrackTitle, isOpenChange, isRunningSession, type SurfacesStore, s
 import { nowTone, threadLine } from "../thread-words.ts";
 import { type Threads, threadsOf } from "../threads.ts";
 import { fitPage } from "./fit-page.ts";
+import { type OwnInstructionsHost, OwnInstructionsRow } from "./own-instructions.ts";
 import { companyNames, sessionFigure } from "./session-list.ts";
 import { SurfaceAddress, type SurfaceSiteHosting, surfaceAddressBindings } from "./surface-address-sheet.ts";
 import { SurfaceDoorStage } from "./surface-door.ts";
@@ -26,6 +27,7 @@ export interface ThingPageHost extends SurfaceContentHost {
 	managesSites(): boolean;
 	putLive?(surface: SurfaceSummary): Promise<string | undefined>;
 	history?(surfaceId: string, signal: AbortSignal): Promise<ThingHistory>;
+	readonly ownInstructions?: OwnInstructionsHost;
 	readonly navigation?: { readonly open: () => boolean; readonly toggle: () => void };
 }
 
@@ -36,6 +38,7 @@ export class ThingPage {
 	readonly #abort = new AbortController();
 	readonly #door: SurfaceDoorStage;
 	readonly #address: SurfaceAddress;
+	readonly #own: OwnInstructionsRow | undefined;
 	readonly #head = h("header", { class: "thread-page-head thing-page-head" });
 	readonly #view = h("div", { class: "thing-page-view" });
 	readonly #caption = h("p", { class: "thing-page-caption", role: "status" });
@@ -74,6 +77,7 @@ export class ThingPage {
 			onNeedFreshPass: (previewId, stalePass) =>
 				this.#surface ? store.remintPreviewPass(this.#surface.id, previewId, stalePass) : Promise.resolve(false),
 		});
+		this.#own = host.ownInstructions && new OwnInstructionsRow(host.ownInstructions, signal);
 		this.#address = new SurfaceAddress({
 			container: this.el,
 			canManage: () => host.managesSites(),
@@ -388,6 +392,7 @@ export class ThingPage {
 		history: readonly SurfaceSession[],
 	): void {
 		const now = Date.now();
+		this.#own?.show(surface);
 		const website = surface?.archetype === "live_build";
 		const version = (id: string | undefined, name: string, line: string) =>
 			h(
@@ -505,6 +510,7 @@ export class ThingPage {
 						? h("p", { class: "thread-page-nothing" }, t("None yet."))
 						: null,
 				),
+				this.#own?.el ?? null,
 			],
 		);
 	}

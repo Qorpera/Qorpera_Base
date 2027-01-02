@@ -308,4 +308,18 @@ export const COMPANY_HOME: Record<string, string> = {
 		"Den deler kode med {titles}. Det, der er kommet derfra siden sidst, kan gå med live.",
 	"Something else has come into the code since last time. It goes live too.":
 		"Der er også kommet andet i koden siden sidst. Det går med live.",
+	"{files} and {count} more": "{files} og {count} til",
+	"Agents do not follow instructions that stand in its code, because work goes live there without anybody saying yes, or once did.":
+		"Agenterne følger ikke instruktioner, der står i dens kode, fordi arbejde går live der, uden at nogen siger ja, eller har gjort det før.",
+	"Agents also follow what stands in {files}": "Agenterne følger også det, der står i {files}",
+	"Agents also follow instructions that stand in its code":
+		"Agenterne følger også instruktioner, der står i dens kode",
+	"The same goes for {titles}, in the same code.": "Det samme gælder {titles}, der ligger i samme kode.",
+	"What comes from GitHub counts too.": "Det, der kommer fra GitHub, tæller også med.",
+	"It counts from the next time an agent works.": "Det gælder fra næste gang, en agent arbejder.",
+	"Only an owner or an admin can switch it on again.": "Kun en ejer eller en administrator kan slå det til igen.",
+	"It could not be changed just now. Try again.": "Det kunne ikke ændres lige nu. Prøv igen.",
+	"Switched off{when}.": "Slået fra{when}.",
+	"You switched it off{when}.": "Du slog det fra{when}.",
+	"{name} switched it off{when}.": "{name} slog det fra{when}.",
 };

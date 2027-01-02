@@ -51,6 +51,7 @@ import {
 	surfaceHasDeliverables,
 } from "../surfaces-store.ts";
 import { AppWorkbenchView } from "./app-workbench-view.ts";
+import type { OwnInstructionsHost } from "./own-instructions.ts";
 import {
 	type AddressMark,
 	SurfaceAddress,
@@ -117,6 +118,7 @@ export interface SurfaceViewHost extends SurfaceContentHost {
 	readonly siteHosting?: (surface: SurfaceSummary) => SurfaceSiteHosting | undefined;
 	readonly siteTakenDown?: (surface: SurfaceSummary) => boolean;
 	readonly managesSites?: () => boolean;
+	readonly ownInstructions?: OwnInstructionsHost;
 	readonly githubAutosync?: () => GitHubAutosyncCardWatch;
 	readonly createCompanySecret?: (
 		input: { readonly name: string; readonly value: string; readonly purpose: string },

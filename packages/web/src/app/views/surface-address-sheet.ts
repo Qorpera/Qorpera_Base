@@ -37,6 +37,7 @@ import { h, icon, replace } from "../../ui/dom.ts";
 import { phrase, t } from "../../ui/preferences.ts";
 import { addressRefusal, MANAGERS_ONLY, REFUSALS } from "../address-refusal.ts";
 import type { SurfacesStore } from "../surfaces-store.ts";
+import { type OwnInstructionsHost, OwnInstructionsRow } from "./own-instructions.ts";
 import { pressToCopy, toClipboard } from "./site-shared.ts";
 import { CUSTOM_REPO_VALUE, populateRepoSelectOptions, validateRepoSourceInput } from "./surface-repo-picker.ts";
 import { APPROVE_ARM_MS, approveLabel } from "./surface-session-drawer.ts";
@@ -86,10 +87,15 @@ export interface SurfaceAddressSetup {
 	readonly codeSource?: () => SurfaceCodeSourceBinding | undefined;
 	readonly runtimeConfig?: () => SurfaceRuntimeConfigBinding | undefined;
 	readonly autoPublish?: () => SurfaceAutoPublishBinding | undefined;
+	readonly ownInstructions?: {
+		readonly host: OwnInstructionsHost;
+		readonly surface: () => SurfaceSummary | undefined;
+	};
 }
 
 export interface SurfaceAddressHost {
 	readonly plain?: () => boolean;
+	readonly ownInstructions?: OwnInstructionsHost;
 	readonly store: SurfacesStore;
 	readonly siteHosting?: (surface: SurfaceSummary) => SurfaceSiteHosting | undefined;
 	readonly createCompanySecret?: (
@@ -103,8 +109,9 @@ export interface SurfaceAddressHost {
 export function surfaceAddressBindings(
 	host: SurfaceAddressHost,
 	getSurface: () => SurfaceSummary | undefined,
-): Pick<SurfaceAddressSetup, "codeSource" | "runtimeConfig" | "autoPublish" | "plain"> {
+): Pick<SurfaceAddressSetup, "codeSource" | "runtimeConfig" | "autoPublish" | "plain" | "ownInstructions"> {
 	return {
+		...(host.ownInstructions ? { ownInstructions: { host: host.ownInstructions, surface: getSurface } } : {}),
 		...(host.plain ? { plain: host.plain } : {}),
 		codeSource: () => {
 			const surface = getSurface();
@@ -328,6 +335,7 @@ function deploymentKindLabel(kind: SurfaceAppRuntimeConfig["deploymentKind"]): s
 
 export class SurfaceAddress {
 	readonly #setup: SurfaceAddressSetup;
+	readonly #own: OwnInstructionsRow | undefined;
 	readonly #sheet = h("div", { class: "surface-address-sheet", role: "dialog", tabindex: "-1", hidden: true });
 	readonly #field = h("input", {
 		type: "text",
@@ -506,6 +514,7 @@ export class SurfaceAddress {
 		this.#runtimeNewSecretValue.placeholder = t("Secret value (at least 8 characters)");
 		this.#runtimeScopeSelect.setAttribute("aria-label", t("Secret scope"));
 		this.#runtimeTargetSelect.setAttribute("aria-label", t("Target environment"));
+		this.#own = setup.ownInstructions && new OwnInstructionsRow(setup.ownInstructions.host, setup.signal);
 		setup.container.append(this.#sheet);
 		setup.signal.addEventListener("abort", () => this.close(), { once: true });
 	}
@@ -1415,6 +1424,7 @@ export class SurfaceAddress {
 
 	#paint(): void {
 		if (!this.#open) return;
+		this.#own?.show(this.#setup.ownInstructions?.surface());
 		const key = this.#paintKey();
 		const focused = document.activeElement;
 		const focusKey =
@@ -1554,7 +1564,8 @@ export class SurfaceAddress {
 		const runtimeRow = runtime ? this.#runtimeRow(runtime) : null;
 		const configRows = [autoPublishRow, sourceRow, runtimeRow].filter((item): item is HTMLElement => item !== null);
 		const head = h("div", { class: "surface-address-head" }, nameRow, under, this.#problemLine());
-		if (!known) return [head, configRows.length > 0 ? this.#group(...configRows) : null];
+		const own = this.#own?.el ?? null;
+		if (!known) return [head, configRows.length > 0 ? this.#group(...configRows) : null, own];
 		const domains = known.domains.map((domain) => this.#domainRow(domain, manage));
 		if (domains.length === 0 && manage)
 			domains.push(
@@ -1572,6 +1583,7 @@ export class SurfaceAddress {
 			known.isPublic ? this.#group(this.#openRow(), this.#copyRow()) : null,
 			domains.length > 0 ? this.#group(...domains) : null,
 			configRows.length > 0 ? this.#group(...configRows) : null,
+			own,
 			known.isPublic && manage
 				? this.#group(
 						this.#row({

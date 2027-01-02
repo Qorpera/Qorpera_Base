@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- `SurfacesClient.readOwnInstructions` and `followOwnInstructions`.
 - `SurfacesClient.readGoesLive`, `yesPutsItLive` and `putLiveWhatWasShown`: what would go live with a page, all of it, and a yes or a press that puts live exactly that.
 - `CloudSurfacesClient.takeBackChange(changeId)` (`surfaces.ts`, migration `20261001525000`): takes exactly one live change out of the code and off the page outside.
 - `CloudSurfacesClient.answerShownWork(sessionId, shown, yes)` (`surfaces.ts`, migration `20261001523600`): a yes or a no to exactly the open changes that were shown, each with its commit; anything else in the session refuses it.

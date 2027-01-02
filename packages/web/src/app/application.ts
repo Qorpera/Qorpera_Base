@@ -153,6 +153,7 @@ import {
 } from "./views/new-company.ts";
 import type { NewConversationView } from "./views/new-conversation.ts";
 import type { NewThread } from "./views/new-thread.ts";
+import type { OwnInstructionsHost } from "./views/own-instructions.ts";
 import { PlansDialog } from "./views/plans-dialog.ts";
 import type { NewProgramPage, ProgramAddHost } from "./views/program-add.ts";
 import type { QuestionDockHost } from "./views/question-dock.ts";
@@ -2758,6 +2759,14 @@ export function mountApplication(
 			const role = controller.store.get().team?.role;
 			return role === "owner" || role === "admin";
 		};
+		const ownInstructions: OwnInstructionsHost = {
+			read: (surfaceId, signal) => new CloudSurfacesClient(cloud.supabase).readOwnInstructions(surfaceId, signal),
+			follow: (surfaceId, follows) =>
+				new CloudSurfacesClient(cloud.supabase).followOwnInstructions(surfaceId, follows),
+			mayWrite: () => controller.store.get().team?.capabilities.write === true,
+			mayManage: managesSites,
+			own: (name) => isOwnName(controller, name),
+		};
 		const openAgentCard: ShellContext["openAgentCard"] = (agent, anchor, card, findAnchor) => {
 			agentCard?.dispose();
 			const mount = (Loaded: typeof AgentDetails) => {
@@ -4227,6 +4236,7 @@ export function mountApplication(
 							address: (surface) => surface.externalHostUrl ?? surface.liveUrl ?? undefined,
 							siteHosting: siteHostingOf(),
 							managesSites,
+							ownInstructions,
 							history: (surfaceId, signal) => readThingHistory(cloud, surfaceId, signal),
 							putLive: async (surface) => {
 								try {
@@ -4369,6 +4379,7 @@ export function mountApplication(
 								return site !== undefined && controller.store.get().sitesTakenDown?.has(site.id) === true;
 							},
 							managesSites,
+							ownInstructions,
 							githubAutosync: () => controller.githubAutosync(),
 							createCompanySecret: (input, signal) =>
 								createWebCodingEnvironment(cloud, controller.profile, controller.userId).capture(
