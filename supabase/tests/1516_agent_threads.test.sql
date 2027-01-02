@@ -600,7 +600,7 @@ begin
 	v := pg_temp.tr_calls(v_binding, 'qorpera_send_agent_mail', '{"p_call_id":"m2","p_request":{"from":"hello","to":["somebody@example.com"],"subject":"A time for your bike","text":"Hello."}}');
 	perform pg_temp.base_assert(v ->> 'error' is null and (select count(*) = 1 from public.qorpera_company_mail_outbox), '20: who wrote to us gets an answer: ' || v::text);
 	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
-	perform pg_temp.base_assert(v #> '{letters,0}' @> '{"mailbox":"hello@mail.example.test","from":"somebody@example.com","subject":"Flat tyre"}' and v -> 'mailboxes' = '["hello@mail.example.test"]', '20: it sees who wrote and about what: ' || v::text);
+	perform pg_temp.base_assert(v #> '{letters,0}' @> '{"mailbox":"hello@mail.example.test","from":"Somebody outside","subject":"Not said while letters are off"}' and v -> 'mailboxes' = '["hello@mail.example.test"]', '20: it hears that a letter came, and to which mailbox: ' || v::text);
 	update public.qorpera_company_mail_outbox set recipients_cc = '{copy@example.com}';
 	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
 	perform pg_temp.base_assert(v #> '{sentLetters,0}' @> '{"to":["somebody@example.com","copy@example.com"],"subject":"A time for your bike"}' and jsonb_array_length(v -> 'sentLetters') = 1, '20: and what it has sent: ' || (v -> 'sentLetters')::text);
