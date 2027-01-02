@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1053,
-	lastMigration: "20261001533000_letters_and_who_decided.sql",
-	migrationsSha256: "b7e4ed66cf2e042bcb6da96e8eb5a707cc56f51d694121ee96fea399b77b3566",
-	rpcCount: 3755,
+	migrationCount: 1054,
+	lastMigration: "20261001570000_who_said_yes_and_who_took_back.sql",
+	migrationsSha256: "8adc56b37b93eb7f788dee6489f9da5dd79087a73d920df49e7c472ae56d926a",
+	rpcCount: 3757,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3300,6 +3300,7 @@ export const RPC_CATALOG = {
 	qorpera_surface_build_waiter_fail: { overloads: [{ r: ["p_kind","p_id","p_detail"], o: [] }], roles: [] },
 	qorpera_surface_cancel_coding_workers: { overloads: [{ r: ["p_session_ids"], o: ["p_reason"] }], roles: [] },
 	qorpera_surface_change_file_company_path: { overloads: [{ r: ["p_folder_root","p_op_path"], o: [] }], roles: [] },
+	qorpera_surface_change_keeps_who: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_change_misfits: { overloads: [{ r: ["p_change","p_main"], o: [] }], roles: [] },
 	qorpera_surface_changes_release_files_trigger: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_changes_sync_files_trigger: { overloads: [{ r: [], o: [] }], roles: [] },
@@ -3322,6 +3323,7 @@ export const RPC_CATALOG = {
 	qorpera_surface_completion_wake_ready: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_continue_login: { overloads: [{ r: ["p_session","p_user_id"], o: [] }], roles: [] },
 	qorpera_surface_decide_yes: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_surface_decided: { overloads: [{ r: ["p_surface_id"], o: [] }], roles: [] },
 	qorpera_surface_deep_merge_jsonb: { overloads: [{ r: ["p_base","p_patch"], o: ["p_depth"] }], roles: [] },
 	qorpera_surface_default_branch_valid: { overloads: [{ r: ["p_branch"], o: [] }], roles: [] },
 	qorpera_surface_dependent_chain: { overloads: [{ r: ["p_surface_id","p_seed_change_ids"], o: [] }], roles: [] },

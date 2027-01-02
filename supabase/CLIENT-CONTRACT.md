@@ -3265,6 +3265,9 @@ conversation where this member can answer a letter that waits.
 - `decided` is `{how: yes|no|nobody|dropped, byUserId, at, with}`, null where nothing is decided: `nobody` went live by a rule. `no` names who refused that piece. `dropped` is what fell `with` the `agent` or the `thing` that `byUserId` ended or put
   away; without a name nobody knows whether it was a no. `byUserId` of a yes is null where nobody knows who it was. It stands on these pieces, on `day.live[].pieces[]`, on each change of a session's page
   and on `made[]`, where it is the newest piece that is live. `made[].at` is that piece's time and `made[].publishedAt` the page's own. Who said no, and what fell with an agent, is recorded from this migration on.
+- Since `20261001570000` `decided` keeps the yes after somebody took the piece back, also before it was live, and then has `takenBack: {byUserId, at}` beside it. Each `at` is the moment of that press; one that nobody knows is null. `answered` on a hand-in
+  has the same `takenBack`. In `made` of `qorpera_read_company_sessions`, `decided` is the yes to the newest piece an app still shows, null where none is left, and `gone: {title, byUserId, at}|null` is what was taken back since. `yoursAt` in `day.live`
+  is when the member said yes, not when it went out.
 - `day.lettersOpen` is true where these calls are there; a page leads to no letters without it.
 - `needs[]` has the kinds `letter`, `letter_failed`, `letter_unsure` (see `maybeSent`) and `agreement`, whose `sessionId` is the letter's and the agreement's own id.
 
