@@ -1297,6 +1297,32 @@ describe("reviewing website proposals", () => {
 			other.done();
 		});
 
+		it("warns where one picks between versions too, by name or once for the whole set", async () => {
+			const gaveUp = {
+				at: "2027-01-01T10:00:00.000Z",
+				says: "People choose by price.",
+				part: "They choose by price.",
+				saw: "Nobody did.",
+				same: true,
+				strangerSaw: "Nor did mine.",
+			};
+			const doubts = (view: HTMLElement) =>
+				[...view.querySelectorAll(".surface-proposal .surface-site-doubt")].map((item) => item.textContent);
+			const { sessions, exploration } = directions("home", "Homepage");
+			const ways = await sitePanel({
+				sessions: sessions.map((item, index) => (index === 1 ? { ...item, gaveUp } : item)),
+				explorations: [exploration],
+				off: true,
+			});
+			await ways.press("exploration:home");
+			expect(doubts(ways.view.el)).toEqual(["“Shop by price”: It does not hold: another agent saw the same"]);
+			ways.done();
+			const options = await sitePanel({ sessions: [{ ...optionsSession(), gaveUp }], off: true });
+			await options.press("options:cards:tone");
+			expect(doubts(options.view.el)).toEqual(["It does not hold: another agent saw the same"]);
+			options.done();
+		});
+
 		it("switches on the version somebody chooses", async () => {
 			const { sessions, exploration } = directions("home", "Homepage");
 			const { store, client, press, done } = await sitePanel({ sessions, explorations: [exploration], off: true });

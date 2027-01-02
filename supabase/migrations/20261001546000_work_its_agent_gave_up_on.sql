@@ -5,7 +5,7 @@ create function public.qorpera_surface_session_gave_up(p_session public.qorpera_
 returns jsonb language sql stable security definer set search_path = '' as $$
 	select jsonb_build_object('at', finding.found_at, 'says', finding.says, 'part', finding.part, 'saw', finding.saw, 'same', finding.same, 'strangerSaw', nullif(btrim(finding.stranger_saw), ''))
 	from (select newest.* from public.qorpera_to_prove_findings as newest where newest.session_id = p_session.id order by newest.found_at desc, newest.id limit 1) as finding
-	where not exists (select 1 from public.qorpera_to_prove_hand_ins as said where said.session_id = p_session.id and said.shown_entry_id is not null)
+	where (p_session.to_prove_id is null or p_session.to_prove_id = finding.entry_id)
 		and not exists (select 1 from public.qorpera_surface_session_messages as message where message.session_id = p_session.id and message.author_kind = 'member' and message.created_at > finding.found_at)
 $$;
 revoke all on function public.qorpera_surface_session_gave_up(public.qorpera_surface_sessions) from public, anon, authenticated, service_role, qorpera_secret_broker;

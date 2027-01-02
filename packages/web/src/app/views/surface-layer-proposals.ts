@@ -1,6 +1,7 @@
 import type { SurfaceSummary } from "@qorpera/contracts";
 import { h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
+import { gaveUpLine } from "../surface-clashes.ts";
 import { closedByClaude } from "../surface-claude.ts";
 import {
 	isLayerUpdating,
@@ -173,6 +174,15 @@ export class LayerProposalPicker {
 		this.#host.changed();
 	}
 
+	#doubts({ versions }: LayerProposal): readonly string[] {
+		const sessions = new Set(versions.map(({ session }) => session.id));
+		if (sessions.size < 2) return [gaveUpLine(versions[0]!.session) ?? ""].filter(Boolean);
+		return versions.flatMap((version) => {
+			const line = gaveUpLine(version.session);
+			return line ? [`“${version.title}”: ${line}`] : [];
+		});
+	}
+
 	#toggle(surfaceId: string, proposalId?: string, versionId?: string): void {
 		if (this.#pending) return;
 		this.#host.store.tryLayerVersion(surfaceId, proposalId, versionId);
@@ -242,7 +252,12 @@ export class LayerProposalPicker {
 			}),
 		);
 		const writable = this.#host.canWrite?.() !== false && store.canStartSessions(surface);
-		const content = h("div", { class: "surface-proposal-content" }, versions);
+		const content = h(
+			"div",
+			{ class: "surface-proposal-content" },
+			versions,
+			...this.#doubts(proposal).map((line) => h("span", { class: "surface-site-doubt", role: "status" }, line)),
+		);
 		if (this.#sent.has(proposal.id)) {
 			content.append(
 				h(
