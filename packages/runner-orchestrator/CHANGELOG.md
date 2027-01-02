@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- An app host that cannot be reached, or that gives no answer in time, is Qorpera's own fault like one that refuses (`APP_HOST_NOT_AVAILABLE`, `native-webapp-deploy.ts`). Nobody knows then whether the app was started, so its database login stays.
 - An app that does not come up says whose fault it is (`AppHostDeployFailed`, `native-webapp-deploy.ts`): `APP_HOST_DEPLOY_FAILED_422 APP_START_FAILED` for the app, `APP_HOST_NOT_AVAILABLE` for the host and for every reason nobody knows, which is written to the log as it is. A session is held back only for the first.
 - A coding turn whose claim carries `thread` has every repository of the thread checked out before it begins, and every hand-in answered before it completes (`coding-thread-repositories.ts`, `code-host-repositories.ts`, `coding-executor-host.ts`, `coding-executor.ts`, `deploy/coding-worker/control.ts`). Nothing sends `thread` yet, and a turn without it is as before.
   - What is there already is looked at in one code host job, side by side; a repository that is missing, being restored or broken is reported in words and costs the others nothing. A branch with nothing of its own goes to `main`; anything else is left and counted in `behindMain`. A first repository is made only for a thing that was never started.

@@ -710,6 +710,16 @@ export class AppHostDeployFailed extends Error {
 	}
 }
 
+// WHY: nobody knows then whether the app was started, so the status is none of those that are a definite refusal.
+function appHostUnreached(error: unknown): AppHostDeployFailed {
+	const message = error instanceof Error ? error.message : "no answer";
+	const code = error instanceof Error && isRecord(error.cause) ? error.cause.code : undefined;
+	return new AppHostDeployFailed(
+		0,
+		JSON.stringify({ error: typeof code === "string" ? `${message}: ${code}` : message }),
+	);
+}
+
 export function isDefiniteAppHostDeployRefusal(error: unknown): boolean {
 	return error instanceof AppHostDeployFailed && [400, 401, 403, 404, 409, 422].includes(error.status);
 }
@@ -754,6 +764,8 @@ export async function triggerBlueGreenAppDeploy(options: {
 				...(options.isPreview ? { is_preview: true } : {}),
 			}),
 			signal: options.signal,
+		}).catch((error: unknown) => {
+			throw options.signal?.aborted ? error : appHostUnreached(error);
 		});
 		if (res.status < 200 || res.status >= 300) {
 			throw new AppHostDeployFailed(res.status, res.body);
