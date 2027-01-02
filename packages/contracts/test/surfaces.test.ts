@@ -417,6 +417,46 @@ describe("surfaces contracts", () => {
 		);
 	});
 
+	it("reads what an agent found false of its own sentence, and nothing where the server says nothing", () => {
+		const gaveUp = {
+			at: "2027-01-01T10:00:00.000Z",
+			says: "People know their wheel size.",
+			part: "They know it.",
+			saw: "Two of 41 wrote it.",
+			same: true,
+			strangerSaw: "One of 30.",
+		};
+		const at = "2026-12-06T10:00:01Z";
+		const waiting = {
+			id: randomUUID(),
+			surfaceId: randomUUID(),
+			workerId: null,
+			title: "Old menu",
+			prompt: "Change the menu",
+			state: "ready",
+			originKind: "member",
+			originLabel: null,
+			explorationId: null,
+			explorationVariantLabel: null,
+			hasActiveChat: false,
+			question: null,
+			changes: [],
+			messages: [],
+			createdAt: at,
+			updatedAt: at,
+			closedAt: null,
+		};
+		const read = (more: object) => parseSurfaceSession({ ...waiting, ...more });
+		expect("gaveUp" in read({})).toBe(false);
+		expect(read({ gaveUp: null }).gaveUp).toBeNull();
+		expect(read({ gaveUp }).gaveUp).toEqual(gaveUp);
+		expect(read({ gaveUp: { ...gaveUp, same: null, strangerSaw: null } }).gaveUp).toMatchObject({
+			same: null,
+			strangerSaw: null,
+		});
+		expect(() => read({ gaveUp: { ...gaveUp, saw: 5 } })).toThrow();
+	});
+
 	it("parses what a waiting session does not go together with, and nothing when the server does not say", () => {
 		const at = "2026-12-06T10:00:01Z";
 		const waiting = {

@@ -512,6 +512,15 @@ export interface SurfaceSessionClash {
 	readonly title: string | null;
 }
 
+export interface SurfaceSessionGaveUp {
+	readonly at: string;
+	readonly says: string;
+	readonly part: string;
+	readonly saw: string;
+	readonly same: boolean | null;
+	readonly strangerSaw: string | null;
+}
+
 export interface SurfaceSession {
 	readonly id: string;
 	readonly surfaceId: string;
@@ -543,6 +552,7 @@ export interface SurfaceSession {
 	readonly discardReason?: string | null;
 	readonly claimedPaths?: readonly string[];
 	readonly clashes?: readonly SurfaceSessionClash[];
+	readonly gaveUp?: SurfaceSessionGaveUp | null;
 	readonly hasActiveChat: boolean;
 	readonly question: SurfaceSessionQuestion | null;
 	readonly notePaths?: readonly string[];
@@ -1647,6 +1657,7 @@ export function parseSurfaceSession(value: unknown, label = "session"): SurfaceS
 		...(discardReason !== undefined ? { discardReason } : {}),
 		...(claimedPaths !== undefined ? { claimedPaths } : {}),
 		...(raw.clashes === undefined ? {} : { clashes: parseSessionClashes(raw.clashes, `${label}.clashes`) }),
+		...(raw.gaveUp === undefined ? {} : { gaveUp: parseSessionGaveUp(raw.gaveUp, `${label}.gaveUp`) }),
 		hasActiveChat: raw.hasActiveChat,
 		question,
 		...(notePaths !== undefined ? { notePaths } : {}),
@@ -1733,6 +1744,19 @@ function parseWorkLeftOut(value: unknown, label: string): SurfaceWorkLeftOut[] {
 			title: parseBoundedText(raw.title, `${label}[${index}].title`, 160),
 		};
 	});
+}
+
+function parseSessionGaveUp(value: unknown, label: string): SurfaceSessionGaveUp | null {
+	if (value === null) return null;
+	const raw = parseRecord(value, label);
+	return {
+		at: parseTimestamp(raw.at, `${label}.at`).text,
+		says: parseBoundedText(raw.says, `${label}.says`, 160),
+		part: parseBoundedText(raw.part, `${label}.part`, 160),
+		saw: parseBoundedText(raw.saw, `${label}.saw`, 500),
+		same: typeof raw.same === "boolean" ? raw.same : null,
+		strangerSaw: parseOptionalText(raw.strangerSaw, `${label}.strangerSaw`, 500),
+	};
 }
 
 function parseSessionClashes(value: unknown, label: string): SurfaceSessionClash[] {

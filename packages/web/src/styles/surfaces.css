@@ -4341,6 +4341,8 @@ button.workbench-repo-chip:hover { background: var(--hover); border-color: var(-
 }
 .surface-site-layer-copy > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .surface-site-layer-copy > span.is-asking { color: color-mix(in srgb, var(--warning) 70%, var(--text)); }
+.surface-site-layer-copy > span.is-doubted, .surface-site-doubt { color: color-mix(in srgb, var(--warning) 45%, var(--text)); font-weight: 500; }
+.surface-site-layer-copy > span.is-doubted { overflow-wrap: anywhere; white-space: normal; }
 .surface-site-layer-copy > span.is-failed { color: var(--danger-solid); }
 .surface-site-switch.surface-switch { width: 34px; height: 20px; border-radius: 10px; transition: background-color var(--motion-base) ease, filter var(--motion-fast) ease; }
 .surface-site-switch.surface-switch::after { width: 16px; height: 16px; transition: transform var(--motion-base) var(--ease-spring), scale var(--motion-base) var(--ease-spring); }
@@ -4370,6 +4372,9 @@ button.workbench-repo-chip:hover { background: var(--hover); border-color: var(-
 .surface-site-note { color: var(--text-muted); font-size: 11.5px; line-height: 1.4; }
 .surface-site-waits { margin: 2px 12px 8px; color: var(--text-muted); font-size: 12.5px; line-height: 1.45; }
 .surface-site-waits strong { color: var(--text); font-weight: 620; }
+.surface-site-doubt { font-size: 12.5px; line-height: 1.4; overflow-wrap: anywhere; }
+.surface-site-gave-up { display: grid; gap: 4px; margin: 2px 12px 10px; padding: 9px 12px; border-radius: 11px; background: var(--hover); font-size: 12.5px; line-height: 1.45; }
+.surface-site-gave-up p { margin: 0; overflow-wrap: anywhere; }
 .surface-site-together { color: var(--text); font-size: 12.5px; line-height: 1.4; overflow-wrap: anywhere; }
 .surface-site-note.is-problem, .surface-site-problem { color: var(--danger-solid); font-size: 11.5px; line-height: 1.4; }
 .surface-site-panel .surface-site-consent { display: flex; flex-direction: row; font-weight: 400; align-items: flex-start; gap: 8px; cursor: pointer; }
