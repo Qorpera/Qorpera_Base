@@ -45,6 +45,8 @@ SystemCallArchitectures=native
 MemoryMax=256M
 TasksMax=32
 CPUQuota=50%
+LimitCORE=1
+CoredumpFilter=0x0
 
 [Install]
 WantedBy=multi-user.target

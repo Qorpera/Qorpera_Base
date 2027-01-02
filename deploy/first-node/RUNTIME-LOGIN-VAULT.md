@@ -484,7 +484,8 @@ Node 2 (warm standby), between node 1's steps 6 and 8:
    2. node 1: a one-shot transient unit bound to node 1's address that answers node 2's only:
       `systemd-run --unit=qorpera-shared-vault-handover --collect --property=RuntimeMaxSec=180
       --property=NoNewPrivileges=yes --property=ProtectSystem=strict --property=ProtectHome=yes
-      --property=PrivateTmp=yes --property=LimitCORE=0 --property=IPAddressDeny=any
+      --property=PrivateTmp=yes --property=LimitCORE=1 --property=CoredumpFilter=0x0
+      --property=IPAddressDeny=any
       --property=IPAddressAllow=100.80.160.64 -- /usr/bin/python3 -I
       /opt/qorpera-secret-broker/shared-vault-secrets.py serve --bind 100.75.4.70 --peer 100.80.160.64
       --port 39579 --ticket-sha256 <ticketSha256> --ttl 120`.

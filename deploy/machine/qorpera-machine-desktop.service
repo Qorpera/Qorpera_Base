@@ -35,3 +35,5 @@ TimeoutStopSec=10
 # opened with `desktop open` and `desktop run` are units of their own and inherit nothing of it: a browser tab goes
 # first.
 OOMScoreAdjust=-900
+LimitCORE=1
+CoredumpFilter=0x0

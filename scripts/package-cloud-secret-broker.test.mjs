@@ -70,7 +70,7 @@ test("packages the secret broker separately from every execution host", async ()
 		assert.match(service, /^ProtectSystem=strict$/m);
 		assert.match(service, /^NoNewPrivileges=yes$/m);
 		assert.match(service, /^TimeoutStopSec=90$/m);
-		assert.match(service, /^LimitCORE=0$/m);
+		assert.match(service, /^LimitCORE=1$/m);
 		assert.match(service, /^MemorySwapMax=0$/m);
 		assert.match(service, /^LoadCredential=qorpera-cloud-secret-keyring:/m);
 		assert.match(service, /^LoadCredential=qorpera-cloud-secret-runtime:/m);

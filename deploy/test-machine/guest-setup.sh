@@ -217,6 +217,8 @@ Description=Hourly disk, container, volume and cache cleanup (test machine)
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/qorpera-test-machine-tidy.sh
+LimitCORE=1
+CoredumpFilter=0x0
 EOF
 cat >/etc/systemd/system/test-machine-tidy.timer <<'EOF'
 [Unit]

@@ -47,7 +47,8 @@ IPAddressAllow=2606:4700:a0::1 2606:4700:a0::2 2606:4700:a0::3 2606:4700:a0::4 2
 IPAddressAllow=2606:4700:a8::1 2606:4700:a8::2 2606:4700:a8::3 2606:4700:a8::4 2606:4700:a8::5 2606:4700:a8::6 2606:4700:a8::7 2606:4700:a8::8 2606:4700:a8::9 2606:4700:a8::10
 UMask=0077
 # WHY: Prevent core dumps leaking the decrypted tunnel token and bound connector memory, tasks, and stop wait.
-LimitCORE=0
+LimitCORE=1
+CoredumpFilter=0x0
 MemoryMax=512M
 MemorySwapMax=0
 TasksMax=128

@@ -32,7 +32,8 @@ OOMPolicy=kill
 RuntimeMaxSec=9h
 TimeoutStopSec=5s
 KillMode=control-group
-LimitCORE=0
+LimitCORE=1
+CoredumpFilter=0x0
 # An account of its own for each instance that owns no file and can read none of the executor's: LXD's socket
 # (root:lxd 0660) is the one thing it reaches, through the lxd group. That socket is LXD's whole API, as it is for the
 # executor; this sandbox is the line around it.

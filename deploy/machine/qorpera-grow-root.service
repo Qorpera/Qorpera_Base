@@ -11,6 +11,8 @@ RemainAfterExit=yes
 ExecStart=/usr/local/libexec/qorpera-machine/qorpera-grow-root
 TimeoutStartSec=30
 SyslogIdentifier=qorpera-grow-root
+LimitCORE=1
+CoredumpFilter=0x0
 
 [Install]
 WantedBy=basic.target

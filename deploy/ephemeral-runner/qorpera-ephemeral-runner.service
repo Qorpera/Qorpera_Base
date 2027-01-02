@@ -24,6 +24,8 @@ ProtectSystem=strict
 ReadWritePaths=%h %t
 ProtectHostname=yes
 ProtectClock=yes
+LimitCORE=1
+CoredumpFilter=0x0
 
 [Install]
 WantedBy=default.target

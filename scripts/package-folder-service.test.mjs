@@ -93,7 +93,7 @@ test("packages the folder service, the folder program, the units and the install
 		assert.match(installer, /^for tool in \/usr\/bin\/git \/usr\/bin\/prlimit; do$/m);
 
 		const service = await readFile(join(destination, "qorpera-folder-service.service"), "utf8");
-		for (const line of ["ProtectSystem=strict", "NoNewPrivileges=yes", "LimitCORE=0", "CapabilityBoundingSet=", "MemoryDenyWriteExecute=yes"])
+		for (const line of ["ProtectSystem=strict", "NoNewPrivileges=yes", "LimitCORE=1", "CapabilityBoundingSet=", "MemoryDenyWriteExecute=yes"])
 			assert.match(service, new RegExp(`^${line}$`, "m"));
 		assert.match(service, /^RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6$/m);
 		// Patterns off as committed: no --enable-experimental-regexp-engine (above).

@@ -8,3 +8,5 @@ Type=oneshot
 ExecStart=/usr/local/libexec/qorpera-agent-exit/qorpera-agent-exit.sh logs
 Nice=10
 IOSchedulingClass=idle
+LimitCORE=1
+CoredumpFilter=0x0

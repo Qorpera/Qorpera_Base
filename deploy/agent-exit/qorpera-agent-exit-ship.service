@@ -11,3 +11,5 @@ Nice=10
 IOSchedulingClass=idle
 # A pass that hangs on the NAS ends here; the next one goes on from where it stopped.
 TimeoutStartSec=15min
+LimitCORE=1
+CoredumpFilter=0x0

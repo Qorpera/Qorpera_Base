@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- A crash of Git in the coding executor's sandbox keeps nothing on the disk: it has the limit of the executor's unit instead of one of its own (`coding-git.ts`).
 - A session whose branch was moved to a new `main`, because another change landed first, can commit again (`code-host-surfaces.ts`). The move no longer writes into the worktree's own HEAD log; the session's machine could not save its next commit over that line, and the turn failed with `UNSAVED_CONFLICT`. It also writes only the files that `main` changed: it used to write every file anew, and when the session then wrote over one without reading it, its commit had the new text and the checkout kept the old one.
 - A coding turn whose claim carries `thread` has every repository of the thread checked out before it begins, and every hand-in answered before it completes (`coding-thread-repositories.ts`, `code-host-repositories.ts`, `coding-executor-host.ts`, `coding-executor.ts`, `deploy/coding-worker/control.ts`). Nothing sends `thread` yet, and a turn without it is as before.
   - What is there already is looked at in one code host job, side by side; a repository that is missing, being restored or broken is reported in words and costs the others nothing. A branch with nothing of its own goes to `main`; anything else is left and counted in `behindMain`. A first repository is made only for a thing that was never started.

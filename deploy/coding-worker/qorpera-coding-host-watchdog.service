@@ -30,4 +30,5 @@ CapabilityBoundingSet=
 UMask=0077
 MemoryMax=256M
 TasksMax=64
-LimitCORE=0
+LimitCORE=1
+CoredumpFilter=0x0

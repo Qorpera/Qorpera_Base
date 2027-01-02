@@ -48,6 +48,8 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 LockPersonality=yes
 RestrictSUIDSGID=yes
+LimitCORE=1
+CoredumpFilter=0x0
 
 [Install]
 WantedBy=multi-user.target

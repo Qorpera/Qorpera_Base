@@ -18,7 +18,8 @@ RestartSec=5s
 RestartPreventExitStatus=3
 KillMode=mixed
 TimeoutStopSec=20s
-LimitCORE=0
+LimitCORE=1
+CoredumpFilter=0x0
 # The mount must appear in PID 1's mount namespace, so no option here makes a namespace of its own (ProtectSystem,
 # PrivateTmp, PrivateDevices, ProtectHome, ReadWritePaths, ProtectKernel*, ProtectControlGroups).
 NoNewPrivileges=yes

@@ -5,6 +5,8 @@ After=local-fs.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/libexec/qorpera-coding/qorpera-grow-root
+LimitCORE=1
+CoredumpFilter=0x0
 
 [Install]
 WantedBy=multi-user.target
