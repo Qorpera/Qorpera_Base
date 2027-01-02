@@ -15,6 +15,7 @@ import {
 } from "@qorpera/contracts";
 import { withTimeoutScope } from "./abort-scope.ts";
 import {
+	type CodingCommandSecretMask,
 	type CodingCommandSecretRequest,
 	type CodingCommandSecrets,
 	noCodingCommandSecrets,
@@ -336,6 +337,10 @@ async function writeTemporary(folder: string, name: string, text: string, mode: 
 	}
 	return path;
 }
+function keptText(command: string, mask: CodingCommandSecretMask): string {
+	return Buffer.concat([mask.push(Buffer.from(command)), mask.end()]).toString("utf8");
+}
+
 async function linkOnce(folder: string, name: string, value: object): Promise<boolean> {
 	const temporary = await writeTemporary(folder, name, `${JSON.stringify(value)}\n`, 0o400);
 	let linked = true;
@@ -798,31 +803,33 @@ export class LxdCodingFolderCommandTransport {
 			if (start === undefined || !isUuid(start)) throw new Error("CODING_MACHINE_START_UNCONFIRMED");
 			const disk = await this.#disk(budget);
 			if (disk !== null && !isUuid(disk)) throw new Error("CODING_MACHINE_DISK_UNCONFIRMED");
-			await linkOnce(folder, "request.json", {
-				schema: "qorpera.coding-host-command/v1",
-				workerId: this.#scope.workerId,
-				commandId: input.commandId,
-				inputSha256: input.inputSha256,
-				command: input.command,
-				timeoutMs: input.timeoutMs,
-				limitBytes: this.#limitBytes,
-				turn: this.#scope.turn,
-				machineId: this.#machineId,
-				startOperationId: start,
-				diskOperationId: disk,
-			} satisfies Request);
+			let secrets: Awaited<ReturnType<CodingCommandSecrets["resolve"]>> | undefined;
+			if (!(await readKept(`${folder}/request.json`, 0o400))) {
+				// WHY: this outlives the command, so it keeps no secret value a session typed. What runs is the input; whether a
+				// later call asks for the same one, its checksum says.
+				secrets = await this.#secrets.resolve(this.#secretRequest(input.commandId), budget);
+				await linkOnce(folder, "request.json", {
+					schema: "qorpera.coding-host-command/v1",
+					workerId: this.#scope.workerId,
+					commandId: input.commandId,
+					inputSha256: input.inputSha256,
+					command: keptText(input.command, secrets.mask()),
+					timeoutMs: input.timeoutMs,
+					limitBytes: this.#limitBytes,
+					turn: this.#scope.turn,
+					machineId: this.#machineId,
+					startOperationId: start,
+					diskOperationId: disk,
+				} satisfies Request);
+			}
 			const records = await this.#records(folder, input.commandId);
 			const { request, outcome } = records;
 			let { progress } = records;
-			if (
-				request.inputSha256 !== input.inputSha256 ||
-				request.command !== input.command ||
-				request.timeoutMs !== input.timeoutMs
-			)
+			if (request.inputSha256 !== input.inputSha256 || request.timeoutMs !== input.timeoutMs)
 				throw new Error("CODING_COMMAND_CONFLICT");
 			return holding(request, async () => {
 				if (!outcome && !progress.acknowledged && !progress.cancelled && request.startOperationId === start) {
-					const secrets = await this.#secrets.resolve(this.#secretRequest(input.commandId), budget);
+					secrets ??= await this.#secrets.resolve(this.#secretRequest(input.commandId), budget);
 					const injectedSecrets =
 						this.#allowedSecrets === undefined
 							? secrets.environment
@@ -840,7 +847,7 @@ export class LxdCodingFolderCommandTransport {
 								commandId: input.commandId,
 								uid,
 								gid,
-								command: request.command,
+								command: input.command,
 								cwd,
 								environment: { ...injectedSecrets, ...environment, ...sessionEnvironment(uid) },
 								timeoutMs: request.timeoutMs,
