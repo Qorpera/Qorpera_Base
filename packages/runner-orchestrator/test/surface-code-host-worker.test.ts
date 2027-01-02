@@ -1820,6 +1820,50 @@ describe("SurfaceCodeHostWorker discarded session worktree cleanup", () => {
 		);
 	});
 
+	it.each([
+		["a commit the repository does not have", "c".repeat(40), undefined],
+		["a page's first publish, which names none", null, "main"],
+	])("says so for %s, and publishes the branch's head only for the latter", async (_, liveHeadSha, head) => {
+		const f = await createCodeHostFixture();
+		const calls: { method: SurfaceCodeHostRpc; args: Record<string, unknown> }[] = [];
+		const publish = {
+			jobId: randomUUID(),
+			surfaceId: randomUUID(),
+			profileId: randomUUID(),
+			environmentId: randomUUID(),
+			sourceKind: "code_repo",
+			liveHeadSha,
+			leaseToken: randomUUID(),
+			repositoryKey: "thetaband/website",
+			siteId: randomUUID(),
+			payload: { repositoryKey: "thetaband/website", ...(liveHeadSha ? { pinnedHeadSha: liveHeadSha } : {}) },
+		};
+		const worker = new SurfaceCodeHostWorker({
+			control: {
+				async call(method, args) {
+					calls.push({ method, args });
+					if (method === "qorpera_surface_site_version_begin")
+						return {
+							state: "uploading",
+							versionId: randomUUID(),
+							siteId: publish.siteId,
+							siteSlug: "s",
+							listed: false,
+						};
+					if (method !== "qorpera_surface_claim_pending_jobs_for_lane") return { state: "ok" };
+					const publishes = calls.filter((call) => call.method === method).length === 1 ? [publish] : [];
+					return { sessions: [], previews: [], merges: [], publishes, automations: [] };
+				},
+			},
+			hosts: { run: async (_companyId, _envId, _signal, fn) => fn(f.job, undefined as never) },
+		});
+		await worker.pass(new AbortController().signal);
+		const completed = JSON.stringify(calls.filter((call) => call.method === "qorpera_surface_complete_publish"));
+		if (head) expect(completed).toContain(await f.git(join(f.code, "repo.git"), "--git-dir=.", "rev-parse", head));
+		else expect(completed).toContain("The version to publish could not be read, so nothing was published.");
+		expect(completed).not.toContain("fatal:");
+	});
+
 	it("prefers claimed liveHeadSha over a stale payload.liveHeadSha when publishing", async () => {
 		const f = await createCodeHostFixture();
 		const profileId = randomUUID();
