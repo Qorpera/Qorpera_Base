@@ -2,7 +2,7 @@ import type { SurfaceSession } from "@qorpera/contracts";
 import type { SessionMade, SessionPageFacts } from "../cloud/session-page.ts";
 import { presentationDay, t } from "../ui/preferences.ts";
 import { type CompanyNames, isQuiet, whenWords, workLine } from "./company-words.ts";
-import { isOpenChange, isVerifyingSession } from "./surfaces-store.ts";
+import { type ApprovalBlock, approvalBlockOf, isOpenChange, isVerifyingSession } from "./surfaces-store.ts";
 import { takeBackState } from "./take-back.ts";
 
 export type SessionTone = "working" | "quiet" | "needs" | "plain" | "failed";
@@ -21,6 +21,13 @@ export function startedWords(facts: SessionPageFacts, names: CompanyNames, now: 
 		? t("You asked for this {time}", { time })
 		: t("{name} asked for this {time}", { name: names.member(facts.askedBy), time });
 }
+
+const BLOCKED: Readonly<Record<ApprovalBlock, () => string>> = {
+	mission: () => t("Is being checked"),
+	verification: () => t("Is being checked"),
+	cannot_open: () => t("Nobody could open it"),
+	own_page: () => t("Waits for a yes on its agent's page"),
+};
 
 export function sessionState(
 	facts: SessionPageFacts,
@@ -43,6 +50,7 @@ export function sessionState(
 	if (work) return { tone: "quiet", says: workLine(work, names, now) };
 	const open = facts.made.some((made) => made.status === "staged" || made.status === "conflicted");
 	if (facts.sentence?.ended === "false" && !open) return { tone: "plain", says: t("Found to be false") };
+	const block = session && approvalBlockOf(session);
 	if (session?.state === "failed")
 		return facts.made.length
 			? { tone: "plain", says: open ? t("Finished, but not confirmed") : t("Stopped after what it made") }
@@ -51,8 +59,8 @@ export function sessionState(
 	if (facts.made.some((made) => made.status === "conflicted"))
 		return { tone: "needs", says: t("Does not fit with newer work") };
 	if (facts.made.some((made) => made.status === "staged"))
-		return session?.approvalBlock
-			? { tone: "plain", says: t("Is being checked") }
+		return block
+			? { tone: "plain", says: BLOCKED[block]() }
 			: mayDecide
 				? { tone: "needs", says: t("Waits for your yes") }
 				: { tone: "plain", says: t("Waits for a member's yes") };

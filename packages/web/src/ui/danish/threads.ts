@@ -135,8 +135,6 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"Another agent looked, and does not see it: {saw}": "En anden agent har set efter og ser det ikke: {saw}",
 	"Another agent tried it, and it works: {title}": "En anden agent har prøvet det, og det virker: {title}",
 	"How it will look": "Sådan kommer den til at se ud",
-	"How it will look, together with {count} other changes that wait":
-		"Sådan kommer den til at se ud sammen med {count} andre ændringer, der venter",
 	"See details": "Se detaljer",
 	"Next in line, starts within a few minutes": "Næste i køen, starter inden for et par minutter",
 	"Waits for a member": "Venter på et medlem",
@@ -206,10 +204,6 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"Its letters could not be read just now. Trying again.": "Dens breve kunne ikke læses lige nu. Prøver igen.",
 	"There is no picture of this version. The page could not be built for a look.":
 		"Der er ikke noget billede af den her version. Siden kunne ikke bygges, så man kunne se den.",
-	"The page is being built, and shows here when it is ready.":
-		"Siden bliver bygget og kommer frem her, når den er klar.",
-	"There is no picture of this version yet. It is still being built.":
-		"Der er ikke noget billede af den her version endnu. Den bliver stadig bygget.",
 	"Put the old one live anyway": "Sæt den gamle live alligevel",
 	"Use the old one anyway": "Brug den gamle alligevel",
 	"New version {time}, after you asked: “{words}”": "Ny version {time}, efter du bad om: »{words}«",
@@ -391,4 +385,35 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"Started without the database {name}: nobody has allowed it for agents yet.":
 		"Startet uden databasen {name}: ingen har tilladt den for agenter endnu.",
 	"{key}, given by somebody": "{key}, givet af nogen",
+	"{question} 1 more thing waits for you.": "{question} 1 ting mere venter på dig.",
+	"{question} {count} more things wait for you.": "{question} {count} ting mere venter på dig.",
+	"Three versions in a row were built and do not start.": "Tre udgaver i træk blev bygget og starter ikke.",
+	"Its work does not start. It needs a word from you.": "Dens arbejde starter ikke. Den har brug for et ord fra dig.",
+	"It needs a word from you": "Den har brug for et ord fra dig",
+	"Write to it what it should try, and it goes on.": "Skriv til den, hvad den skal prøve, så går den videre.",
+	"It does not start, and its agent is at it again": "Den starter ikke, og agenten er i gang med den igen",
+	"Nobody has been able to open this, so nobody can say yes to it yet.":
+		"Ingen har kunnet åbne den, så ingen kan sige ja til den endnu.",
+	"It does not start: {saw} Its agent has been told.": "Den starter ikke: {saw} Agenten har fået det at vide.",
+	"It does not start. Its agent has been told.": "Den starter ikke. Agenten har fået det at vide.",
+	"The company has no computer hours left, and putting it live needs them as well.":
+		"Virksomheden har ikke flere computertimer, og de skal også bruges til at lægge den ud.",
+	"No machine could be had for it. Putting it live needs one as well. Try again in a while.":
+		"Der var ingen maskine til den, og den skal også bruge en for at blive lagt ud. Prøv igen om lidt.",
+	"Our own server could not take it. That is not the work's fault. Try again in a while.":
+		"Vores egen server kunne ikke tage imod den. Det er ikke arbejdets skyld. Prøv igen om lidt.",
+	"Our own server could not start it. That is not the work's fault. Try again in a while.":
+		"Vores egen server kunne ikke starte den. Det er ikke arbejdets skyld. Prøv igen om lidt.",
+	"Nobody knows why yet.": "Ingen ved hvorfor endnu.",
+	"Open it again": "Åbn den igen",
+	"Together with: {titles}, which already has a yes.": "Sammen med: {titles}, som allerede har fået et ja.",
+	"Together with: {titles}, which already have a yes.": "Sammen med: {titles}, som allerede har fået et ja.",
+	"Put {count} changes live": "Læg {count} ændringer ud",
+	"Being built, it takes a few minutes.": "Bygges, det tager et par minutter.",
+	"Say yes to it on its agent's page, where you see what it is.":
+		"Sig ja til det på agentens side, hvor du kan se, hvad det er.",
+	"Nobody could open it": "Ingen kunne åbne den",
+	"Waits for a yes on its agent's page": "Venter på et ja på agentens side",
+	"This company works in threads now, so this session does not go on. Tell the thread the work belongs to. What was made here is kept.":
+		"Virksomheden arbejder i tråde nu, så denne session går ikke videre. Sig det til den tråd, arbejdet hører til. Det, der er lavet her, er gemt.",
 };

@@ -1,4 +1,10 @@
-import type { SurfaceSummary, ThreadHandIn, ThreadSummary, ThreadWishOnCard } from "@qorpera/contracts";
+import type {
+	SurfaceSummary,
+	ThreadCannotOpen,
+	ThreadHandIn,
+	ThreadSummary,
+	ThreadWishOnCard,
+} from "@qorpera/contracts";
 import { CloudRpcError } from "../cloud/client.ts";
 import type { Letter, Letters } from "../cloud/letters.ts";
 import { h } from "../ui/dom.ts";
@@ -9,7 +15,7 @@ import { companySessionsOf } from "./company-sessions.ts";
 import { clockWords } from "./company-words.ts";
 import { decidedWords } from "./decided-words.ts";
 import { isOwnName } from "./own-name.ts";
-import { sessionHash, surfaceHash, thingHash } from "./router.ts";
+import { sessionHash, surfaceHash, thingHash, threadItem } from "./router.ts";
 import { surfacesOf } from "./surfaces-store.ts";
 import { takeBackState, takesBackNow } from "./take-back.ts";
 import type {
@@ -32,6 +38,7 @@ import {
 	askedBackAt,
 	askedForChange,
 	backWords,
+	cannotOpenWords,
 	keysWords,
 	listed,
 	madeAfter,
@@ -97,12 +104,14 @@ export class AgentThread implements ThreadSource {
 	#restTimer: ReturnType<typeof setTimeout> | undefined;
 	#lookedBackFor = "";
 	readonly #pictureFrom = new Map<string, number>();
+	readonly #openedAgain = new Set<string>();
 	readonly #abort = new AbortController();
 	#letters: Letters | undefined;
 	#lettersFailed = false;
 	#lettersFor = "";
 	#lettersAt = Number.NEGATIVE_INFINITY;
 	#disposed = false;
+	#headsSeen = "";
 
 	constructor(company: CompanyController, threads: Threads, threadId: string, host: AgentThreadHost) {
 		this.#company = company;
@@ -115,11 +124,34 @@ export class AgentThread implements ThreadSource {
 			(handIn) => (this.#answered.has(handIn.handInId) ? undefined : this.#result(handIn)),
 		);
 		this.talk = this.#talk.el;
+		this.#talk.landAt = threadItem(location.hash, threadId);
 		this.cards = this.#talk.cards;
-		this.#stop = this.#room.store.subscribe(() => this.#changed());
+		const stopRoom = this.#room.store.subscribe(() => this.#changed());
+		const stopThings = surfacesOf(company)?.store.subscribe(() => {
+			const heads = this.#heads();
+			if (heads === this.#headsSeen) return;
+			this.#headsSeen = heads;
+			this.#changed();
+		});
+		this.#headsSeen = this.#heads();
+		this.#stop = () => {
+			stopRoom();
+			stopThings?.();
+		};
 		this.#room.setActive(true);
 		window.addEventListener("online", this.#backOnline);
+		window.addEventListener("hashchange", this.#toItem);
 		queueMicrotask(() => this.#changed());
+	}
+
+	#heads(): string {
+		return JSON.stringify(
+			(surfacesOf(this.#company)?.state.surfaces ?? []).map((surface) => [
+				surface.id,
+				surface.liveHeadSha,
+				surface.unpublishedChangeCount,
+			]),
+		);
 	}
 
 	subscribe(listener: () => void): () => void {
@@ -134,10 +166,16 @@ export class AgentThread implements ThreadSource {
 		this.#abort.abort();
 		this.#stop();
 		window.removeEventListener("online", this.#backOnline);
+		window.removeEventListener("hashchange", this.#toItem);
 		this.#room.setActive(false);
 		for (const preview of this.#previews.values()) preview.dispose();
 		this.#listeners.clear();
 	}
+
+	readonly #toItem = (): void => {
+		const item = threadItem(location.hash, this.#room.threadId);
+		if (item) this.#talk.toItem(item);
+	};
 
 	readonly #backOnline = (): void => {
 		this.#problems.clear();
@@ -213,6 +251,7 @@ export class AgentThread implements ThreadSource {
 			(item) =>
 				item.state === "waiting" &&
 				item.changeId !== null &&
+				!this.#stuck(item) &&
 				this.#facts(this.#surface(item.thing.surfaceId)).hasAddress,
 		);
 		const wanted = new Set(pictured.map(previewKey));
@@ -223,12 +262,42 @@ export class AgentThread implements ThreadSource {
 			}
 		for (const handIn of pictured) {
 			const key = previewKey(handIn);
+			if (this.#previews.get(key)?.mainIs(this.#surface(handIn.thing.surfaceId)?.liveHeadSha)) this.#picturing(key);
 			if (this.#previews.has(key)) continue;
-			this.#previews.set(key, new ThreadPreview(this.#threads.surfaces, handIn, () => this.#changed()));
-			if (this.#pictureFrom.has(key)) continue;
-			this.#pictureFrom.set(key, Date.now());
-			setTimeout(() => this.#changed(), PICTURE_MS);
+			this.#previews.set(
+				key,
+				new ThreadPreview(this.#threads.surfaces, handIn, () => {
+					this.#changed();
+					void this.#opened(handIn);
+				}),
+			);
+			if (!this.#pictureFrom.has(key)) this.#picturing(key);
 		}
+	}
+
+	#picturing(key: string): void {
+		this.#pictureFrom.set(key, Date.now());
+		setTimeout(() => this.#changed(), PICTURE_MS);
+	}
+
+	#stuck(handIn: ThreadHandIn): ThreadCannotOpen | undefined {
+		return handIn.state === "waiting" && !this.#openedAgain.has(handIn.handInId) ? handIn.cannotOpen : undefined;
+	}
+
+	#openAgain(handIn: ThreadHandIn): void {
+		const key = previewKey(handIn);
+		this.#openedAgain.add(handIn.handInId);
+		this.#previews.get(key)?.dispose();
+		this.#previews.delete(key);
+		this.#picturing(key);
+		this.#changed();
+	}
+
+	async #opened(handIn: ThreadHandIn): Promise<void> {
+		if (!this.#openedAgain.has(handIn.handInId) || this.#previews.get(previewKey(handIn))?.building !== false) return;
+		await this.#room.refresh();
+		this.#openedAgain.delete(handIn.handInId);
+		this.#changed();
 	}
 
 	thread(): OpenThread {
@@ -295,6 +364,12 @@ export class AgentThread implements ThreadSource {
 	#standsCard(thread: ThreadSummary, mayWrite: boolean): StandsCard | undefined {
 		if (!mayWrite) return undefined;
 		const act = (label: string, press: () => void): PressThing => ({ label, busy: this.#busy.has("stands"), press });
+		if (thread.now === "back" && thread.whyCode === "back_not_starting")
+			return {
+				title: t("It needs a word from you"),
+				says: [whyWords(thread), t("Write to it what it should try, and it goes on.")].filter(Boolean).join(" "),
+				acts: [],
+			};
 		if (thread.now === "back")
 			return {
 				title: t("It gives its goal back to you"),
@@ -359,15 +434,14 @@ export class AgentThread implements ThreadSource {
 			: undefined;
 		if (this.#answered.has(handIn.handInId) && ["live", "undone", "dropped"].includes(handIn.state))
 			return now ? { now } : undefined;
+		if (this.#stuck(handIn)) return now ? { now } : undefined;
 		const preview = this.#previewOf(handIn);
 		if (!preview?.shown)
 			return {
 				...(now ? { now } : {}),
-				instead: !preview?.building
-					? t("There is no picture of this version. The page could not be built for a look.")
-					: this.#pictureComes(handIn)
-						? t("The page is being built, and shows here when it is ready.")
-						: t("There is no picture of this version yet. It is still being built."),
+				instead: preview?.building
+					? t("Being built, it takes a few minutes.")
+					: t("There is no picture of this version. The page could not be built for a look."),
 			};
 		const sync = () => preview.shown && preview.stage.sync(preview.shown, handIn.thing.title);
 		return {
@@ -375,13 +449,6 @@ export class AgentThread implements ThreadSource {
 			next: {
 				key: `next:${preview.key}`,
 				caption: t("How it will look"),
-				...(preview.others
-					? {
-							note: t("How it will look, together with {count} other changes that wait", {
-								count: preview.others,
-							}),
-						}
-					: {}),
 				draw: (view, signal) => {
 					const fit = h("span", { class: "site-picture-page" }, preview.stage.el);
 					view.classList.add("is-door", "is-shown");
@@ -444,6 +511,8 @@ export class AgentThread implements ThreadSource {
 		const several = pieces.length > 1;
 		const answered = handIn.state !== "waiting";
 		const picture = this.#picture(handIn);
+		const stuck = this.#stuck(handIn);
+		const along = goesLiveByYes ? [] : (this.#previewOf(handIn)?.along ?? []);
 		const { entries } = this.#room.state;
 		const asked = this.#notIn(handIn);
 		const after = asked.length ? undefined : madeAfter(handIn, entries);
@@ -528,7 +597,31 @@ export class AgentThread implements ThreadSource {
 							}),
 						}
 					: {}),
-			...(!answered && this.#pictureComes(handIn)
+			...(along.length && !answered
+				? {
+						along:
+							along.length === 1
+								? t("Together with: {titles}, which already has a yes.", { titles: along[0]! })
+								: t("Together with: {titles}, which already have a yes.", { titles: listed(along) }),
+					}
+				: {}),
+			...(stuck
+				? {
+						cannotOpen: {
+							says: cannotOpenWords(stuck),
+							...(stuck.kind === "does_not_start"
+								? {}
+								: {
+										again: {
+											label: t("Open it again"),
+											busy: this.#busy.has(key),
+											press: () => this.#openAgain(handIn),
+										},
+									}),
+						},
+					}
+				: {}),
+			...(!answered && !stuck && this.#pictureComes(handIn)
 				? { hold: t("The picture is on its way. You can say yes once you have seen it.") }
 				: {}),
 			...(answered ? { receipt: { ...this.#receipt(handIn), answered: this.#answeredWords(handIn) } } : {}),
@@ -677,7 +770,11 @@ export class AgentThread implements ThreadSource {
 		if (!facts.hasAddress || (facts.goesLiveByYes && surface.publishStatus !== "failed")) return [];
 		return [
 			{
-				label: facts.ownHost ? t("Look it through and send it") : t("Put it live"),
+				label: facts.ownHost
+					? t("Look it through and send it")
+					: surface.unpublishedChangeCount > 1
+						? t("Put {count} changes live", { count: surface.unpublishedChangeCount })
+						: t("Put it live"),
 				busy: this.#busy.has(surface.id) || surface.publishStatus === "publishing",
 				press: () => {
 					if (facts.ownHost) location.hash = surfaceHash(this.#company.profile.profileId, surface.slug);
@@ -718,6 +815,7 @@ export class AgentThread implements ThreadSource {
 							[
 								waits || (view.words && view.of === handIn.handInId) ? "" : handIn.summary,
 								togetherWith(piecesOf(handIn)) ?? "",
+								handIn.state === "sent_back" ? (handIn.cannotOpen?.saw ?? "") : "",
 							]
 								.filter(Boolean)
 								.join(" ") || null,

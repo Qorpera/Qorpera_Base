@@ -328,13 +328,24 @@ describe("the session's page", () => {
 			view.el.remove();
 			return shown;
 		};
-		expect(await show([CHANGES[0], CHANGES[1]])).toEqual([
-			true,
-			"How it will look, together with 1 other changes that wait",
-			null,
+		expect((await show([CHANGES[0], CHANGES[1]])).slice(0, 2)).toEqual([
+			false,
+			expect.stringContaining("Being built, it takes a few minutes."),
 		]);
 		expect(await show([CHANGES[0]])).toEqual([true, null, null]);
 		expect((await show([CHANGES[1]]))[0]).toBe(false);
+	});
+
+	it("offers no yes to a thread's work here, for that one stands on its agent's page", async () => {
+		const ready = session(["staged"], { state: "ready" });
+		const page = facts({ made: [made()], goesLive: "after_yes", seen: true });
+		const one = await opened(page, workspace([ready]));
+		expect(document.querySelector(".thread-yes")).not.toBeNull();
+		one.view.dispose();
+		one.view.el.remove();
+		await opened(page, workspace([{ ...ready, originKind: "thread" }]));
+		expect(document.querySelector(".thread-yes")).toBeNull();
+		expect(text(".thread-page-state")).toBe("Waits for a yes on its agent's page");
 	});
 
 	it("says calmly what was found false, without a word of failure", async () => {

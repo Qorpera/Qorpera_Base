@@ -1,4 +1,5 @@
 import type {
+	ThreadCannotOpen,
 	ThreadCarries,
 	ThreadEntry,
 	ThreadHandIn,
@@ -86,6 +87,8 @@ function whySays({ whyCode, nowWhy, startedBy }: ThreadSummary): string | null {
 			return t("It says that its goal is not the right one.");
 		case "back_stuck":
 			return t("It says that it is stuck.");
+		case "back_not_starting":
+			return t("Three versions in a row were built and do not start.");
 		case "restarted":
 			return t("Qorpera was restarted in the middle of its work several times. It goes on by itself.");
 		case "switched_off":
@@ -139,8 +142,17 @@ export function waitsForYou(thread: ThreadSummary): string | undefined {
 	const { needsYou, waits, now, nowWhy } = thread;
 	if (needsYou === 0) return undefined;
 	const [only] = waits;
+	if (thread.asks)
+		return needsYou === 1
+			? thread.asks.says
+			: needsYou === 2
+				? t("{question} 1 more thing waits for you.", { question: thread.asks.says })
+				: t("{question} {count} more things wait for you.", { question: thread.asks.says, count: needsYou - 1 });
 	if (needsYou === 1) {
-		if (now === "back") return t("Gives its goal back to you");
+		if (now === "back")
+			return thread.whyCode === "back_not_starting"
+				? t("Its work does not start. It needs a word from you.")
+				: t("Gives its goal back to you");
 		if (asksSomething(thread)) return now === "needs_you" && nowWhy ? nowWhy : t("It asks you something");
 		if (only) return waitShort(only, true);
 	}
@@ -246,8 +258,24 @@ export interface ThingFacts {
 	readonly seen: boolean | undefined;
 }
 
+export function cannotOpenWords({ kind, saw }: ThreadCannotOpen): string {
+	const why: Readonly<Record<ThreadCannotOpen["kind"], () => string>> = {
+		does_not_start: () =>
+			saw
+				? t("It does not start: {saw} Its agent has been told.", { saw })
+				: t("It does not start. Its agent has been told."),
+		no_hours: () => t("The company has no computer hours left, and putting it live needs them as well."),
+		no_machine: () => t("No machine could be had for it. Putting it live needs one as well. Try again in a while."),
+		our_upload: () => t("Our own server could not take it. That is not the work's fault. Try again in a while."),
+		our_server: () => t("Our own server could not start it. That is not the work's fault. Try again in a while."),
+		unknown: () => t("Nobody knows why yet."),
+	};
+	return [t("Nobody has been able to open this, so nobody can say yes to it yet."), why[kind]()].join(" ");
+}
+
 export function resultState(
-	handIn: Pick<ThreadHandIn, "state" | "mayDecide"> & Partial<Pick<ThreadHandIn, "changedAt" | "takeBack">>,
+	handIn: Pick<ThreadHandIn, "state" | "mayDecide"> &
+		Partial<Pick<ThreadHandIn, "changedAt" | "takeBack" | "cannotOpen">>,
 	thing: ThingFacts,
 ): string {
 	const goes = handIn.state === "live" ? takeBackState(handIn.takeBack) : undefined;
@@ -257,7 +285,8 @@ export function resultState(
 		refused: () => t("Did not pass the check"),
 		unchanged: () => t("Changed nothing"),
 		trying: () => t("Another agent is trying it"),
-		sent_back: () => t("Is being mended"),
+		sent_back: () =>
+			handIn.cannotOpen ? t("It does not start, and its agent is at it again") : t("Is being mended"),
 		waiting: () => (handIn.mayDecide ? t("Waits for your yes") : t("Waits for a member's yes")),
 		landing: () => t("On its way in"),
 		landed: () => (thing.hasAddress ? t("Approved, not live yet") : t("In use")),

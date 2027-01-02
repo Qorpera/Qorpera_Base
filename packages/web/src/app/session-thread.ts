@@ -9,7 +9,13 @@ import { clockWords } from "./company-words.ts";
 import { decidedWords } from "./decided-words.ts";
 import { thingHash } from "./router.ts";
 import { madeState, othersShown, sentenceWords, sessionState, startedWords } from "./session-words.ts";
-import { isOpenChange, isRunningSession, openExplorations, type SurfacesStore } from "./surfaces-store.ts";
+import {
+	approvalBlockOf,
+	isOpenChange,
+	isRunningSession,
+	openExplorations,
+	type SurfacesStore,
+} from "./surfaces-store.ts";
 import { takeBackRefused, takeBackState, takesBackNow } from "./take-back.ts";
 import type {
 	AskedYes,
@@ -271,7 +277,7 @@ export class SessionThread implements ThreadSource {
 		session: SurfaceSession | undefined,
 		choice: SurfaceExplorationSet | undefined,
 	): AskedYes | undefined {
-		if (!session || choice || session.question || session.approvalBlock) return undefined;
+		if (!session || choice || session.question || approvalBlockOf(session)) return undefined;
 		if (isRunningSession(session) || session.state === "needs_input") return undefined;
 		const waiting = session.changes.filter(isOpenChange);
 		if (!waiting.length || waiting.some((change) => change.status === "merging")) return undefined;
@@ -409,25 +415,20 @@ export class SessionThread implements ThreadSource {
 		if (!surface || page.goesLive === null) return undefined;
 		const now = this.#host.hasLive(surface) ? { now: this.#liveSide(surface, "now") } : {};
 		const frame = this.#store.workspace(page.surfaceId)?.previewState.primary;
-		const others = frame ? othersShown(session, frame.toggledChangeIds) : undefined;
-		if (frame?.status !== "ready" || others === undefined)
+		const exact = frame !== undefined && othersShown(session, frame.toggledChangeIds) === 0;
+		if (frame?.status !== "ready" || !exact)
 			return {
 				...now,
 				instead:
-					frame?.status === "failed" && others !== undefined
+					frame?.status === "failed" && exact
 						? t("There is no picture of this version. The page could not be built for a look.")
-						: Date.now() - (this.#pictureFrom.get(session.id) ?? Date.now()) < PICTURE_MS
-							? t("The page is being built, and shows here when it is ready.")
-							: t("There is no picture of this version yet. It is still being built."),
+						: t("Being built, it takes a few minutes."),
 			};
 		return {
 			...now,
 			next: {
 				key: "next",
 				caption: t("How it will look"),
-				...(others
-					? { note: t("How it will look, together with {count} other changes that wait", { count: others }) }
-					: {}),
 				draw: (view, signal) => {
 					const fit = h("span", { class: "site-picture-page" }, this.#door.el);
 					view.classList.add("is-door", "is-shown");
@@ -526,13 +527,10 @@ export class SessionThread implements ThreadSource {
 			};
 		}
 		const frame = this.#store.workspace(page.surfaceId)?.previewState.primary;
-		const others = session && frame ? othersShown(session, frame.toggledChangeIds) : undefined;
-		if (choosing && frame?.status === "ready" && others !== undefined)
+		if (choosing && session && frame?.status === "ready" && othersShown(session, frame.toggledChangeIds) === 0)
 			return {
 				key: "door",
-				caption: others
-					? t("How it will look, together with {count} other changes that wait", { count: others })
-					: t("How it will look"),
+				caption: t("How it will look"),
 				draw: (view, signal) => {
 					const fit = h("span", { class: "site-picture-page" }, this.#door.el);
 					view.classList.add("is-door", "is-shown");

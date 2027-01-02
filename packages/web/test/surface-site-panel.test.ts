@@ -1435,6 +1435,20 @@ describe("the website site panel", () => {
 		done();
 	});
 
+	it("publishes nothing of a thread's work here, and says where its yes stands", async () => {
+		const { store, client, text, done } = await sitePanel({
+			sessions: [{ ...layer(HERO, "Hero", HERO_CHANGE), originKind: "thread" }],
+		});
+		const says = "Say yes to it on its agent's page, where you see what it is.";
+		expect(text(".surface-site-publish-idle")).toBe(says);
+		expect(await store.publishLayers(SURFACE)).toBe(false);
+		expect(await store.approveAll(HERO)).toBe(false);
+		expect(store.state.error).toBe(says);
+		expect(client.approveSessionAll).not.toHaveBeenCalled();
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		done();
+	});
+
 	it("blocks individual mission approval before changing site publishing settings", async () => {
 		const { store, client, panel, done } = await sitePanel({
 			sessions: [{ ...layer(HERO, "Hero", HERO_CHANGE), approvalBlock: "mission" }],

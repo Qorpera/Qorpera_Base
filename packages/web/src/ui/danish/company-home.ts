@@ -180,8 +180,6 @@ export const COMPANY_HOME: Record<string, string> = {
 	"Approved, not live yet": "Godkendt, ikke live endnu",
 	"Live since {time}": "Live siden {time}",
 	"{title}, as it is right now": "{title}, som den er lige nu",
-	"The page itself is being built, and shows here when it is ready.":
-		"Selve siden bliver bygget og vises her, når den er klar.",
 	"The page itself could not be built.": "Selve siden kunne ikke bygges.",
 	"Nothing yet. What it hands in shows here.": "Intet endnu. Det, den afleverer, vises her.",
 	"It handed in nothing.": "Den afleverede ikke noget.",

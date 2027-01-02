@@ -1,15 +1,37 @@
-import type { SurfacePreviewFrameState, ThreadHandIn } from "@qorpera/contracts";
+import type { SurfacePreviewFrameState, SurfaceWorkspace, ThreadHandIn } from "@qorpera/contracts";
 import type { ThreadSurfaces } from "./threads.ts";
 import { SurfaceDoorStage } from "./views/surface-door.ts";
 
 const LOOK_AGAIN_MS = 4_000;
+const TURN_MS = 60_000;
 const BUILDING: ReadonlySet<string> = new Set(["composing", "reconciling", "building"]);
+const TURNS = new WeakMap<ThreadSurfaces, Map<string, Promise<void>>>();
+
+// WHY: the database keeps one choice of changes for a member and an app, and a picture that is not chosen before its build begins is thrown away. So two cards of one app ask one after the other.
+async function takeTurn(surfaces: ThreadSurfaces, surfaceId: string): Promise<() => void> {
+	const turns = TURNS.get(surfaces) ?? new Map<string, Promise<void>>();
+	TURNS.set(surfaces, turns);
+	const before = turns.get(surfaceId) ?? Promise.resolve();
+	let leave = (): void => undefined;
+	const mine = new Promise<void>((done) => {
+		leave = done;
+	});
+	turns.set(
+		surfaceId,
+		before.then(() => mine),
+	);
+	await before;
+	return leave;
+}
 
 export class ThreadPreview {
 	readonly stage: SurfaceDoorStage;
 	readonly key: string;
 	frame: SurfacePreviewFrameState | undefined;
+	along: readonly string[] = [];
 	#head: string | null | undefined;
+	#main: string | null | undefined;
+	#toldMain: string | null | undefined;
 	failed = false;
 	readonly #abort = new AbortController();
 	readonly #surfaces: ThreadSurfaces;
@@ -17,6 +39,7 @@ export class ThreadPreview {
 	readonly #changed: () => void;
 	readonly #used = new Set<string>();
 	#timer: ReturnType<typeof setTimeout> | undefined;
+	#asked = 0;
 
 	constructor(surfaces: ThreadSurfaces, handIn: ThreadHandIn, changed: () => void) {
 		this.#surfaces = surfaces;
@@ -24,7 +47,7 @@ export class ThreadPreview {
 		this.#changed = changed;
 		this.key = previewKey(handIn);
 		this.stage = new SurfaceDoorStage(this.#abort.signal, {
-			onRetry: () => void this.#show(),
+			onRetry: () => this.again(),
 			isPassUsable: (previewId, pass) => !this.#used.has(`${previewId}:${pass}`),
 			onPassSent: (previewId, pass) => this.#used.add(`${previewId}:${pass}`),
 			onNeedFreshPass: (previewId, stalePass) => this.#freshPass(previewId, stalePass),
@@ -37,26 +60,31 @@ export class ThreadPreview {
 	}
 
 	get shown(): SurfacePreviewFrameState | undefined {
-		const { frame } = this;
-		return frame?.status === "ready" && frame.toggledChangeIds.includes(this.#handIn.changeId ?? "")
-			? frame
-			: undefined;
+		return this.frame?.status === "ready" ? this.frame : undefined;
 	}
 
 	get shownHead(): string | null | undefined {
 		return this.shown ? this.#head : undefined;
 	}
 
+	get building(): boolean {
+		return !this.failed && (this.frame === undefined || BUILDING.has(this.frame.status));
+	}
+
 	again(): void {
+		this.frame = undefined;
+		this.#changed();
 		void this.#show();
 	}
 
-	get others(): number {
-		return Math.max(0, (this.shown?.toggledChangeIds.length ?? 1) - 1);
-	}
-
-	get building(): boolean {
-		return !this.failed && (this.frame === undefined || BUILDING.has(this.frame.status));
+	mainIs(head: string | null | undefined): boolean {
+		if (!head || head === this.#toldMain) return false;
+		const first = this.#toldMain === undefined;
+		this.#toldMain = head;
+		if (first || !this.#main || head === this.#main) return false;
+		this.frame = undefined;
+		void this.#show();
+		return true;
 	}
 
 	dispose(): void {
@@ -77,43 +105,107 @@ export class ThreadPreview {
 		}
 	}
 
+	#isThis(frame: SurfacePreviewFrameState): boolean {
+		return frame.toggledChangeIds.length === 1 && frame.toggledChangeIds[0] === this.#handIn.changeId;
+	}
+
 	async #show(): Promise<void> {
 		const { changeId, thing } = this.#handIn;
 		if (!changeId) return;
 		const { signal } = this.#abort;
+		const asked = ++this.#asked;
+		clearTimeout(this.#timer);
 		this.failed = false;
+		const leave = await takeTurn(this.#surfaces, thing.surfaceId);
 		try {
-			const state = await this.#surfaces.setPreviewSelection(
-				thing.surfaceId,
-				{ toggledChangeIds: [changeId] },
-				signal,
+			if (signal.aborted || asked !== this.#asked) return;
+			try {
+				const { primary } = await this.#surfaces.setPreviewSelection(
+					thing.surfaceId,
+					{ toggledChangeIds: [changeId] },
+					signal,
+				);
+				this.frame = this.#isThis(primary) ? primary : undefined;
+				this.failed = !this.frame;
+			} catch {
+				if (signal.aborted) return;
+				this.failed = true;
+			}
+			const until = Date.now() + TURN_MS;
+			do await this.#look();
+			while (
+				this.frame?.status === "composing" &&
+				!signal.aborted &&
+				asked === this.#asked &&
+				Date.now() < until &&
+				(await this.#pause())
 			);
-			this.frame = state.primary;
-		} catch {
-			if (signal.aborted) return;
-			this.failed = true;
+		} finally {
+			leave();
 		}
-		await this.#look();
+		if (asked === this.#asked) this.#lookLater();
 	}
 
-	async #look(): Promise<void> {
-		const { thing, sessionId, changeId } = this.#handIn;
+	#pause(): Promise<boolean> {
+		return new Promise((resolve) => {
+			const timer = setTimeout(() => resolve(true), LOOK_AGAIN_MS);
+			this.#abort.signal.addEventListener(
+				"abort",
+				() => {
+					clearTimeout(timer);
+					resolve(false);
+				},
+				{ once: true },
+			);
+		});
+	}
+
+	#lookLater(): void {
+		clearTimeout(this.#timer);
+		if (this.#abort.signal.aborted || !this.frame || !BUILDING.has(this.frame.status)) return;
+		this.#timer = setTimeout(() => void this.#follow(), LOOK_AGAIN_MS);
+	}
+
+	async #follow(): Promise<void> {
+		if (await this.#look()) this.#lookLater();
+		else if (!this.#abort.signal.aborted) void this.#show();
+	}
+
+	async #look(): Promise<boolean> {
+		const { thing } = this.#handIn;
 		const { signal } = this.#abort;
+		let mine = false;
 		try {
 			const workspace = await this.#surfaces.getSurfaceWorkspace(thing.surfaceId, signal);
-			this.frame = workspace.previewState.primary;
-			this.#head = workspace.activeSessions
-				.find((session) => session.id === sessionId)
-				?.changes.find((change) => change.id === changeId)?.headSha;
+			const { primary } = workspace.previewState;
+			mine = this.#isThis(primary);
+			if (mine) this.frame = primary;
+			if (mine) this.failed = false;
+			this.#read(workspace);
 		} catch {
-			if (signal.aborted) return;
+			if (signal.aborted) return false;
+			mine = true;
 			if (!this.frame) this.failed = true;
 		}
-		if (signal.aborted) return;
-		this.#changed();
-		clearTimeout(this.#timer);
-		if (this.frame && BUILDING.has(this.frame.status))
-			this.#timer = setTimeout(() => void this.#look(), LOOK_AGAIN_MS);
+		if (!signal.aborted) this.#changed();
+		return mine;
+	}
+
+	#read({ surface, activeSessions, recentHistory }: SurfaceWorkspace): void {
+		const { sessionId, changeId } = this.#handIn;
+		this.#main = surface.liveHeadSha;
+		this.#head = activeSessions
+			.find((session) => session.id === sessionId)
+			?.changes.find((change) => change.id === changeId)?.headSha;
+		this.along = [
+			...new Map(
+				[...activeSessions, ...recentHistory].flatMap((session) =>
+					session.changes
+						.filter((change) => change.status === "merged" && !change.publishedAt && change.id !== changeId)
+						.map((change) => [change.id, change.title] as const),
+				),
+			).values(),
+		];
 	}
 }
 

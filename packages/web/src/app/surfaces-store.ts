@@ -563,6 +563,27 @@ export function isRunningSession(session: Pick<SurfaceSession, "state">): boolea
 	return RUNNING_SURFACE_SESSION_STATES.has(session.state);
 }
 
+export type ApprovalBlock = NonNullable<SurfaceSession["approvalBlock"]> | "own_page";
+
+export function approvalBlockOf(
+	session: Pick<SurfaceSession, "approvalBlock" | "originKind">,
+): ApprovalBlock | undefined {
+	return session.originKind === "thread" ? "own_page" : (session.approvalBlock ?? undefined);
+}
+
+export function approvalBlockWords(block: ApprovalBlock): string {
+	switch (block) {
+		case "own_page":
+			return t("Say yes to it on its agent's page, where you see what it is.");
+		case "mission":
+			return t("Related changes are reviewed together in the Co-Founder chat.");
+		case "cannot_open":
+			return t("Nobody has been able to open this, so nobody can say yes to it yet.");
+		default:
+			return t("These changes must pass checks before approval.");
+	}
+}
+
 export function isVerifyingSession(session: SurfaceSession): boolean {
 	return session.state === "needs_input" && !session.question && session.approvalBlock === "verification";
 }
@@ -5438,14 +5459,10 @@ export class SurfacesStore {
 	}
 
 	#approvalBlocked(sessionId: string): boolean {
-		const block = this.session(sessionId)?.approvalBlock;
+		const session = this.session(sessionId);
+		const block = session && approvalBlockOf(session);
 		if (!block) return false;
-		this.store.set({
-			error:
-				block === "mission"
-					? t("Related changes are reviewed together in the Co-Founder chat.")
-					: t("These changes must pass checks before approval."),
-		});
+		this.store.set({ error: approvalBlockWords(block) });
 		return true;
 	}
 
@@ -7418,8 +7435,11 @@ export class SurfacesStore {
 		});
 	}
 
-	layerApprovalBlock(surfaceId: string): SurfaceSession["approvalBlock"] {
-		return this.layers(surfaceId).find(({ on, session }) => on && session.approvalBlock)?.session.approvalBlock;
+	layerApprovalBlock(surfaceId: string): ApprovalBlock | undefined {
+		return this.layers(surfaceId)
+			.filter(({ on }) => on)
+			.map(({ session }) => approvalBlockOf(session))
+			.find(Boolean);
 	}
 
 	layerSelection(surfaceId: string) {

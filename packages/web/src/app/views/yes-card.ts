@@ -290,6 +290,8 @@ export class YesCard {
 			behind,
 			stillOpen,
 			hold,
+			along,
+			cannotOpen,
 			seeNewer,
 		} = ask;
 		const busy = ask.busy || seeNewer !== undefined;
@@ -313,6 +315,8 @@ export class YesCard {
 			behind,
 			stillOpen,
 			hold,
+			along,
+			cannotOpen,
 			changes,
 		];
 		this.#draw(this.#rest, [...key, Boolean(ask.askForChange), Boolean(seeNewer), ask.newer], () => [
@@ -342,6 +346,8 @@ export class YesCard {
 					)
 				: null,
 			behind && !receipt ? h("p", { class: "thread-yes-may" }, behind) : null,
+			along && !receipt ? h("p", { class: "thread-yes-may" }, along) : null,
+			cannotOpen && !receipt ? h("p", { class: "thread-yes-note", role: "status" }, cannotOpen.says) : null,
 			tried
 				? h(
 						"div",
@@ -393,6 +399,16 @@ export class YesCard {
 				"button",
 				{ type: "button", class: "btn", disabled: busy, "data-opens": what, onclick: () => this.#write(what) },
 				label,
+			);
+		if (ask.cannotOpen)
+			return h(
+				"div",
+				{ class: "thread-yes-acts" },
+				ask.cannotOpen.again
+					? surePress({ ...ask.cannotOpen.again, busy: ask.cannotOpen.again.busy || busy })
+					: null,
+				ask.askForChange ? opens("change", t("Ask for a change")) : null,
+				opens("no", t("No")),
 			);
 		if (asked)
 			return h(
