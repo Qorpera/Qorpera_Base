@@ -1179,7 +1179,7 @@ export class SurfaceSitePanel {
 		const shown = this.#shownTogether(surface);
 		const previewReady = this.#host.previewReady(surface.id);
 		const issue = (on > 0 || pending) && !previewReady ? store.layerPreviewIssue(surface.id) : undefined;
-		const buildsOn = issue ? this.#buildsOn(surface) : "";
+		const buildsOn = issue ? store.buildsOnLine(surface.id) : "";
 		const review =
 			pending && !this.#armed
 				? h(
@@ -1391,16 +1391,6 @@ export class SurfaceSitePanel {
 				asking ? t("Starting…") : t("Combine them"),
 			),
 		);
-	}
-
-	#buildsOn(surface: SurfaceSummary): string {
-		const missing = this.#host.store.switchedOffBases(surface.id);
-		if (!missing.length) return "";
-		return t("It builds on another change. Switch on {titles} too.", {
-			titles: new Intl.ListFormat(presentationLocale(), { type: "conjunction" }).format(
-				missing.map((session) => `“${session.title || session.prompt}”`),
-			),
-		});
 	}
 
 	#heldBack(surface: SurfaceSummary): string {

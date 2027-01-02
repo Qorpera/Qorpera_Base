@@ -1792,7 +1792,7 @@ export class SurfaceView {
 			const label = !version
 				? t("Preview")
 				: issue === "failed"
-					? t("Preview unavailable. Try again.")
+					? store.buildsOnLine(surface.id) || t("Preview unavailable. Try again.")
 					: issue === "conflicted"
 						? t("Needs a fix")
 						: !this.#layerPreviewReady(surface.id) || !version.session.changes.some(isOpenChange)

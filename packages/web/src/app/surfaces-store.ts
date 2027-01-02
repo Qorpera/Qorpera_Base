@@ -55,7 +55,7 @@ import {
 } from "@qorpera/contracts";
 import { holdsClaudeKey } from "../cloud/claude-key-text.ts";
 import { claudeKeyInText } from "../cloud/client.ts";
-import { phrase, t } from "../ui/preferences.ts";
+import { phrase, presentationLocale, t } from "../ui/preferences.ts";
 import { type SurfaceFigureId, surfaceFigureIcon } from "../ui/surface-figure.ts";
 import { deepEqual } from "./deep-equal.ts";
 import { Store } from "./state.ts";
@@ -7416,6 +7416,33 @@ export class SurfacesStore {
 		return [...off];
 	}
 
+	buildsOnLine(surfaceId: string): string {
+		const workspace = this.workspace(surfaceId);
+		const bases = this.switchedOffBases(surfaceId);
+		if (!workspace || !bases.length) return "";
+		const by = { on: new Set<string>(), pick: new Set<string>(), wait: new Set<string>(), fix: new Set<string>() };
+		for (const base of bases) {
+			const set = openExplorations(workspace).find((item) => item.variantSessionIds.includes(base.id));
+			const title = `“${set?.title || base.title || base.prompt}”`;
+			if (isLayerReady(base)) by.on.add(title);
+			else if (isLayerUpdating(base)) by.wait.add(title);
+			else if (set || hasOptions(base)) by.pick.add(title);
+			else by.fix.add(title);
+		}
+		const names = (titles: ReadonlySet<string>) => ({
+			titles: new Intl.ListFormat(presentationLocale(), { type: "conjunction" }).format(titles),
+		});
+		return [
+			t("It builds on another change."),
+			by.on.size ? t("Switch on {titles} too.", names(by.on)) : "",
+			by.pick.size ? t("Pick a version of {titles} first.", names(by.pick)) : "",
+			by.wait.size ? t("It can be seen once {titles} is finished.", names(by.wait)) : "",
+			by.fix.size ? t("{titles} has to be fixed first.", names(by.fix)) : "",
+		]
+			.filter(Boolean)
+			.join(" ");
+	}
+
 	isShownBeingBuilt(surfaceId: string): boolean {
 		return (
 			this.shownPreviewChangeCount(surfaceId) > 0 &&
@@ -7425,9 +7452,9 @@ export class SurfacesStore {
 	}
 
 	layerPreviewIssue(surfaceId: string): "failed" | "conflicted" | "changed" | undefined {
+		if (this.switchedOffBases(surfaceId).length) return "failed";
 		if (this.isPreviewSyncing(surfaceId)) return undefined;
 		if (this.layerFrameReady(surfaceId)) return this.#websiteHeadChanged(surfaceId) ? "changed" : undefined;
-		if (this.switchedOffBases(surfaceId).length) return "failed";
 		const state = this.workspace(surfaceId)?.previewState;
 		const primary = state?.primary.status === "live_baseline" && state.website ? state.website.frame : state?.primary;
 		if (primary?.status === "conflicted" || primary?.conflictReport) return "conflicted";
