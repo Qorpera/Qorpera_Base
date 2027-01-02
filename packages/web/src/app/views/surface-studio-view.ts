@@ -1444,7 +1444,7 @@ export class SurfaceStudioView {
 							class: "btn btn-small",
 							"data-act": "studio-retry-preview",
 						},
-						t("Retry"),
+						reason ? t("Combine them") : t("Retry"),
 					),
 				),
 			);

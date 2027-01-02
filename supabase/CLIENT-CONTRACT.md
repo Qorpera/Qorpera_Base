@@ -1296,10 +1296,15 @@ Off until a release declares `claudeKeys` beside `claudeEngine`. A key is a Clau
   the key, so show the cost first. One for the whole company that an agent made on a key arrives with its `claude` part
   (`kind: 'api_key'`) and off: the owner's switch starts it there, so show the cost then too, and a colleague's is refused.
   Any other one for the whole company goes to the key with `qorpera_set_automation_login`. Anybody else's switch, and aiming one at an Interface later, leaves it off the key.
-- Overlapping changes made on a key are not combined by themselves. The repair answers `failed` with `errorDetail` "These
-  changes were made on a member's own Claude account. Combine them yourself to go on.", and their sessions get the line
-  "These changes overlap and were made on a member's own Claude account, so nothing combines them by itself. Combine them
-  yourself to go on." A press (`p_retry`) by an editor combines them on the presser's own login.
+- Work that puts together what two or more sessions have made starts only when a person presses for it, and that person
+  pays (20261001547000). A yes to that work counts as the press, and what was pressed for goes on when the app moves.
+  Until then `qorpera_ensure_surface_reconciliation` and a preview of the changes answer `failed` with `errorDetail`
+  "These changes overlap. Combine them to go on." and start nothing, whoever made them. The press is `p_retry` by an editor.
+- A change that no longer fits by itself is fitted without a press. It is not where it builds on another waiting change that
+  the selection leaves out (show the two together), nor where it was made on a key: then the repair answers `failed` with
+  "These changes were made on a member's own Claude account. Combine them yourself to go on.", and the session gets the
+  line "These changes overlap and were made on a member's own Claude account, so nothing combines them by itself. Combine
+  them yourself to go on." A press fits it on the presser's own login.
 - A key works in a conversation another login pays for only when the member chose a Claude model for coding. Say so where
   that model is chosen.
 - `qorpera_set_claude_key_cap(p_login_id, p_monthly_cap_cents, p_no_limit)` (20260930997000) sets the owner's monthly

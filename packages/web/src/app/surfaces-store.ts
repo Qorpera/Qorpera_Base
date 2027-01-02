@@ -924,6 +924,12 @@ export function isLayerReady(session: SurfaceSession): boolean {
 	);
 }
 
+function optionTitles(session: SurfaceSession): string[] {
+	return [...getSessionOptionGroups(session.changes).values()]
+		.filter((options) => options.length >= 2)
+		.flatMap(([first]) => (first?.optionGroupTitle ? [first.optionGroupTitle] : []));
+}
+
 type BaseNeeds = "on" | "pick" | "answer" | "wait" | "fix" | "unknown";
 
 function baseNeeds(
@@ -7211,16 +7217,6 @@ export class SurfacesStore {
 				const info = this.#previewSelectionInfo(surfaceId);
 				this.#lastPreviewSyncKey.set(surfaceId, info.selectionKey);
 				const currentWorkspace = this.workspace(surfaceId);
-				if (
-					currentWorkspace?.surface.sourceKind === "code_repo" &&
-					info.selection.explorationSessionId === null &&
-					info.selection.toggledChangeIds.length > 0
-				) {
-					const lineageTarget = this.lineageReconciliationTarget(surfaceId, info.selection.toggledChangeIds);
-					if (lineageTarget?.kind === "chain" && !this.reconciliationFor(surfaceId, lineageTarget.changeIds)) {
-						void this.ensureReconciliation(surfaceId, lineageTarget.changeIds, lineageTarget.conflictPaths);
-					}
-				}
 				try {
 					const previewState = await client.setPreviewSelection(
 						surfaceId,
@@ -7449,7 +7445,10 @@ export class SurfacesStore {
 		};
 		for (const base of bases) {
 			const set = openExplorations(workspace).find((item) => item.variantSessionIds.includes(base.id));
-			by[baseNeeds(base, set, workspace)].add(`“${set?.title || base.title || base.prompt}”`);
+			const needs = baseNeeds(base, set, workspace);
+			const groups = needs === "pick" && !set ? optionTitles(base) : [];
+			for (const title of groups.length ? groups : [set?.title || base.title || base.prompt])
+				by[needs].add(`“${title}”`);
 		}
 		const names = (titles: ReadonlySet<string>) => ({
 			titles: new Intl.ListFormat(presentationLocale(), { type: "conjunction" }).format(titles),

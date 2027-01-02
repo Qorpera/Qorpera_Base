@@ -1,5 +1,25 @@
 set local lock_timeout = '3s';
 
+-- WHY: a change that shares a file with a waiting one it was built on cannot be put on main without it. That says nothing about main, and no agent should fit it in because somebody looks.
+create function public.qorpera_surface_switched_off_bases(p_surface_id uuid, p_change_ids uuid[])
+returns uuid[] language sql stable security definer set search_path = '' as $$
+	with recursive open_change as (
+		select change.id, change.session_id, change.depends_on_change_ids as needs,
+			coalesce(change.depends_on_change_ids, '{}'::uuid[]) || coalesce(change.preview_base_change_ids, '{}'::uuid[]) as bases,
+			public.qorpera_surface_normalize_paths(surface.folder_root, change.affected_paths) as paths
+		from public.qorpera_surface_changes as change join public.qorpera_surfaces as surface on surface.id = change.surface_id
+		where change.surface_id = p_surface_id and change.status in ('staged', 'conflicted')
+	), below(top, id) as (
+		select shown.id, base.id from open_change as shown cross join lateral unnest(shown.bases) as base(id) where shown.id = any(p_change_ids)
+		union
+		select below.top, base.id from below join open_change as lower on lower.id = below.id cross join lateral unnest(lower.bases) as base(id)
+	)
+	select coalesce(array_agg(distinct base.id), '{}'::uuid[])
+	from below join open_change as top on top.id = below.top join open_change as base on base.id = below.id
+	where not base.id = any(p_change_ids) and base.session_id <> top.session_id
+		and (base.id = any(top.needs) or coalesce(cardinality(top.paths), 0) = 0 or coalesce(cardinality(base.paths), 0) = 0 or top.paths && base.paths)
+$$;
+
 create or replace function public.qorpera_surface_enqueue_speculative_preview(p_surface_id uuid, p_session_id uuid, p_change_id uuid)
 returns void language plpgsql security definer set search_path = '' as $$
 declare
@@ -7,6 +27,7 @@ declare
 	v_session public.qorpera_surface_sessions%rowtype;
 	v_change public.qorpera_surface_changes%rowtype;
 	v_ids uuid[] := '{}';
+	v_bases uuid[];
 	v_preview public.qorpera_surface_previews%rowtype;
 begin
 	select * into v_surface from public.qorpera_surfaces where id = p_surface_id;
@@ -23,7 +44,7 @@ begin
 	where id = p_change_id and surface_id = p_surface_id and session_id = p_session_id;
 	if v_change.id is null or v_change.kind <> 'git_range' or v_change.status <> 'staged' then return; end if;
 	if v_session.exploration_id is null then
-		select coalesce(array_agg(own.id order by own.created_at, own.seq, own.id), '{}'::uuid[]) into v_ids
+		select coalesce(array_agg(own.id), '{}'::uuid[]) into v_ids
 		from (
 			select change.*, row_number() over (partition by change.option_group_key order by change.seq, change.id) as place
 			from public.qorpera_surface_changes as change
@@ -31,6 +52,13 @@ begin
 		) as own
 		where own.option_group_key is null or own.place = 1;
 		if v_change.option_group_key is not null and not v_change.id = any(v_ids) then return; end if;
+		loop
+			v_bases := public.qorpera_surface_switched_off_bases(p_surface_id, v_ids);
+			exit when cardinality(v_bases) = 0;
+			v_ids := v_ids || v_bases;
+		end loop;
+		select array_agg(change.id order by change.created_at, change.seq, change.id) into v_ids
+		from public.qorpera_surface_changes as change where change.id = any(v_ids);
 	end if;
 	v_preview := public.qorpera_surface_upsert_preview(v_surface, v_surface.live_head_sha, v_ids,
 		case when v_session.exploration_id is not null then p_session_id end);
@@ -41,50 +69,66 @@ begin
 end $$;
 drop function public.qorpera_surface_change_misfits(public.qorpera_surface_changes, text);
 
--- WHY: combining the work of several sessions costs somebody's plan, and a member who only looks at them together has not asked for it. So it is held like one nobody pays for, until somebody presses.
-create function public.qorpera_surface_hold_unasked_repair(p_preview public.qorpera_surface_previews, p_paths text[])
-returns boolean language plpgsql security definer set search_path = '' as $$
-declare v_surface public.qorpera_surfaces%rowtype; v_key jsonb;
+create function public.qorpera_surface_hold_unasked_repair(p_surface_id uuid, p_change_ids uuid[], p_conflict_paths text[])
+returns public.qorpera_surface_reconciliations language plpgsql security definer set search_path = '' as $$
+declare v_held public.qorpera_surface_reconciliations%rowtype := public.qorpera_surface_hold_unpaid_repair(p_surface_id, p_change_ids, p_conflict_paths);
 begin
-	if cardinality(public.qorpera_surface_preview_authors(p_preview)) < 2 then return false; end if;
-	select * into v_surface from public.qorpera_surfaces where id = p_preview.surface_id;
-	v_key := public.qorpera_surface_reconciliation_key(v_surface, p_preview.selected_change_ids);
-	if v_key is null then return true; end if;
-	if exists (select 1 from public.qorpera_surface_reconciliations as asked where asked.surface_id = p_preview.surface_id
-		and (asked.status in ('queued', 'running') and asked.selected_change_ids @> p_preview.selected_change_ids and asked.selected_change_ids <@ p_preview.selected_change_ids
-			or asked.status = 'ready' and asked.composition_key = v_key ->> 'compositionKey' and asked.expires_at > clock_timestamp())) then
-		return false;
-	end if;
-	if not exists (select 1 from public.qorpera_surface_reconciliations as failed where failed.surface_id = p_preview.surface_id
-		and failed.composition_key = v_key ->> 'compositionKey' and failed.expires_at > clock_timestamp()) then
-		perform public.qorpera_surface_hold_unpaid_repair(p_preview.surface_id, p_preview.selected_change_ids, p_paths);
-		update public.qorpera_surface_reconciliations set error_detail = 'These changes overlap. Combine them to go on.'
-		where surface_id = p_preview.surface_id and composition_key = v_key ->> 'compositionKey' and status = 'failed';
-	end if;
-	return true;
+	update public.qorpera_surface_reconciliations set error_detail = 'These changes overlap. Combine them to go on.'
+	where id = v_held.id and status = 'failed' returning * into v_held;
+	return v_held;
 end $$;
-revoke all on function public.qorpera_surface_hold_unasked_repair(public.qorpera_surface_previews, text[])
+revoke all on function public.qorpera_surface_hold_unasked_repair(uuid, uuid[], text[]), public.qorpera_surface_switched_off_bases(uuid, uuid[])
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 
 do $do$
 declare
-	v_function constant regprocedure := 'public.qorpera_surface_complete_preview(uuid,text,text,uuid,jsonb,text,uuid)'::regprocedure;
-	v_edits constant text[][] := array[
-		array[$old$	v_refused boolean := false;
-$old$, $new$	v_refused boolean := false;
-	v_unasked boolean;
-$new$],
-		array[$old$		begin
-			v_rec := public.qorpera_surface_enqueue_silent_reconciliation($old$, $new$		v_unasked := public.qorpera_surface_hold_unasked_repair(v_row, v_conflict_paths);
-		begin
-			if v_unasked then raise exception 'These changes overlap. Combine them to go on.' using errcode = 'QSR02'; end if;
-			v_rec := public.qorpera_surface_enqueue_silent_reconciliation($new$]];
-	v_definition text := pg_catalog.pg_get_functiondef(v_function);
+	v_edit record;
+	v_definition text;
 begin
-	for v_i in 1 .. array_length(v_edits, 1) loop
-		if length(v_definition) - length(replace(v_definition, v_edits[v_i][1], '')) <> length(v_edits[v_i][1]) then
-			raise exception '20261001547000: % has changed', v_function; end if;
-		v_definition := replace(v_definition, v_edits[v_i][1], v_edits[v_i][2]);
+	for v_edit in select * from (values
+		-- WHY: the one way into combining, so the rule stands here and not at each of its callers: what puts together the work of two or more sessions starts only when a person presses for it or has said yes to it.
+		('public.qorpera_surface_enqueue_silent_reconciliation(uuid,uuid[],text[],uuid,boolean,boolean,boolean,uuid)'::regprocedure,
+			$old$	if v_follows.claude_binding_id is not null then
+$old$,
+			$new$	if not v_in_person and not v_auto_approve and not coalesce((v_follows.origin_ref ->> 'inPerson')::boolean, false)
+		and not exists (select 1 from public.qorpera_surface_reconciliations as asked where asked.session_id = v_follows.id and asked.auto_approve_after) then
+		if (select count(distinct change.session_id) from public.qorpera_surface_changes as change where change.id = any(v_ordered_ids)) > 1 then
+			raise exception 'These changes overlap. Combine them to go on.' using errcode = 'QSR02';
+		elsif v_surface.source_kind = 'code_repo' and cardinality(public.qorpera_surface_switched_off_bases(p_surface_id, v_ordered_ids)) > 0 then
+			raise exception 'It builds on another change that waits. Look at them together.' using errcode = 'QSR03';
+		end if;
+	end if;
+	if v_follows.claude_binding_id is not null then
+$new$),
+		('public.qorpera_surface_complete_preview(uuid,text,text,uuid,jsonb,text,uuid)'::regprocedure,
+			$old$			if sqlstate = 'QSR01' then
+				v_refused := true;$old$,
+			$new$			if sqlstate = 'QSR02' then
+				begin
+					perform public.qorpera_surface_hold_unasked_repair(v_row.surface_id, v_row.selected_change_ids, v_conflict_paths);
+				exception when others then
+					null;
+				end;
+			elsif sqlstate = 'QSR01' then
+				v_refused := true;$new$),
+		('public.qorpera_ensure_surface_reconciliation(uuid,uuid[],text[],boolean)'::regprocedure,
+			$old$	exception when sqlstate 'QSR01' then$old$,
+			$new$	exception when sqlstate 'QSR02' then
+		v_rec := public.qorpera_surface_hold_unasked_repair(p_surface_id, p_change_ids, p_conflict_paths);
+	when sqlstate 'QSR01' then$new$),
+		('public.qorpera_surface_note_clash(uuid,uuid,text,text[])'::regprocedure,
+			$old$begin
+$old$,
+			$new$begin
+	if p_other_id is null and exists (select 1 from public.qorpera_surface_changes as change
+		where change.id = p_change_id and cardinality(public.qorpera_surface_switched_off_bases(change.surface_id, array[change.id])) > 0) then
+		return;
+	end if;
+$new$)
+	) as edit(function, before, after) loop
+		v_definition := pg_catalog.pg_get_functiondef(v_edit.function);
+		if length(v_definition) - length(replace(v_definition, v_edit.before, '')) <> length(v_edit.before) then
+			raise exception '20261001547000: % has changed', v_edit.function; end if;
+		execute replace(v_definition, v_edit.before, v_edit.after);
 	end loop;
-	execute v_definition;
 end $do$;

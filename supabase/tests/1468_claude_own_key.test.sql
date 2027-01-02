@@ -738,14 +738,12 @@ begin
 		from public.qorpera_surface_changes as change join public.qorpera_surface_sessions as session on session.id = change.session_id
 		where change.id = any(v_changes)), 'K6: two changes on the key');
 	v := pg_temp.key_look(v_dana, v_changes, false);
-	perform pg_temp.base_assert(v ->> 'status' = 'failed' and v ->> 'errorDetail' = 'These changes were made on a member''s own Claude account. '
-		|| 'Combine them yourself to go on.' and not exists (select 1 from public.qorpera_surface_sessions where is_internal),
+	perform pg_temp.base_assert(v ->> 'status' = 'failed' and v ->> 'errorDetail' = 'These changes overlap. Combine them to go on.' and not exists (select 1 from public.qorpera_surface_sessions where is_internal),
 		'K6: a colleague''s look starts no work on it: ' || v::text);
-	select body into v_note from public.qorpera_surface_session_messages where author_kind = 'system' and session_id in
-		(select session_id from public.qorpera_surface_changes where id = any(v_changes)) order by created_at desc, id desc limit 1;
-	perform pg_temp.base_assert(v_note like 'These changes overlap and were made on a member''s own Claude account%', 'K6: and says so: ' || v_note);
 	perform pg_temp.base_assert(pg_temp.clp_state(format('select public.qorpera_surface_enqueue_silent_reconciliation(%L, %L::uuid[],
-		array[''src/a.ts''], null, false, true, false)', pg_temp.cis('shop'), v_changes)) = 'QSR01', 'K6: nor does the platform by itself');
+		array[''src/a.ts''], null, false, true, false)', pg_temp.cis('shop'), v_changes)) = 'QSR02', 'K6: nor does the platform by itself');
+	perform pg_temp.base_assert(pg_temp.clp_state(format('select public.qorpera_surface_enqueue_silent_reconciliation(%L, %L::uuid[],
+		array[''src/a.ts''], null, false, true, false)', pg_temp.cis('shop'), v_changes[1:1])) = 'QSR01', 'K6: nor one change on the key by itself');
 	begin
 		perform pg_temp.key_look(v_owner, v_changes, true);
 		perform pg_temp.base_assert((select public.qorpera_binding_claude_key(claude_binding_id) = v_key from public.qorpera_surface_sessions
@@ -754,9 +752,9 @@ begin
 	exception when raise_exception then if sqlerrm <> 'key-undo' then raise; end if;
 	end;
 	v_plan := array[pg_temp.key_change(pg_temp.cis_start(v_dana, 'Three'), 'Three', '4'), pg_temp.key_change(pg_temp.cis_start(v_dana, 'Four'), 'Four', '5')];
-	perform pg_temp.key_look(v_owner, v_plan, false);
+	perform pg_temp.key_look(v_dana, v_plan, true);
 	perform pg_temp.base_assert((select pg_temp.cis_paid(claude_binding_id) from public.qorpera_surface_sessions where is_internal),
-		'K6: changes on a plan are combined as before');
+		'K6: changes on a plan are combined when their owner asks');
 
 	v_auto := (pg_temp.cis_member(v_dana, format('select public.qorpera_create_surface_automation(%L, ''Aimed'', ''Check it'',
 		p_target_surface_slug => ''shop'')', pg_temp.clp_company())) ->> 'id')::uuid;

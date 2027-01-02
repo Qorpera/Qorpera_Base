@@ -299,6 +299,15 @@ begin
 	perform pg_temp.ssr_as(v_owner);
 	set local role authenticated;
 	v_rec1 := public.qorpera_ensure_surface_reconciliation(v_folder_surface_id, array[v_fc2, v_fc1], array['identity/guide.md'], false);
+	reset role;
+	perform pg_temp.ssr_assert(
+		v_rec1 ->> 'status' = 'failed' and v_rec1 ->> 'errorDetail' = 'These changes overlap. Combine them to go on.'
+		and not exists (select 1 from public.qorpera_surface_sessions where surface_id = v_folder_surface_id and is_internal),
+		'looking at two documents'' changes that overlap starts nothing'
+	);
+	perform pg_temp.ssr_as(v_owner);
+	set local role authenticated;
+	v_rec1 := public.qorpera_ensure_surface_reconciliation(v_folder_surface_id, array[v_fc2, v_fc1], array['identity/guide.md'], true);
 	v_rec2 := public.qorpera_ensure_surface_reconciliation(v_folder_surface_id, array[v_fc1, v_fc2], array['identity/guide.md'], false);
 	v_ws := public.qorpera_get_surface_workspace(v_folder_surface_id);
 	reset role;

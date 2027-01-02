@@ -1168,6 +1168,13 @@ describe("reviewing website proposals", () => {
 					done();
 				});
 
+				it("names what there is to pick by its own title", async () => {
+					const titled = versions.map((item) => ({ ...item, optionGroupTitle: "Color scheme" }));
+					const { text, done } = await stacked(["src/b.ts"], {}, HERO_CHANGE, { changes: titled });
+					expect(text(".surface-site-publish-idle")).toBe(`${builds}Pick a version of “Color scheme” first.`);
+					done();
+				});
+
 				const set: readonly (readonly [string, readonly SurfaceSession["state"][], string])[] = [
 					["finished", ["ready", "ready", "ready"], "Pick a version of “Homepage” first."],
 					["failed beside finished ones", ["ready", "failed", "ready"], "Pick a version of “Homepage” first."],
@@ -1253,6 +1260,42 @@ describe("reviewing website proposals", () => {
 				expect(text(".surface-proposal")).toContain(line);
 				expect(view.el.querySelector(".surface-trial-label")?.textContent).toBe(line);
 				expect(view.el.querySelector('[data-key="retry-version"]')).toBeNull();
+				done();
+			});
+
+			it("does not say that it is being built while the page's own copy is", async () => {
+				const { store, client, press, text, done } = await stacked(["src/b.ts"]);
+				await press(`layer:${SUMMIT}`);
+				const site = websitePreview();
+				vi.mocked(client.setPreviewSelection).mockResolvedValueOnce({
+					...readyPreview([]),
+					website: { ...site, frame: { ...site.frame!, status: "building", previewId: null } },
+				});
+				await press(`layer:${SUMMIT}`);
+				expect([store.isShownBeingBuilt(SURFACE), text(".surface-site-waits")]).toEqual([false, "2 wait"]);
+				done();
+			});
+
+			it("starts nothing where three that build on each other are switched on", async () => {
+				const row = [HERO, SUMMIT, BADGES].map((id, index) =>
+					session([], {
+						id,
+						title: `Number ${index + 1}`,
+						changes: [
+							change(`row-${index}`, 1, "staged", {
+								sessionId: id,
+								affectedPaths: ["src/a.ts"],
+								...(index ? { previewBaseChangeIds: ["row-0"] } : {}),
+							}),
+						],
+						openChangeCount: 1,
+					}),
+				);
+				const { client, press, done } = await sitePanel({ sessions: row, off: true });
+				client.ensureSurfaceReconciliation = vi.fn();
+				for (const id of [HERO, SUMMIT, BADGES]) await press(`layer:${id}`);
+				expect(vi.mocked(client.setPreviewSelection).mock.calls.at(-1)?.[1].toggledChangeIds).toHaveLength(3);
+				expect(client.ensureSurfaceReconciliation).not.toHaveBeenCalled();
 				done();
 			});
 

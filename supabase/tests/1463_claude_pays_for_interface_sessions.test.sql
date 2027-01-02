@@ -1538,10 +1538,8 @@ begin
 	foreach v_repair in array array[v_owner, v_dana, v_owner] loop
 		v := pg_temp.cis_member(v_repair, format('select public.qorpera_ensure_surface_reconciliation(%L, %L::uuid[], array[''src/a.ts''], false)',
 			pg_temp.cis('shop'), array[v_one, v_two]));
-		perform pg_temp.base_assert(v ->> 'status' = 'failed' and v ->> 'errorDetail' like 'These changes are paid for by different accounts%'
-			and v ->> 'id' is not null and not exists (select 1 from public.qorpera_surface_sessions where is_internal)
-			and (select count(*) from public.qorpera_surface_session_messages where session_id = v_mine
-				and body like 'These changes overlap%') = 1, '15: looking starts no repair of both either: ' || v::text);
+		perform pg_temp.base_assert(v ->> 'status' = 'failed' and v ->> 'errorDetail' = 'These changes overlap. Combine them to go on.'
+			and v ->> 'id' is not null and not exists (select 1 from public.qorpera_surface_sessions where is_internal), '15: looking starts no repair of both either: ' || v::text);
 	end loop;
 	v := pg_temp.cis_member(v_owner, format('select public.qorpera_get_surface_workspace(%L)', pg_temp.cis('shop')));
 	perform pg_temp.base_assert(v #>> '{reconciliations,0,status}' = 'failed', '15: and everyone reads the same');
@@ -1549,11 +1547,9 @@ begin
 		v_three := pg_temp.cis_change(pg_temp.cis_start(v_dana, 'Menu'), 'Menu', '5', 'src/a.ts', true);
 		v := pg_temp.cis_member(v_owner, format('select public.qorpera_ensure_surface_reconciliation(%L, %L::uuid[], array[''src/a.ts''], false)',
 			pg_temp.cis('shop'), array[v_one, v_three]));
-		select id into strict v_repair from public.qorpera_surface_sessions where is_internal;
-		perform pg_temp.base_assert(v ->> 'status' = 'queued' and pg_temp.cis_owner(v_repair) = v_dana
-			and (pg_temp.cis_session(v_repair)).created_by_user_id = v_dana and (pg_temp.cis_session(v_repair)).origin_kind = 'cofounder'
-			and not ((pg_temp.cis_session(v_repair)).origin_ref ->> 'inPerson')::boolean,
-			'15: a teammate who only looks counts as nobody, so the login repairs its own: ' || v::text);
+		perform pg_temp.base_assert(v ->> 'status' = 'failed' and v ->> 'errorDetail' = 'These changes overlap. Combine them to go on.'
+			and not exists (select 1 from public.qorpera_surface_sessions where is_internal),
+			'15: nor does a teammate who only looks start one of two sessions on one login: ' || v::text);
 		raise exception 'cis-undo';
 	exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
 	end;
