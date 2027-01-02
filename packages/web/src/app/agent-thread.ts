@@ -119,7 +119,7 @@ function besideWords({ beyond: { first, fromGitHub, apps, other } }: GoesLive): 
 		first ? t("The page has not been live before, so all of it goes live.") : "",
 		fromGitHub ? t("The page also follows GitHub. What has come from there since last time goes live too.") : "",
 		apps.length
-			? t("It shares its code with {titles}. What has come from there since last time goes live too.", {
+			? t("It shares its code with {titles}. What has come from there since last time can go live too.", {
 					titles: listed(apps),
 				})
 			: "",

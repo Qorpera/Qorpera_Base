@@ -3158,7 +3158,7 @@ describe("the list", () => {
 			[
 				"an app in the same code",
 				{ apps: ["The portal"] },
-				"It shares its code with The portal. What has come from there since last time goes live too.",
+				"It shares its code with The portal. What has come from there since last time can go live too.",
 			],
 			["anything else", { other: true }, "Something else has come into the code since last time. It goes live too."],
 			["nothing", {}, ""],
