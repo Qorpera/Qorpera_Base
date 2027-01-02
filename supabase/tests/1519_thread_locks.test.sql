@@ -242,6 +242,41 @@ begin
 	perform pg_temp.base_assert(v -> 'waited' = 'true' and v -> 'error' = 'null' and v #>> '{first,schema}' = 'qorpera.agent-mail/v1' and v #>> '{second,schema}' = 'qorpera.agent-mail-held/v1' and (select count(*) = 1 from public.qorpera_company_mail_outbox where 'known@example.com' = any (recipients_to) and subject <> 'Long ago'),
 		'8: of two threads that write to the same person at the same moment the second is told: ' || v::text);
 end $$;
+create function pg_temp.tl_waiting(p_thread_letter text) returns void language plpgsql as $$
+begin
+	perform set_config('session_replication_role', 'replica', true);
+	update public.qorpera_company_mail_outbox set status = p_thread_letter, attempt_count = 0, next_attempt_at = clock_timestamp() + interval '1 hour' where profile_id = pg_temp.clp_company() and 'known@example.com' = any (recipients_to) and subject <> 'Long ago';
+	perform set_config('session_replication_role', 'origin', true);
+end $$;
+do $$
+begin
+	update public.qorpera_fill_places_companies set letters_from = null where profile_id = pg_temp.clp_company();
+	perform set_config('session_replication_role', 'replica', true);
+	update public.qorpera_company_mail_outbox set status = 'sent' where profile_id = pg_temp.clp_company() and status <> 'sent';
+	insert into public.qorpera_company_mail_outbox(id, profile_id, environment_id, mailbox_id, run_id, call_id, staff_agent_id, from_name, recipients_to, subject, body, status, created_at, next_attempt_at, thread)
+	select extensions.gen_random_uuid(), mail.profile_id, mail.environment_id, mail.mailbox_id, extensions.gen_random_uuid(), 'call ordinary', mail.staff_agent_id, mail.from_name, array['ordinary@example.com'], 'Of another agent', 'Hello.', 'retrying', clock_timestamp(), clock_timestamp() + interval '1 hour', repeat('p', 43)
+	from public.qorpera_company_mail_outbox as mail where mail.subject = 'Long ago' and mail.profile_id = pg_temp.clp_company();
+end $$;
+select dblink_exec('tl_run', 'reset role');
+do $$
+declare v jsonb; v_changed uuid := pg_temp.tl_asked('s1', 'four@example.com');
+begin
+	v := pg_temp.tl_race('run', 'to_jsonb(public.qorpera_thread_letters_taken_back())', 'other', format('public.qorpera_send_letter_corrected(%L, %L, ''A time'', ''We come on Friday.'')', v_changed, extensions.gen_random_uuid()));
+	perform pg_temp.base_assert(v -> 'waited' = 'false' and v -> 'error' = 'null' and v -> 'first' = '0' and v #>> '{second,mailId}' is not null, '9: where no letter of a thread waits, a send does not wait for the minute''s look: ' || v::text);
+	perform pg_temp.tl_waiting('pending');
+end $$;
+do $$
+declare v jsonb; v_changed uuid := pg_temp.tl_asked('s2', 'five@example.com');
+begin
+	v := pg_temp.tl_race('other', format('public.qorpera_send_letter_corrected(%L, %L, ''A time'', ''We come on Saturday.'')', v_changed, extensions.gen_random_uuid()), 'run', 'to_jsonb(public.qorpera_thread_letters_taken_back())');
+	perform pg_temp.base_assert(v -> 'waited' = 'false' and v -> 'error' = 'null' and v -> 'second' = '0', '9: and the look waits for no send, but leaves the company to the next one: ' || v::text);
+end $$;
+select dblink_exec('tl_run', 'set role service_role');
+do $$
+begin
+	perform pg_temp.base_assert(public.qorpera_thread_letters_taken_back() = 1 and public.qorpera_thread_letters_taken_back() = 0, '9: which takes the letter back, once');
+	perform pg_temp.base_assert((select mail.status = 'retrying' from public.qorpera_company_mail_outbox as mail where mail.subject = 'Of another agent'), '9: and not what another agent sends');
+end $$;
 do $$
 begin
 	execute (select were from pg_temp.tl_mails_were);

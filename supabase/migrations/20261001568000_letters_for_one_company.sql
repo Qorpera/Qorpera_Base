@@ -27,13 +27,17 @@ comment on function public.qorpera_thread_letters_on(uuid) is
 	'Whether the threads of this company may write letters to people outside. Whether one can go out this moment is asked when it is sent (qorpera_agreement_mails_on).';
 
 -- WHY: whoever switches letters off wants none to go any more. What a member sends is theirs, also when they corrected a thread's letter.
+-- The minute's pass looks over every company, and every send of a company waits for its mail. So it takes that only where a thread's letter is really there, and leaves a busy company to the next pass.
 create function public.qorpera_thread_letters_taken_back(p_profile_id uuid default null)
 returns integer language plpgsql security definer set search_path = '' as $$
 declare v_now constant timestamptz := clock_timestamp(); v_profile uuid; v_mail public.qorpera_company_mail_outbox; v_thread uuid; v_count integer := 0;
 begin
-	for v_profile in select distinct mail.profile_id from public.qorpera_company_mail_outbox as mail join public.qorpera_fill_places_companies as company on company.profile_id = mail.profile_id
-		where mail.status in ('pending', 'retrying', 'delivering') and (p_profile_id is null or mail.profile_id = p_profile_id) and not public.qorpera_thread_letters_switched_on(mail.profile_id) order by 1 loop
-		perform pg_advisory_xact_lock(hashtextextended('qorpera-company-mail:' || v_profile::text, 0));
+	for v_profile in with waits as materialized (
+			select mail as itself from public.qorpera_company_mail_outbox as mail where mail.status in ('pending', 'retrying', 'delivering') and mail.member_user_id is null and (mail.status <> 'delivering' or mail.lease_expires_at <= v_now)
+				and (p_profile_id is null or mail.profile_id = p_profile_id) and exists (select 1 from public.qorpera_threads as thread where thread.profile_id = mail.profile_id)
+		) select distinct (waits.itself).profile_id from waits where not public.qorpera_thread_letters_switched_on((waits.itself).profile_id) and public.qorpera_letter_thread(waits.itself) is not null order by 1 loop
+		if p_profile_id is not null then perform pg_advisory_xact_lock(hashtextextended('qorpera-company-mail:' || v_profile::text, 0));
+		elsif not pg_try_advisory_xact_lock(hashtextextended('qorpera-company-mail:' || v_profile::text, 0)) then continue; end if;
 		for v_mail in select mail.* from public.qorpera_company_mail_outbox as mail where mail.profile_id = v_profile and mail.member_user_id is null
 			and (mail.status in ('pending', 'retrying') or mail.status = 'delivering' and mail.lease_expires_at <= v_now) order by mail.created_at, mail.id for update skip locked loop
 			v_thread := public.qorpera_letter_thread(v_mail);
@@ -90,7 +94,7 @@ declare
 			|| E'\tif jsonb_typeof(p_request) = ''object'' and public.qorpera_thread_worker((public.qorpera_run_worker(v_run.id)).id) then\n'],
 		array['public.qorpera_claim_company_mail(integer,uuid)', '1', E'\t\t\tand (mail.lease_expires_at is null or mail.lease_expires_at <= v_now)\n',
 			E'\t\t\tand (mail.lease_expires_at is null or mail.lease_expires_at <= v_now)\n'
-			|| E'\t\t\tand (mail.member_user_id is not null or public.qorpera_thread_letters_switched_on(mail.profile_id) or public.qorpera_letter_thread(mail) is null)\n'],
+			|| E'\t\t\tand (mail.member_user_id is not null or not exists (select 1 from public.qorpera_threads as thread where thread.profile_id = mail.profile_id) or public.qorpera_thread_letters_switched_on(mail.profile_id) or public.qorpera_letter_thread(mail) is null)\n'],
 		array['public.qorpera_thread_questions_pass(timestamptz)', '1', E'\t-- WHY: who pays for a thread may leave, or only read from then on.', E'\tperform public.qorpera_thread_letters_taken_back();\n\t-- WHY: who pays for a thread may leave, or only read from then on.'],
 		array['public.qorpera_read_letters(uuid,uuid,integer)', '1', '(sent.status <> ''cancelled'' or sent.attempt_count > 0 or correction.review_id is not null)',
 			'(sent.status <> ''cancelled'' or sent.attempt_count > 0 or correction.review_id is not null or sent.last_error = ''Letters were switched off'')'],
