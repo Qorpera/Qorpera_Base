@@ -1,25 +1,31 @@
-alter table public.qorpera_surface_changes add column yes_by_user_id uuid, add column yes_at timestamptz, add column taken_back_by_user_id uuid, add column taken_back_at timestamptz;
+alter table public.qorpera_surface_changes add column yes_by_user_id uuid, add column yes_at timestamptz, add column taken_back_by_user_id uuid, add column taken_back_at timestamptz, add column taken_back_version text;
 comment on column public.qorpera_surface_changes.yes_by_user_id is
 	'20261001570000: who said the newest yes to this change, and when, kept when somebody takes it back. Whether it was a person''s yes is for qorpera_change_has_a_yes to say.';
 
+comment on column public.qorpera_surface_changes.taken_back_version is
+	'20261001570000: the commit and its parent that were taken back. Only these come back with the yes they had when the undoing fails.';
+
 create function public.qorpera_surface_change_keeps_who()
 returns trigger language plpgsql security definer set search_path = '' as $$
-declare v_undo public.qorpera_surface_jobs%rowtype;
+declare v_undo public.qorpera_surface_jobs%rowtype; v_version constant text := concat_ws(' ', new.head_sha, new.parent_sha);
 begin
 	if old.status = 'discarded' and new.status <> 'discarded' then
 		new.refused_by_user_id := null; new.dropped_by_user_id := null; new.dropped_with := null;
 	end if;
 	if new.approved_by_user_id is not null and (old.approved_by_user_id is distinct from new.approved_by_user_id or new.status = 'merging' and old.status <> 'merging') then
 		new.yes_by_user_id := new.approved_by_user_id; new.yes_at := clock_timestamp();
-		new.taken_back_by_user_id := null; new.taken_back_at := null;
+		new.taken_back_by_user_id := null; new.taken_back_at := null; new.taken_back_version := null;
 	elsif old.status = 'merged' and new.status <> 'merged' then
 		select job.* into v_undo from public.qorpera_surface_jobs as job where job.surface_id = new.surface_id and job.kind = 'undo_change' and job.status in ('queued', 'running', 'completed')
 			and (job.payload ->> 'changeId' = new.id::text or job.payload -> 'changeIds' ? new.id::text) order by job.created_at desc, job.id limit 1;
 		new.taken_back_by_user_id := coalesce(v_undo.requested_by_user_id, auth.uid());
 		new.taken_back_at := coalesce(v_undo.created_at, clock_timestamp());
+		new.taken_back_version := v_version;
 	elsif new.status = 'merged' and old.status <> 'merged' and old.taken_back_at is not null then
+		-- WHY: a version made while the undoing ran is in nobody's code and has nobody's yes. It waits as it did, and the undoing can end all the same.
+		if old.taken_back_version is distinct from v_version then return old; end if;
 		new.approved_by_user_id := coalesce(new.approved_by_user_id, old.yes_by_user_id);
-		new.taken_back_by_user_id := null; new.taken_back_at := null;
+		new.taken_back_by_user_id := null; new.taken_back_at := null; new.taken_back_version := null;
 	end if;
 	return new;
 end $$;
@@ -88,5 +94,6 @@ drop trigger qorpera_surface_guard_track_approval on public.qorpera_surface_chan
 -- WHY: an undoing that failed only puts the old state back, with the yes it had. Asked for a new yes there, the undoing could never end, and the work would stand as waiting while it is in the code.
 create trigger qorpera_surface_guard_track_approval before update of status on public.qorpera_surface_changes
 	for each row when (old.status in ('staged','conflicted') and new.status in ('merging','merged')
-		and not (new.status = 'merged' and old.taken_back_at is not null and new.taken_back_at is null and new.yes_at is not distinct from old.yes_at))
+		and not (new.status = 'merged' and old.taken_back_at is not null and new.taken_back_at is null and new.yes_at is not distinct from old.yes_at
+			and old.taken_back_version is not distinct from concat_ws(' ', new.head_sha, new.parent_sha)))
 	execute function public.qorpera_surface_guard_track_approval();

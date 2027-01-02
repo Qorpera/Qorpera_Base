@@ -92,6 +92,24 @@ end $$;
 rollback to savepoint wt_ready;
 
 do $$
+declare v_id uuid; v_part text; v_change public.qorpera_surface_changes%rowtype;
+begin
+	foreach v_part in array array['head_sha', 'parent_sha'] loop
+		begin
+			v_id := pg_temp.wt_lands();
+			perform pg_temp.wt_kims(format('select public.qorpera_undo_surface_change(%L)', v_id));
+			execute format('update public.qorpera_surface_changes set %I = repeat(''e'', 40) where id = %L', v_part, v_id); perform pg_temp.tr_committed();
+			perform pg_temp.tr_merged('failed', 'a', null);
+			v_change := pg_temp.tb_change(v_id);
+			perform pg_temp.wt_is('4: a version made while the undoing ran does not come back with the old yes: ' || v_part, v_change.status || ' ' || pg_temp.wt_decided(v_id) || ' ' || coalesce(v_change.approved_by_user_id::text, 'nobody'), 'staged open nobody');
+			perform pg_temp.wt_is('4: and the undoing has ended', (select string_agg(job.status, ',') from public.qorpera_surface_jobs as job where job.surface_id = pg_temp.tb_shop() and job.kind = 'undo_change'), 'failed');
+			raise exception 'undone' using errcode = 'WT000';
+		exception when sqlstate 'WT000' then null; end;
+	end loop;
+end $$;
+rollback to savepoint wt_ready;
+
+do $$
 declare v_id uuid := pg_temp.wt_lands(); v_said text := 'goes in';
 begin
 	perform pg_temp.wt_kims(format('select public.qorpera_undo_surface_change(%L)', v_id)); perform pg_temp.tr_merged('landed', 'a', '1');
