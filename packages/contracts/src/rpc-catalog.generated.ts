@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1057,
-	lastMigration: "20261001571000_an_answer_to_a_letter_has_its_sign.sql",
-	migrationsSha256: "9dc53c44671bc25e395df295ae3552ea55232781beca4efa717fcd50d2bda2b6",
-	rpcCount: 3777,
+	migrationCount: 1058,
+	lastMigration: "20261001573000_a_waiting_letter_has_its_sign.sql",
+	migrationsSha256: "98d072d337552d7d4d88e1b3de34890e20fa0f3eee47dcc5dbeeebbbc55d85cd",
+	rpcCount: 3778,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3575,6 +3575,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_letter_asks: { overloads: [{ r: ["p_binding","p_request"], o: [] }], roles: ["service_role"] },
 	qorpera_thread_letter_goes: { overloads: [{ r: ["p_review"], o: [] }], roles: [] },
 	qorpera_thread_letter_held: { overloads: [{ r: ["p_run_id","p_request"], o: [] }], roles: [] },
+	qorpera_thread_letter_others_signed: { overloads: [{ r: ["p_thread_id","p_seq","p_review","p_others"], o: [] }], roles: [] },
 	qorpera_thread_letter_signed: { overloads: [{ r: ["p_thread_id","p_seq","p_review","p_kind"], o: ["p_word","p_mail_id"] }], roles: [] },
 	qorpera_thread_letter_subject: { overloads: [{ r: ["p_arguments"], o: [] }], roles: [] },
 	qorpera_thread_letters_lock: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
