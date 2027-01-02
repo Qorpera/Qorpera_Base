@@ -455,20 +455,13 @@ export interface ThreadLetter {
 export const THREAD_SENT_LETTER_STATES = ["waits", "allowed", "on_its_way", "sent", "maybe_sent", "not_sent"] as const;
 export type ThreadSentLetterState = (typeof THREAD_SENT_LETTER_STATES)[number];
 
-export interface ThreadOtherLetter {
+export interface ThreadApprovedCall {
+	readonly tool: string;
+	readonly title: string;
+	readonly arguments: string;
 	readonly by: string;
 	readonly at: string;
-	readonly to: readonly string[];
-	readonly subject: string;
-	readonly says: string;
-	readonly state: ThreadSentLetterState;
-}
-
-export interface ThreadLetterAsked {
-	readonly schema: "qorpera.thread-letter/v1";
-	readonly held: boolean;
-	readonly says: string | null;
-	readonly others: readonly ThreadOtherLetter[];
+	readonly until?: string;
 }
 
 export const THREAD_LETTER_RESENDS = ["waits", "left"] as const;
@@ -493,6 +486,24 @@ export interface ThreadSecrets {
 	readonly leftOut: readonly string[];
 	readonly notReleased?: readonly ThreadSecretNotReleased[];
 	readonly connectionsNotReleased?: readonly string[];
+}
+
+/** What somebody else here wrote to one of a letter's receivers, or has waiting for them. */
+export interface ThreadLetterOther {
+	readonly by: string;
+	readonly at: string;
+	readonly to: string;
+	readonly subject: string;
+	readonly says: string;
+	readonly state: "waits" | "allowed" | "on_its_way" | "sent" | "maybe_sent";
+}
+
+/** The answer before a thread's letter is reviewed: held, with the words for the thread, or not, with what the reviewer should know. */
+export interface ThreadLetterHeld {
+	readonly schema: "qorpera.thread-letter/v1";
+	readonly held: boolean;
+	readonly says: string | null;
+	readonly others: readonly ThreadLetterOther[];
 }
 
 export interface ThreadTurn {
@@ -520,6 +531,7 @@ export interface ThreadTurn {
 	readonly toProve: string | null;
 	readonly letters: readonly ThreadLetter[];
 	readonly sentLetters: readonly ThreadSentLetter[];
+	readonly approved?: readonly ThreadApprovedCall[];
 	readonly mailboxes: readonly string[];
 	readonly wishes: readonly (ThreadWish & { readonly thing: string })[];
 	readonly wishesBehind: readonly { readonly thing: string; readonly more: number }[];
@@ -575,6 +587,13 @@ export type ThreadCompanyRequest =
 	| { readonly action: "read" }
 	| { readonly action: "tell"; readonly key: string; readonly number: number; readonly says: string };
 
+export interface ThreadWait {
+	readonly handInId: string;
+	readonly title: string;
+	readonly before: number;
+	readonly since: string;
+}
+
 export interface ThreadSummary {
 	readonly threadId: string;
 	readonly number: number;
@@ -584,6 +603,9 @@ export interface ThreadSummary {
 	readonly state: ThreadState;
 	readonly now: ThreadNow;
 	readonly nowWhy: string | null;
+	readonly whyCode: string | null;
+	readonly whyOwn: string | null;
+	readonly waits: readonly ThreadWait[];
 	readonly doing: string | null;
 	readonly round: number;
 	readonly carries: ThreadCarries;
@@ -637,6 +659,48 @@ export interface ThreadEntry {
 	} | null;
 }
 
+export const THREAD_TAKE_BACK_STATES = [
+	"asked",
+	"publishing",
+	"not_published",
+	"not_built",
+	"done",
+	"built_on",
+	"failed",
+] as const;
+export type ThreadTakeBackState = (typeof THREAD_TAKE_BACK_STATES)[number];
+
+export interface ThreadTakeBack {
+	readonly state: ThreadTakeBackState;
+	readonly byUserId: string | null;
+	readonly at: string;
+}
+
+export interface ThreadHandInAnswered {
+	readonly yes: boolean;
+	readonly byUserId: string | null;
+	readonly at: string;
+}
+
+export const TAKES_BACK_ANSWERS = ["yes", "tries", "no"] as const;
+export type TakesBackAnswer = (typeof TAKES_BACK_ANSWERS)[number];
+
+export interface TakesBack {
+	readonly answer: TakesBackAnswer;
+	readonly why: string | null;
+	readonly with: string | null;
+	readonly seconds: number | null;
+	readonly clean: boolean;
+	readonly saved: boolean;
+}
+
+export interface ThreadHeld {
+	readonly headSha: string | null;
+	readonly title: string;
+	readonly saw: string | null;
+	readonly at: string;
+}
+
 export interface ThreadHandIn {
 	readonly handInId: string;
 	readonly thing: { readonly surfaceId: string; readonly slug: string; readonly title: string };
@@ -647,11 +711,14 @@ export interface ThreadHandIn {
 	readonly title: string;
 	readonly summary: string;
 	readonly says: string;
-	readonly holds: readonly { readonly headSha: string; readonly title: string }[];
+	readonly holds: readonly ThreadHeld[];
 	readonly wishes: readonly ThreadWishOnCard[];
 	readonly tried: { readonly worked: boolean; readonly saw: string } | null;
 	readonly untried?: { readonly parts: readonly ThreadPartUntried[]; readonly saw: string };
 	readonly mayDecide: boolean;
+	readonly takeBack: ThreadTakeBack | null;
+	readonly takesBack: TakesBack | null;
+	readonly answered: ThreadHandInAnswered | null;
 	readonly askedAt: string;
 	readonly changedAt: string;
 }
@@ -679,6 +746,7 @@ export interface StandingWord extends ThreadStandingWord {
 	readonly of: number;
 	readonly takenBack: { readonly by: string; readonly at: string; readonly left: boolean } | null;
 	readonly mayTakeBack: boolean;
+	readonly threads: readonly { readonly threadId: string; readonly name: string; readonly heard: boolean }[];
 }
 
 export interface StandingWords {
@@ -785,11 +853,6 @@ export interface ThreadCalls {
 		{ readonly p_binding: ThreadRunBinding; readonly p_agreement: ThreadAgreementAsk },
 		ThreadAgreementAnswer | ThreadRefused
 	>;
-	readonly qorpera_thread_letter_asks: ThreadCall<
-		"turn",
-		{ readonly p_binding: ThreadRunBinding; readonly p_request: unknown },
-		ThreadLetterAsked
-	>;
 	readonly qorpera_thread_hands_in: ThreadCall<
 		"turn",
 		{ readonly p_binding: ThreadRunBinding; readonly p_hand_in: ThreadHandInAsk },
@@ -804,6 +867,11 @@ export interface ThreadCalls {
 		"turn",
 		{ readonly p_binding: ThreadRunBinding; readonly p_heard_to: number; readonly p_leaves: ThreadLeaves },
 		{ readonly recorded: true }
+	>;
+	readonly qorpera_thread_letter_asks: ThreadCall<
+		"turn",
+		{ readonly p_binding: ThreadRunBinding; readonly p_request: Readonly<Record<string, unknown>> },
+		ThreadLetterHeld
 	>;
 	readonly qorpera_company_threads: ThreadCall<
 		"turn",
@@ -902,10 +970,10 @@ export const THREAD_CALLS = {
 		args: { p_binding: "required", p_key: "required", p_number: "required", p_says: "required" },
 	},
 	qorpera_thread_agrees: { by: "turn", args: { p_binding: "required", p_agreement: "required" } },
-	qorpera_thread_letter_asks: { by: "turn", args: { p_binding: "required", p_request: "required" } },
 	qorpera_thread_hands_in: { by: "turn", args: { p_binding: "required", p_hand_in: "required" } },
 	qorpera_thread_found_false: { by: "turn", args: { p_binding: "required", p_found: "required" } },
 	qorpera_thread_leaves: { by: "turn", args: { p_binding: "required", p_heard_to: "required", p_leaves: "required" } },
+	qorpera_thread_letter_asks: { by: "turn", args: { p_binding: "required", p_request: "required" } },
 	qorpera_company_threads: { by: "turn", args: { p_binding: "required", p_request: "required" } },
 	qorpera_read_threads: { by: "web", args: { p_profile_id: "required" } },
 	qorpera_read_thread: {
@@ -966,6 +1034,7 @@ export const THREAD_CALLS_KEPT = {
 		"qorpera_discard_surface_session",
 		"qorpera_publish_surface",
 		"qorpera_undo_surface_change",
+		"qorpera_take_back_change",
 	],
 } as const satisfies { readonly [Side in ThreadSide]?: readonly KnownRpcName[] };
 
@@ -998,7 +1067,7 @@ export const THREAD_PROMISES = {
 		"A revision may have another parent than the version before it whenever the executor has answered staged. It is recorded as a rebase and nothing is refused for that.",
 		"A stranger that is stopped because its hand-in was revised says nothing: no word, and the hand-in stays as it was asked for.",
 		"started, recorded and settled speak of the repository, so they are the same for every thing that lies in it. started is false only while it has never had a commit. recorded is true only while a recorded change there has not landed: not for a hand-in that was only asked for, and not for one that was refused without a recorded change. settled holds what this thread has had landed, undone and dropped there, the newest first. checks is the switch of the repository of that hand-in.",
-		"holds lists what a stranger has seen come true of a hand-in, the oldest first, each with the commit it ended at. A no refuses all of it, unless qorpera_refuse_hand_in names what may come back. That call takes what was shown, each open change with its commit, and refuses with changed when it is not that any more. Then settled carries both lists, parts for what is refused and back for what may come back, the oldest first in each and together at most THREAD_LIMITS.settled, and the word to the thread names the commits. What is seen beyond that number joins the newest, so that the ends still cover every commit. Without them everything up to headSha is refused.",
+		"holds lists everything one yes to a hand-in covers, the oldest first: with the commit it ended at and what was seen where a stranger has seen it come true, and with neither where nobody tried it by itself. A no refuses all of it, unless qorpera_refuse_hand_in names what may come back. That call takes what was shown, each open change with its commit, and refuses with changed when it is not that any more. Then settled carries both lists, parts for what is refused and back for what may come back, the oldest first in each and together at most THREAD_LIMITS.settled, and the word to the thread names the commits. What is seen beyond that number joins the newest, so that the ends still cover every commit. Without them everything up to headSha is refused.",
 		"A wish is what a person wrote on the card of a hand-in (handInId, and no answer to a question), and wish is its seq. It is open until a yes or a no to a version that answered it, or until the one who wrote it takes it back with qorpera_withdraw_wish. qorpera_thread_hands_in takes wishes: for each, done true with one sentence on what was changed because of it, or done false and why not. When the field is there and leaves out a wish from the turn's list of which nothing was said, or which was not met, it is refused with wishes_open.",
 		"A version is looked at for THREAD_LIMITS.wishes open wishes of a thing: those without an answer first, the oldest before the newer. The turn lists them in wishes, and wishesBehind says how many more wait for each thing. Nobody is refused a wish, and none is dropped: what waits behind is asked as soon as those before it have their answer.",
 		"wishes on a hand-in holds them all, and stands says where each is: in, it is asked of the stranger who tries this version; answered, an earlier version answered it or the thread says why it was not done; behind, it waits behind the others and nobody has looked; after, it was written after this version was handed in and is not in it yet. A yes or a no closes in and answered. What stands behind or after stays open for the next version.",
@@ -1009,10 +1078,17 @@ export const THREAD_PROMISES = {
 		"qorpera_answer_agreement is a member's own press: seen takes it, cannot gives it back, done and fell_through say what became of it. It names the version that was shown, and refuses with changed when there is a newer one. The first to take it has it. cannot and fell_through start a round of the thread, and so does seen when the agreement may be promised from then on, because those outside wait to hear it. Somebody who had taken it and leaves the company starts one too, as a word of the platform. When the thread is paused, has ended or threads are off, the company's check-in comes forward instead, and is given the agreement once. When none can run, or two hours later no letter to the one outside has gone out from that run or from a member, every owner and admin is told.",
 		"An agreement whose what, where, day, time, with or for has changed is another version. Who had taken it has to see it again, with what they saw before beside it, and until then it is not taken. One that is called off stands until they have seen that.",
 		"Who took it is told the day before and two hours before. What nobody has taken a day ahead is told to every owner and admin and to the one it is for, and once more two hours before; sooner than a day, at once; for a day without a time, until the end of that day; without a day, a day after it was made. Nobody is told the same twice.",
+		"sentLetters in a turn holds the last letters that went out for the thread, whoever sent them: itself, the agent whose card held one, or a member who corrected it, with the words that really go out and wordsBy naming whose they are. Each stands there once with its state: waits for a yes, allowed but not out yet, on_its_way, sent, maybe_sent when nobody knows whether it arrived, not_sent when it surely reached nobody. An answer from outside to any of them counts for the thread it was written for.",
+		"What a thread has to ask a member (a letter to somebody new, a doubt of the reviewer, a rule of the company, money) gets a card in the conversation of the agent it belongs to, and waits like a hand-in: waits on the thread names it, and the thread is not taken back for it. A yes to a letter without files sends exactly the letter that was shown, in the same step and without a run of anybody's; when it cannot go out, the yes is refused with the reason and the card still waits. A yes to anything else wakes the thread, which may make that call again with the same arguments: approved in a turn lists each such call with tool, title, arguments, by, at and until, it counts once, and after 7 days it lapses and the thread is told. A no wakes the thread too; for a thread's card qorpera_answer_action_review takes the member's words with it in p_rule_text, up to 2000 characters. Who may answer is as for every card; when the member it waits for has left or may only read, the owners and admins may.",
+		"A letter that waits for a yes keeps which agreements of its thread could be promised when it was judged, as far as they are with one of its receivers or nobody knows by which address. Once one of them is changed, called off, over, or whoever had taken it cannot any more, a yes is refused with that reason, the card closes itself within a minute in nobody's name, and the thread is woken and may write a new letter. While nobody here is told of agreements by mail, no yes sends a letter of a thread, and the card waits. A promise made without an agreement is not caught by this: there the reviewer alone stands in between.",
+		"A thread's letter with the same receivers, subject and text as one that went out for it in the last 7 days, is on its way or may have gone out does not go out again. The call gets the receipt of that letter, with already saying when it went and how it stands. One that surely reached nobody may be sent again, and the same words may answer another letter of theirs.",
+		"A thread does not write to somebody outside without knowing that somebody else here (another thread, an agent, a member) has written to them from a mailbox of the company in the last 48 hours, or has a letter to them waiting for a yes. qorpera_thread_letter_asks is called before a letter is reviewed: held is true once, with says naming who wrote, when and what, and nobody is asked; the next try goes the ordinary way when knowsOf in the letter says what the thread knows of it. The sentence counts only after it was told, and for an hour whatever has come since; the receipt then names the newer letter under meanwhile. Recording the review and sending look again, and qorpera_send_agent_mail answers a letter that is held with qorpera.agent-mail-held/v1. The card shows the thread's sentence and who wrote. Not held are a letter to a member, and an answer to whoever wrote to this thread last, unless somebody else here has written to them since. What is sent through a member's or an agent's own connection to a mail account is in no mailbox of the company, so this does not see it.",
+		"resend on a letter in sentLetters stands only where a member corrected the letter and it is not_sent or maybe_sent: waits while that member is asked whether to send it again, left once they have decided not to.",
 		"Nothing of a thread is applied directly, whatever its thing allows: every hand-in waits for a yes.",
 		"What goes wrong with a hand-in is sent back with a word: a stranger who could not do it or could not try, a build or a check that failed, a clash when it lands. It starts no reconciliation and no run of the Co-Founder, and the thread's hand-ins start no run at all except a stranger. qorpera_reconcile_surface_changes refuses the change of a hand-in. The session of a hand-in has an origin_kind of its own, thread, which brings no check-in forward.",
 		"Nothing that happens to a hand-in cancels, archives or cleans up the worker of its thread. No hand-in names that worker, and that worker names no session.",
 		"A thread that is paused is paused by a person; one that is stopped cannot work, and nowWhy says what stands in its way; one that is stopping was paused or ended while a round was open, until that round has closed. From the moment a thread is stopping, qorpera_thread_hands_in is refused with ended, and so it is while a thread is taken back, until a person changes its goal or starts it again. The round_ended of a round that was stopped is a word that waits to be heard.",
+		"What is live is taken back by qorpera_take_back_change, which takes exactly that one change out of the code and off the page outside. takeBack on the hand-in says how far it is; the hand-in is undone only once the page outside has been published without it. Where newer work is built on it, nothing is changed and takeBack says built_on. What was live and taken back cannot be brought back; it has to be made again. Where the website cannot be built without it, the page outside keeps it, takeBack says not_built, and the thread is told and woken to mend it. takesBack answers for what is live whether one press would take it back at once, now: yes, tries or no, with why; the call refuses only on no. A yes rests on a number: seconds, the longest of the last publishings with its build, is known and below 60. On a website that is built first a yes also needs that nothing has landed since; on a plain one something later may still miss a file it uses. clean is the stricter answer, for a rule that decides without a person: yes, and nothing at all has landed since, and never on a website with a server of its own, where what a change has saved does not come back with the code. saved says that this change touches such data, and a page says so before the press.",
 		"What was undone or refused by a member can be brought back with the calls that exist. It waits for a yes again, with a word, and is settled no more; while newer work of the thread waits there, bringing it back is refused.",
 		"While a thread is paused its hand-ins are checked and its strangers wait until it is at work again. When it has ended, what waits for a yes can still get one, what was open is dropped with a word, and its worker is given to the nightly care, in every repository where it ever had a checkout, only when nothing of it waits any more.",
 		"resumes is set while a piece is open, after an answer and after a round that was stopped or cut off; with carries always, in every round that left a conversation. Otherwise it is null, and so it is after a round that left saved false.",
@@ -1056,6 +1132,8 @@ export const THREAD_PROMISES = {
 		"A thing without an unlanded hand-in and without work of its own stands on main. Work that is there is never thrown away.",
 		"Hand-ins left open are answered before any branch is moved. The branch is moved between rounds only, for one reason only, what is settled, and only while nothing recorded waits in that repository and no hand-in of it is asked. One that was answered staged just now counts as recorded, whatever the claim said. Work that came later is the difference between the settled head and the branch, and is put on main as one commit. It can be told apart only when the settled head is an ancestor of the branch or is found again in it; otherwise nothing is moved.",
 		"Where that clashes, or work lies there uncommitted, nothing is moved either. In each of these cases stillHolds says to the agent what is still inside and how to get it out.",
+		"whyCode names the reason a thread stands for, so that a page never decides by the sentence in nowWhy. A thread that gives its goal back needs whoever pays for it, and nobody else.",
+		"waits on a thread names each hand-in that waits for a yes, how many things lie before its last one, and since when.",
 		"Refused work, dropped or undone, is found by history, and found again after a rebase, a new message, a cherry-pick, an amend and an interactive squash; with new work mixed into it, it is only reported. A hand-in that still holds it is answered refused, in the same words. What has landed is never a reason to refuse.",
 		"Refused work is not found after git merge --squash, after git reset --soft with a new commit, or after an amend that changes both message and content. That counts as typed anew and cannot be told from a new try, so a person sees that hand-in again.",
 		"A first repository is made only for a thing that was never started. One that is missing though it was started is reported as failed and never replaced by an empty one.",

@@ -26,7 +26,7 @@ import {
 	type ThreadHandInAsk,
 	type ThreadLeaves,
 	type ThreadLetter,
-	type ThreadLetterAsked,
+	type ThreadLetterHeld,
 	type ThreadLine,
 	type ThreadRefused,
 	type ThreadTurn,
@@ -121,6 +121,8 @@ export type ThreadTurnRead = Omit<ThreadTurn, "memoryKey" | "agreements" | "lett
 		readonly hasIt?: { readonly agent: string; readonly routine: string } | null;
 	})[];
 };
+
+const OTHERS_LETTER_STATES = ["waits", "allowed", "on_its_way", "sent", "maybe_sent"] as const;
 
 function whoHasIt(value: unknown, label: string): { readonly agent: string; readonly routine: string } {
 	const who = parseRecord(value, label);
@@ -240,6 +242,25 @@ export function parseThreadTurn(
 			};
 		}),
 		toProve: maybe(turn.toProve, "turn.toProve"),
+		...(turn.approved === undefined
+			? {}
+			: {
+					approved: list(turn.approved, "turn.approved", 50).map((item, at) => {
+						const label = `turn.approved[${at}]`;
+						const call = parseRecord(item, label);
+						const given = text(call.arguments, `${label}.arguments`, 65_536);
+						// WHY: these words are repeated character for character, so nothing here may trim or join them.
+						if (/[\r\n]/.test(given)) throw new WireValueError(`${label}.arguments`);
+						return {
+							tool: text(call.tool, `${label}.tool`, 200),
+							title: text(call.title, `${label}.title`, 2_000),
+							arguments: given,
+							by: text(call.by, `${label}.by`, 200),
+							at: text(call.at, `${label}.at`, 64),
+							...(call.until === undefined ? {} : { until: text(call.until, `${label}.until`, 64) }),
+						};
+					}),
+				}),
 		sentLetters: list(turn.sentLetters, "turn.sentLetters", 50).map((item, at) => {
 			const label = `turn.sentLetters[${at}]`;
 			const letter = parseRecord(item, label);
@@ -356,7 +377,7 @@ export interface CloudThreadCalls {
 	handsIn(handIn: ThreadHandInAsk, signal: AbortSignal): AnswerOf<"qorpera_thread_hands_in">;
 	foundFalse(found: ThreadFoundFalse, signal: AbortSignal): AnswerOf<"qorpera_thread_found_false">;
 	agrees(agreement: ThreadAgreementAsk, signal: AbortSignal): Promise<ThreadAgreementAnswer | ThreadRefused>;
-	asksOfLetter(request: JsonValue, signal: AbortSignal): Promise<ThreadLetterAsked>;
+	asksOfLetter(request: JsonValue, signal: AbortSignal): Promise<ThreadLetterHeld>;
 	leaves(heardTo: number, leaves: ThreadLeaves, signal: AbortSignal): Promise<void>;
 }
 
@@ -454,10 +475,10 @@ export function cloudThreadCalls(
 					return {
 						by: text(other.by, `${label}.by`, 200),
 						at: text(other.at, `${label}.at`, 64),
-						to: list(other.to, `${label}.to`, 100).map((to) => text(to, `${label}.to`, 320)),
+						to: text(other.to, `${label}.to`, 320),
 						subject: text(other.subject, `${label}.subject`, 1_000),
-						says: text(other.says, `${label}.says`, 20_000),
-						state: oneOf(other.state, THREAD_SENT_LETTER_STATES, `${label}.state`),
+						says: parseBoundedText(other.says, `${label}.says`, 20_000, 0),
+						state: oneOf(other.state, OTHERS_LETTER_STATES, `${label}.state`),
 					};
 				}),
 			};

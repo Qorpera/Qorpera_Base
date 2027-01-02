@@ -114,6 +114,7 @@ function rail(controller: CompanyController, f: ReturnType<typeof fixture>) {
 		auth,
 		invitations: 0,
 		openSettings: () => {},
+		openPlans: () => undefined,
 		openFeedback: () => {},
 		openFriends: () => {},
 		agentActions: {},

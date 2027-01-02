@@ -2,7 +2,9 @@ import type { CompanyNeed, CompanySessionsView, CompanyWork } from "../../cloud/
 import { agentFigure, figureElement } from "../../ui/avatar.ts";
 import { h } from "../../ui/dom.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
+import { agreementLine } from "../agreement-words.ts";
 import type { CompanyController } from "../company.ts";
+import { agreementsOf } from "../company-agreements.ts";
 import {
 	type CompanyNames,
 	elsewhereWords,
@@ -14,9 +16,12 @@ import {
 	workLine,
 	workName,
 } from "../company-words.ts";
-import { surfaceHash } from "../router.ts";
+import { lettersHash, sessionHash, surfaceHash, thingHash } from "../router.ts";
+import { surfaceLookOf } from "../surface-kinds.ts";
 import { surfaceBySlug, surfacesOf } from "../surfaces-store.ts";
+import { threadsOn } from "../threads.ts";
 import { sessionCrew } from "./surface-crew.ts";
+import type { ThreadRows } from "./thread-list.ts";
 
 const FIGURE_SIZE = 26;
 const NEEDS_SHOWN = 3;
@@ -43,6 +48,7 @@ export function sessionFigure(
 }
 
 interface Target {
+	readonly kind?: string;
 	readonly surfaceSlug: string | null;
 	readonly sessionId: string | null;
 	readonly conversationId: string | null;
@@ -51,7 +57,12 @@ interface Target {
 
 export function targetHref(company: CompanyController, target: Target): string | undefined {
 	const profileId = company.profile.profileId;
-	if (target.surfaceSlug) return surfaceHash(profileId, target.surfaceSlug);
+	if (target.kind === "letter" || target.kind === "letter_failed" || target.kind === "letter_unsure")
+		return lettersHash(profileId, target.sessionId ?? undefined);
+	if (target.kind === "agreement" && target.sessionId) return `#/c/${profileId}/agreement/${target.sessionId}`;
+	if (target.surfaceSlug && !threadsOn(company)) return surfaceHash(profileId, target.surfaceSlug);
+	if (target.surfaceSlug && target.sessionId) return sessionHash(profileId, target.sessionId);
+	if (target.surfaceSlug) return thingHash(profileId, target.surfaceSlug);
 	if (target.conversationId) return `#/c/${profileId}/chat/${target.conversationId}`;
 	if (target.staffAgentId) return `#/c/${profileId}/staff/${target.staffAgentId}`;
 	return undefined;
@@ -61,6 +72,7 @@ export function openTarget(company: CompanyController, target: Target): void {
 	const href = targetHref(company, target);
 	if (!href) return;
 	location.hash = href;
+	if (threadsOn(company)) return;
 	const store = surfacesOf(company);
 	const surface = store && target.surfaceSlug ? surfaceBySlug(store.state, target.surfaceSlug) : undefined;
 	if (store && surface && target.sessionId && !store.isDirectApply(surface))
@@ -74,18 +86,22 @@ interface Row {
 	readonly el: HTMLElement;
 }
 
-type Tone = "needs" | "working" | "silent" | "waiting";
+const TONES = ["needs", "working", "silent", "waiting", "resting"] as const;
+export type Tone = (typeof TONES)[number];
 
-interface RowModel {
+export interface RowModel {
 	readonly key: string;
+	readonly id?: string;
 	readonly tone: Tone;
 	readonly name: string;
 	readonly line: string;
 	readonly tag?: string;
 	readonly mine: boolean;
 	readonly quiet: boolean;
+	readonly alive?: boolean;
 	readonly figureOf: { readonly id: string; readonly staffAgentId: string | null };
-	readonly target: Target;
+	readonly target?: Target;
+	readonly href?: string;
 }
 
 function reconcile(parent: HTMLElement, children: readonly HTMLElement[]): void {
@@ -105,11 +121,17 @@ export class SessionList {
 		Record<Tone, { el: HTMLElement; title: HTMLElement; rows: HTMLElement; none: HTMLElement }>
 	>;
 	readonly #more: HTMLButtonElement;
+	readonly #old: HTMLButtonElement;
+	readonly #ended: HTMLButtonElement;
 	#rows = new Map<string, Row>();
 	#allNeeds = false;
-	#shown: { readonly view: CompanySessionsView | undefined; readonly now: number } | undefined;
+	#allEnded = false;
+	#active: string | undefined;
+	#shown:
+		| { readonly view: CompanySessionsView | undefined; readonly now: number; readonly threads?: ThreadRows }
+		| undefined;
 
-	constructor(company: CompanyController) {
+	constructor(company: CompanyController, openOld: () => void) {
 		this.#company = company;
 		const id = ++lists;
 		const group = (tone: Tone) => {
@@ -134,6 +156,7 @@ export class SessionList {
 			working: group("working"),
 			silent: group("silent"),
 			waiting: group("waiting"),
+			resting: group("resting"),
 		};
 		this.#more = h("button", {
 			type: "button",
@@ -141,22 +164,44 @@ export class SessionList {
 			hidden: true,
 			onclick: () => {
 				this.#allNeeds = !this.#allNeeds;
-				if (this.#shown) this.update(this.#shown.view, this.#shown.now);
+				this.#again();
 			},
 		});
-		this.#groups.needs.el.append(this.#more);
-		for (const tone of ["needs", "working", "silent", "waiting"] as const) this.el.append(this.#groups[tone].el);
+		this.#old = h("button", { type: "button", class: "session-list-more", hidden: true, onclick: openOld });
+		this.#groups.needs.el.append(this.#more, this.#old);
+		this.#ended = h("button", {
+			type: "button",
+			class: "session-list-more",
+			hidden: true,
+			onclick: () => {
+				this.#allEnded = !this.#allEnded;
+				this.#again();
+			},
+		});
+		for (const tone of TONES) this.el.append(this.#groups[tone].el);
+		this.el.append(this.#ended);
 	}
 
-	update(view: CompanySessionsView | undefined, now: number): void {
-		this.#shown = { view, now };
+	#again(): void {
+		const shown = this.#shown;
+		if (shown) this.update(shown.view, shown.now, this.#active, shown.threads);
+	}
+
+	beside: (need: CompanyNeed) => boolean = () => false;
+
+	update(view: CompanySessionsView | undefined, now: number, activeId?: string, threads?: ThreadRows): void {
+		this.#active = activeId;
+		this.#shown = { view, now, ...(threads ? { threads } : {}) };
+		this.el.classList.toggle("has-threads", threads !== undefined);
 		const names = companyNames(this.#company);
-		const needs = view?.needs ?? [];
+		const needs = openNeeds(this.#company, view).filter((need) => need.kind !== "agreement" || !this.beside(need));
 		const lately = needs.filter((need) => !hasWaitedLong(need, now));
 		const first = lately.length > NEEDS_SHOWN + 1 ? lately.slice(0, NEEDS_SHOWN) : lately;
-		const hidden = needs.length - first.length;
+		const hidden = lately.length - first.length;
+		const old = needs.length - lately.length;
 		const work = (item: CompanyWork, tone: Tone): RowModel => ({
 			key: `${tone}:${item.id}`,
+			...(item.surfaceSlug && item.sessionId ? { id: item.sessionId } : {}),
 			tone,
 			name: workName(item, names),
 			line: workLine(item, names, now),
@@ -177,51 +222,65 @@ export class SessionList {
 				models.map((model) => this.#row(model, next)),
 			);
 		};
-		draw(
-			"needs",
-			t("Needs you"),
-			(this.#allNeeds ? needs : first).map((need) => this.#need(need, names, now)),
-		);
-		this.#groups.needs.el.hidden = needs.length === 0;
+		draw("needs", t("Needs you"), [
+			...(threads?.needs ?? []),
+			...(this.#allNeeds ? lately : first).map((need) => this.#need(need, names, now)),
+		]);
+		this.#groups.needs.el.hidden = needs.length === 0 && !threads?.needs.length;
 		this.#more.hidden = hidden === 0;
-		this.#more.textContent = this.#allNeeds
-			? t("Show less")
-			: lately.length > first.length
-				? t("{count} more wait for you", { count: hidden })
-				: hidden === 1
-					? t("1 has waited more than a week")
-					: t("{count} have waited more than a week", { count: hidden });
+		this.#more.textContent = this.#allNeeds ? t("Show less") : t("{count} more wait for you", { count: hidden });
+		this.#old.hidden = old === 0;
+		this.#old.textContent =
+			old === 1 ? t("1 has waited more than a week") : t("{count} have waited more than a week", { count: old });
 		this.#more.setAttribute("aria-expanded", String(this.#allNeeds));
 		const elsewhere = view?.workingElsewhere ?? 0;
 		draw(
 			"working",
 			t("Working now"),
-			(view?.working ?? []).map((item) => work(item, "working")),
+			[...(threads?.working ?? []), ...(view?.working ?? []).map((item) => work(item, "working"))],
 			view ? (elsewhere ? elsewhereWords(elsewhere) : t("Nobody right now")) : undefined,
 		);
-		this.#groups.working.none.hidden = !view || (view.working.length > 0 && !elsewhere);
+		this.#groups.working.none.hidden =
+			!view || (view.working.length + (threads?.working.length ?? 0) > 0 && !elsewhere);
 		const waiting = view?.waiting ?? [];
 		draw(
 			"silent",
 			t("Gone quiet"),
 			waiting.filter((item) => item.waits?.for === "sign").map((item) => work(item, "silent")),
 		);
-		draw(
-			"waiting",
-			t("Waiting to start"),
-			waiting.filter((item) => item.waits?.for !== "sign").map((item) => work(item, "waiting")),
-		);
+		draw("waiting", t("Waiting to start"), [
+			...(threads?.waiting ?? []),
+			...waiting.filter((item) => item.waits?.for !== "sign").map((item) => work(item, "waiting")),
+		]);
+		const ended = threads?.ended ?? [];
+		draw("resting", t("Not at work"), [...(threads?.resting ?? []), ...(this.#allEnded ? ended : [])]);
+		this.#ended.hidden = ended.length === 0;
+		this.#ended.textContent = this.#allEnded
+			? t("Hide what has ended")
+			: ended.length === 1
+				? t("1 agent has ended")
+				: t("{count} agents have ended", { count: ended.length });
+		this.#ended.setAttribute("aria-expanded", String(this.#allEnded));
 		this.#rows = next;
 	}
 
 	#need(need: CompanyNeed, names: CompanyNames, now: number): RowModel {
 		const age = needAge(need, now);
-		const id = need.sessionId ?? need.conversationId ?? need.surfaceSlug ?? need.kind;
+		const id =
+			need.sessionId ?? need.conversationId ?? need.surfaceSlug ?? `${need.kind}:${need.title}:${need.since}`;
 		return {
 			key: `needs:${need.kind}:${id}`,
+			...(need.surfaceSlug && need.sessionId ? { id: need.sessionId } : {}),
 			tone: "needs",
 			name: needName(need, names),
-			line: needLine(need),
+			line:
+				need.kind === "agreement"
+					? agreementLine(
+							agreementsOf(this.#company)?.state.view?.standing.find(
+								(item) => item.agreementId === need.sessionId,
+							),
+						)
+					: needLine(need),
 			...(age ? { tag: age } : {}),
 			mine: false,
 			quiet: false,
@@ -230,10 +289,14 @@ export class SessionList {
 		};
 	}
 
+	#isActive(model: RowModel): boolean {
+		return this.#active !== undefined && model.id === this.#active;
+	}
+
 	#row(model: RowModel, next: Map<string, Row>): HTMLElement {
-		const href = targetHref(this.#company, model.target);
+		const href = model.href ?? (model.target && targetHref(this.#company, model.target));
 		const kept = this.#rows.get(model.key);
-		const alive = model.tone === "working" && !model.quiet;
+		const alive = model.alive ?? (model.tone === "working" && !model.quiet);
 		const figureKey = JSON.stringify([model.figureOf, alive, presentationLocale()]);
 		const shown = JSON.stringify([
 			figureKey,
@@ -244,6 +307,7 @@ export class SessionList {
 			model.quiet,
 			model.target,
 			href,
+			this.#isActive(model),
 		]);
 		const broken = kept?.figure.matches("[data-figure-disposed], [data-motion-unavailable]");
 		if (kept?.shown === shown && !broken) {
@@ -261,7 +325,8 @@ export class SessionList {
 		const el = h(
 			href ? "a" : "div",
 			{
-				class: `session-row rail-agent-hub-row is-${model.tone}${model.quiet ? " is-quiet" : ""}`,
+				class: `session-row rail-agent-hub-row is-${model.tone}${model.quiet ? " is-quiet" : ""}${this.#isActive(model) ? " active" : ""}`,
+				...(this.#isActive(model) ? { "aria-current": "page" } : {}),
 				title: `${model.name}: ${model.line}`,
 				"data-session-row": model.key,
 				...(href
@@ -271,7 +336,8 @@ export class SessionList {
 							onclick: (event: MouseEvent) => {
 								if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
 								event.preventDefault();
-								openTarget(this.#company, model.target);
+								if (model.target) openTarget(this.#company, model.target);
+								else location.hash = href;
 							},
 						}
 					: {}),
@@ -287,4 +353,26 @@ export class SessionList {
 		if (focused) queueMicrotask(() => el.isConnected && el.focus({ preventScroll: true }));
 		return el;
 	}
+}
+
+export function openNeeds(company: CompanyController, view: CompanySessionsView | undefined): readonly CompanyNeed[] {
+	const agreed = agreementsOf(company)?.state.view;
+	const answered = new Set(
+		[...(agreed?.standing ?? []), ...(agreed?.past ?? [])]
+			.filter((item) => !item.needsYou)
+			.map((item) => item.agreementId),
+	);
+	return (view?.needs ?? []).filter((need) => need.kind !== "agreement" || !answered.has(need.sessionId ?? ""));
+}
+
+export function hasAgreementCard(company: CompanyController, need: CompanyNeed): boolean {
+	const standing = agreementsOf(company)?.state.view?.standing ?? [];
+	return need.kind === "agreement" && standing.some((item) => item.agreementId === need.sessionId);
+}
+
+export function mailboxHref(company: CompanyController): string | undefined {
+	const inbox = surfacesOf(company)?.state.surfaces.find(
+		(surface) => surface.status === "active" && surfaceLookOf(surface).kind === "inbox",
+	);
+	return inbox ? surfaceHash(company.profile.profileId, inbox.slug) : undefined;
 }

@@ -110,6 +110,10 @@ export function surfaceFigureOf(surface: Pick<SurfaceSummary, "icon">, look: Sur
 	return KIND_SPECS[look.kind].figure;
 }
 
+export function surfaceKindEmblem(kind: SurfaceKind): Emblem {
+	return KIND_SPECS[kind].emblem;
+}
+
 export function surfaceKindSubtitle(kind: SurfaceKind): string {
 	return t(KIND_SPECS[kind].subtitle);
 }

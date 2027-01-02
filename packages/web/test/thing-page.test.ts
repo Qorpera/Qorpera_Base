@@ -1,0 +1,136 @@
+// @vitest-environment jsdom
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CompanyController } from "../src/app/company.ts";
+import { ThingPage } from "../src/app/views/thing-page.ts";
+import { fixture, profileA, team, userA } from "./fixtures.ts";
+import { fakeClient, fakeSiteHosting, HOSTED_SITE, storeWith, summary, workspace } from "./surface-fixtures.ts";
+
+const cleanup: (() => void)[] = [];
+afterEach(() => {
+	for (const clean of cleanup.splice(0).reverse()) clean();
+	document.body.replaceChildren();
+});
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+async function opened(surface = summary(), manage = true) {
+	const { api } = fixture();
+	const company = new CompanyController(api, profileA, userA.id);
+	company.store.set({ loading: false, team });
+	const setAutoPublish = vi.fn(async (_id: string, enabled: boolean) => summary({ ...surface, autoPublish: enabled }));
+	const store = storeWith(
+		fakeClient({
+			listSurfaces: vi.fn(async () => [surface]),
+			getSurfaceWorkspace: vi.fn(async () => workspace([], { surface })),
+			setSurfaceAutoPublish: setAutoPublish,
+		}),
+		{ signal: company.signal },
+	);
+	await store.load();
+	const hosting = fakeSiteHosting();
+	const putLive = vi.fn(async () => undefined);
+	const history = vi.fn(async () => ({
+		publishedAt: "2027-01-04T11:00:00.000Z",
+		pieces: [
+			{
+				changeId: HOSTED_SITE,
+				sessionId: HOSTED_SITE,
+				title: "A booking button",
+				liveAt: "2027-01-04T10:50:00.000Z",
+				gone: { at: "2027-01-04T11:00:00.000Z", byUserId: userA.id },
+				decided: { how: "yes" as const, byUserId: userA.id, at: "2027-01-04T10:49:00.000Z" },
+			},
+			{
+				changeId: HOSTED_SITE,
+				sessionId: HOSTED_SITE,
+				title: "Prices",
+				liveAt: "2027-01-03T18:59:00.000Z",
+				gone: null,
+				decided: { how: "nobody" as const, byUserId: null, at: null },
+			},
+		],
+	}));
+	const page = new ThingPage(company, surface.slug, {
+		store,
+		mount: () => undefined,
+		address: () => undefined,
+		siteHosting: () => ({ siteId: HOSTED_SITE, client: hosting.client }),
+		managesSites: () => manage,
+		putLive,
+		history,
+	});
+	document.body.append(page.el);
+	cleanup.push(() => {
+		page.dispose();
+		store.dispose();
+		company.stop();
+	});
+	await settle();
+	page.update();
+	const press = () => page.el.querySelector<HTMLButtonElement>(".thing-page-more");
+	const sheet = () => page.el.querySelector<HTMLElement>(".surface-address-sheet")!;
+	return { page, press, sheet, putLive, setAutoPublish, ...hosting };
+}
+
+describe("the page of a thing", () => {
+	it("opens its address where it stands, and leads nowhere else for it", async () => {
+		const { page, press, sheet } = await opened();
+		expect([sheet().hidden, press()!.textContent]).toEqual([true, "Address and settings"]);
+		press()!.click();
+		await settle();
+		expect([sheet().hidden, press()!.getAttribute("aria-expanded")]).toEqual([false, "true"]);
+		expect([...sheet().querySelectorAll(".surface-address-row-label")].map((row) => row.textContent)).toContain(
+			"Goes live as soon as you have said yes",
+		);
+		expect(sheet().textContent).not.toMatch(/Environment & secrets|Code source/);
+		expect([...page.el.querySelectorAll("a")].map((link) => link.getAttribute("href"))).not.toContain(
+			expect.stringContaining("/surface/"),
+		);
+		press()!.click();
+		expect([sheet().hidden, press()!.getAttribute("aria-expanded")]).toEqual([true, "false"]);
+	});
+
+	it("puts what has its yes live before the site is open to everybody, and leaves the switch as it is", async () => {
+		const { press, sheet, putLive, setAutoPublish, client } = await opened(summary({ unpublishedChangeCount: 1 }));
+		press()!.click();
+		await settle();
+		sheet().querySelector<HTMLButtonElement>(".surface-address-go")!.click();
+		sheet().querySelector<HTMLButtonElement>(".surface-address-go")!.click();
+		for (let turn = 0; turn < 6; turn++) await settle();
+		expect(putLive).toHaveBeenCalledOnce();
+		expect(client.setPublic).toHaveBeenCalledOnce();
+		expect(putLive.mock.invocationCallOrder[0]).toBeLessThan(
+			vi.mocked(client.setPublic).mock.invocationCallOrder[0]!,
+		);
+		expect(setAutoPublish).not.toHaveBeenCalled();
+	});
+
+	it("does not open the site to everybody when that did not go live", async () => {
+		const { press, sheet, putLive, client } = await opened(summary({ unpublishedChangeCount: 1 }));
+		putLive.mockResolvedValueOnce("It did not go." as unknown as undefined);
+		press()!.click();
+		await settle();
+		sheet().querySelector<HTMLButtonElement>(".surface-address-go")!.click();
+		sheet().querySelector<HTMLButtonElement>(".surface-address-go")!.click();
+		for (let turn = 0; turn < 6; turn++) await settle();
+		expect(client.setPublic).not.toHaveBeenCalled();
+	});
+
+	it("says of every piece when it went live, who decided, and who took it back", async () => {
+		const { page } = await opened();
+		await settle();
+		const lines = [...page.el.querySelectorAll(".thing-page-pieces li")].map((item) =>
+			[...item.children].map((part) => part.textContent),
+		);
+		expect(lines.map(([title]) => title)).toEqual(["A booking button", "Prices"]);
+		expect(lines[0]![2]).toMatch(/^You said yes .+\.$/);
+		expect(lines[0]![3]).toMatch(/^You took it back .+\.$/);
+		expect(lines[1]![2]).toBe("Nobody said yes: it went live by itself.");
+		expect(lines[1]![1]).not.toBe(lines[0]![1]);
+	});
+
+	it("offers no address where there is none", async () => {
+		const { press } = await opened(summary({ liveUrl: null }));
+		expect(press()).toBeNull();
+	});
+});

@@ -46,6 +46,7 @@ function setup() {
 			invitations: 0,
 			route: { name: "company", profileId: profileA.profileId, section: "chat", id: session.sessionId },
 			openSettings() {},
+			openPlans() {},
 			openFeedback() {},
 			openFriends() {},
 		});

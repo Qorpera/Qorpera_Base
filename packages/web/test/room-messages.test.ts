@@ -109,7 +109,7 @@ describe("room messages use the public room admission contract", () => {
 			if (change === "inactive") f.room.status = "closed";
 			if (change === "member") f.room.members[0]!.id = userB.id;
 			if (change === "duplicate") f.fetch.mockResolvedValueOnce(Response.json([f.room, f.room]));
-			await expect(f.client.post(f.input)).rejects.toThrow("Refresh the conversation");
+			await expect(f.client.post(f.input)).rejects.toThrow("could not be confirmed");
 			expect(f.fetch).toHaveBeenCalledTimes(1);
 		},
 	);
@@ -125,7 +125,7 @@ describe("room messages use the public room admission contract", () => {
 				f.fetch
 					.mockResolvedValueOnce(Response.json([f.room]))
 					.mockResolvedValueOnce(Response.json({ ...f.receipt, runId: id(100) }));
-			await expect(f.client.post(f.input)).rejects.toThrow("Refresh the conversation");
+			await expect(f.client.post(f.input)).rejects.toThrow("could not be confirmed");
 			expect(f.fetch).toHaveBeenCalledTimes(2);
 		},
 	);
@@ -193,7 +193,7 @@ describe("room messages use the public room admission contract", () => {
 			throw new Error("Room changed");
 		});
 		response.resolve(Response.json(f.receipt));
-		await expect(pending).rejects.toThrow("Refresh the conversation");
+		await expect(pending).rejects.toThrow("could not be confirmed");
 	});
 	it.each([401, 403])("preserves safe permission status%s without leaking server details", async (status) => {
 		const f = setup();
@@ -217,14 +217,12 @@ describe("room messages use the public room admission contract", () => {
 		f.fetch.mockResolvedValueOnce(Response.json({ code: "QRC04", message: "server words" }, { status: 409 }));
 		await expect(f.client.post(input)).rejects.toMatchObject({ code: "QRC04", status: 409 });
 		f.fetch.mockResolvedValueOnce(Response.json({ code: "55000", message: "server words" }, { status: 409 }));
-		await expect(f.client.post(input)).rejects.toThrow("Room message could not be confirmed.");
+		await expect(f.client.post(input)).rejects.toThrow("The message could not be confirmed.");
 	});
 	it("never retries uncertain admission and bounds delayed authentication", async () => {
 		const f = setup();
 		f.fetch.mockResolvedValueOnce(Response.json([f.room])).mockRejectedValueOnce(new Error("private server detail"));
-		await expect(f.client.post(f.input)).rejects.toThrow(
-			"Room message could not be confirmed. Refresh the conversation before trying again.",
-		);
+		await expect(f.client.post(f.input)).rejects.toThrow("The message could not be confirmed. Try again.");
 		expect(f.fetch).toHaveBeenCalledTimes(2);
 		vi.useFakeTimers();
 		const original = await f.cloud.supabase.auth.getSession(),
@@ -246,6 +244,6 @@ describe("room messages use the public room admission contract", () => {
 		);
 		expect(f.current).toHaveBeenCalledWith(id(91));
 		f.receipt.roomId = id(999);
-		await expect(f.client.post({ ...f.input, skipDiscovery: true })).rejects.toThrow("Refresh the conversation");
+		await expect(f.client.post({ ...f.input, skipDiscovery: true })).rejects.toThrow("could not be confirmed");
 	});
 });

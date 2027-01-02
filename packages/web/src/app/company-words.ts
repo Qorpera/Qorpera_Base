@@ -38,11 +38,29 @@ export function ago(iso: string, now: number): string {
 	return formatPresentationDate(new Date(iso), days < 300 ? "short-date" : "full-date");
 }
 
+function clock(date: Date): string {
+	const time = formatPresentationDate(date, "time");
+	return presentationLocale().startsWith("da") ? `kl.\u00a0${time}` : time;
+}
+
+export function plainClock(time: string): string {
+	const words = new Intl.DateTimeFormat(presentationLocale(), {
+		hour: "2-digit",
+		minute: "2-digit",
+		timeZone: "UTC",
+	}).format(new Date(`1970-01-01T${time.slice(0, 5)}:00Z`));
+	return presentationLocale().startsWith("da") ? `kl.\u00a0${words}` : words;
+}
+
+export function clockWords(iso: string, now: number): string {
+	return whenWords(iso, now);
+}
+
 export function whenWords(iso: string, now: number): string {
 	const date = new Date(iso);
 	const day = presentationDay(date);
 	const today = presentationDay(new Date(now));
-	const time = formatPresentationDate(date, "time");
+	const time = clock(date);
 	if (day === today) return time;
 	if (day === previousDay(today)) return t("yesterday {time}", { time });
 	const week = Math.abs(now - date.getTime()) < 6 * 24 * 60 * MINUTE;
@@ -59,7 +77,7 @@ export function length(seconds: number): string {
 }
 
 export function workName(work: CompanyWork, names: CompanyNames): string {
-	if (work.kind === "stranger") return t("Tries it as a stranger");
+	if (work.kind === "stranger") return t("Tries it as a newcomer would");
 	if (work.kind === "merge") return t("Puts finished work together");
 	if (work.kind === "agent") return work.staffAgentId ? names.agent(work.staffAgentId) : t("An agent");
 	return work.title ?? work.surfaceTitle ?? t("A session");
@@ -100,6 +118,10 @@ export function workLine(work: CompanyWork, names: CompanyNames, now: number): s
 }
 
 export function needName(need: CompanyNeed, names: CompanyNames): string {
+	if (need.kind === "letter") return t("A letter to {name}", { name: need.what ?? "" });
+	if (need.kind === "letter_failed") return t("Not sent: letter to {name}", { name: need.what ?? "" });
+	if (need.kind === "letter_unsure") return t("Maybe sent: letter to {name}", { name: need.what ?? "" });
+	if (need.kind === "agreement") return need.title ?? t("Something we have promised");
 	if (need.staffAgentId) return names.agent(need.staffAgentId);
 	return need.title ?? need.surfaceTitle ?? t("A session");
 }
@@ -134,6 +156,12 @@ export function needLine(need: CompanyNeed): string {
 				: t("{count} changes are ready to go live", { count: need.count });
 		case "publish_failed":
 			return t("Could not go live");
+		case "letter":
+		case "letter_failed":
+		case "letter_unsure":
+			return need.title || t("No subject");
+		case "agreement":
+			return t("Somebody outside waits for us");
 		case "failed":
 			return need.what
 				? `${t("Stopped, and this is not confirmed: {what}", { what: need.what })}${more}`
@@ -366,6 +394,7 @@ export interface DayFact {
 	readonly label: string;
 	readonly value: string;
 	readonly note?: string;
+	readonly letters?: true;
 }
 
 const FACTS_SHOWN = 3;
@@ -373,6 +402,7 @@ const FACTS_SHOWN = 3;
 export function dayWords(
 	day: CompanyDay,
 	names: CompanyNames,
+	now = Date.now(),
 ): {
 	readonly title: string;
 	readonly facts: readonly DayFact[];
@@ -383,8 +413,12 @@ export function dayWords(
 	const still = length(Math.max(0, day.seconds - day.atWorkSeconds));
 	const facts: DayFact[] = [
 		day.atWorkSeconds >= 60
-			? { label: t("At work"), value: length(day.atWorkSeconds), note: t("stood still {still}", { still }) }
-			: { label: t("At work"), value: t("Nobody"), note: t("stood still {still}", { still }) },
+			? {
+					label: t("The company worked"),
+					value: length(day.atWorkSeconds),
+					note: t("stood still {still}", { still }),
+				}
+			: { label: t("The company worked"), value: t("Not at all"), note: t("stood still {still}", { still }) },
 	];
 	const live = day.live.filter((item) => !item.ownHost && !item.opened);
 	const opened = day.live.filter((item) => item.opened);
@@ -394,7 +428,12 @@ export function dayWords(
 	if (live.length) {
 		const changes = live.reduce((sum, item) => sum + item.changes, 0);
 		const without = live.reduce((sum, item) => sum + item.withoutYes, 0);
-		const yesBy = live.every((item) => item.yesBy === names.me);
+		const yours = live.reduce((sum, item) => sum + (item.yours ?? (item.yesBy === names.me ? item.changes : 0)), 0);
+		const at = live
+			.flatMap((item) => (item.yoursAt ? [item.yoursAt] : []))
+			.sort()
+			.at(-1);
+		const time = at ? clockWords(at, now) : "";
 		facts.push({
 			label: t("Went live"),
 			value: titles(live),
@@ -404,9 +443,18 @@ export function dayWords(
 					? without === changes
 						? t("without a yes")
 						: t("{count} without a yes", { count: without })
-					: yesBy
-						? t("you said yes")
-						: "",
+					: "",
+				yours === 0
+					? ""
+					: yours === changes
+						? time
+							? t("you said yes {time}", { time })
+							: t("you said yes")
+						: time
+							? yours === 1
+								? t("you said yes to 1 of them {time}", { time })
+								: t("you said yes to {count} of them, last {time}", { count: yours, time })
+							: t("you said yes to {count} of them", { count: yours }),
 			]
 				.filter(Boolean)
 				.join(", "),
@@ -424,7 +472,7 @@ export function dayWords(
 	const [first, ...others] = day.strangerCan;
 	if (first)
 		facts.push({
-			label: t("A stranger tried it, and it works"),
+			label: t("Tried by another agent, and it works"),
 			value: first,
 			...(others.length ? { note: t("and {count} more", { count: others.length }) } : {}),
 		});
@@ -454,16 +502,30 @@ export function dayWords(
 					? t("1 thing done there")
 					: t("{count} things done there", { count: day.privateActs }),
 		});
-	if (day.mailsSent > 0)
+	if (day.mailsSent > 0 || day.mailsWait > 0)
 		facts.push({
-			label: t("Emails"),
-			value: day.mailsSent === 1 ? t("1 went out") : t("{count} went out", { count: day.mailsSent }),
+			label: t("Letters"),
+			value: [
+				day.mailsSent === 0
+					? ""
+					: day.mailsSent === 1
+						? t("1 went out")
+						: t("{count} went out", { count: day.mailsSent }),
+				day.mailsWait === 0
+					? ""
+					: day.mailsWait === 1
+						? t("1 waits for your yes")
+						: t("{count} wait for your yes", { count: day.mailsWait }),
+			]
+				.filter(Boolean)
+				.join(" · "),
+			letters: true,
 		});
 	return {
 		title:
 			day.seconds >= 86_000 ? t("Last 24 hours") : t("Since it began, {long} ago", { long: length(day.seconds) }),
-		facts: facts.slice(0, FACTS_SHOWN),
-		more: facts.slice(FACTS_SHOWN),
+		facts: facts.filter((fact, index) => index < FACTS_SHOWN || fact.letters),
+		more: facts.slice(FACTS_SHOWN).filter((fact) => !fact.letters),
 		...(facts.length === 1
 			? { nothing: t("As far as Qorpera can see, nothing changed for anybody outside the company.") }
 			: {}),
@@ -521,7 +583,7 @@ export function stateWords(state: MadeState, mayDecide: boolean): string {
 	}
 }
 
-export function thingLine(thing: CompanyThing, now: number, mayDecide: boolean): string {
+export function thingLine(thing: CompanyThing, now: number, mayDecide: boolean, maker?: string): string {
 	if (thing.kind === "mail") {
 		const when = thing.at ? ago(thing.at, now) : "";
 		return thing.lastTitle ? t("To {name}, {when}", { name: thing.lastTitle, when }) : when;
@@ -534,8 +596,10 @@ export function thingLine(thing: CompanyThing, now: number, mayDecide: boolean):
 			? t("1 change waits for a member's yes")
 			: t("{count} changes wait for a member's yes", { count });
 	}
-	if (thing.tried) return t("A stranger is trying it");
-	return thing.at ? t("Changed {when}", { when: ago(thing.at, now) }) : "";
+	if (thing.tried) return t("Another agent is trying it");
+	if (!thing.at) return "";
+	const when = ago(thing.at, now);
+	return maker ? t("{name} changed it {when}", { name: maker, when }) : t("Changed {when}", { when });
 }
 
 export type ThingGroup = "pages" | "documents" | "mail";

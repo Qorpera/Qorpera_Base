@@ -11,8 +11,8 @@ import {
 	type ThreadAgreement,
 	type ThreadBoxAsk,
 	type ThreadBoxTalk,
+	type ThreadLetterOther,
 	type ThreadMemoryStore,
-	type ThreadOtherLetter,
 	type ThreadThing,
 	type ThreadWord,
 } from "@qorpera/contracts";
@@ -995,6 +995,9 @@ function streamFailure(stream: ClaudeWorkerStream, context: CloudThreadTurnConte
 	return stream.result ? failed("THREAD_CLAUDE_FAILED", "provider_failed") : null;
 }
 
+const AFTER_A_YES =
+	"The answer comes back to you here. After a yes you hear either that it has been done for you, or that you may do it now, and then you get the exact arguments for it.";
+
 const LETTERS_CLOSED =
 	"Not sent. Nobody here is told of an agreement by mail at the moment, so no letter goes out. Write the whole letter out here, and ask with `ask_member` whether somebody sends it.";
 
@@ -1010,7 +1013,7 @@ function threadMailTool(tool: CloudNativeTool): CloudNativeTool {
 
 const OTHERS_LETTER_CHARS = 600;
 
-function threadOthersWrote(others: readonly ThreadOtherLetter[]): string {
+function threadOthersWrote(others: readonly ThreadLetterOther[]): string {
 	const lines = others.slice(0, 8).map(({ by, at, to, subject, says, state }) => {
 		const letter = { by, at, to, subject, says: [...says].slice(0, OTHERS_LETTER_CHARS).join(""), state };
 		return `- ${JSON.stringify(letter).replace(/\s+/g, " ")}`;
@@ -1041,7 +1044,7 @@ function threadReview(
 ): CloudNativeActionReview {
 	const review = context.review!;
 	let agreements = turn.agreements;
-	let others: readonly ThreadOtherLetter[] = [];
+	let others: readonly ThreadLetterOther[] = [];
 	const gate = (): CloudActionReviewGate =>
 		new CloudActionReviewGate({
 			binding: context.binding,
@@ -1081,7 +1084,7 @@ function threadReview(
 				if (asked.held) return { run: false, text: asked.says! };
 				others = asked.others;
 			}
-			return await gate().check(call, signal);
+			return await gate().check({ ...call, repeat: AFTER_A_YES, repeatElsewhere: AFTER_A_YES }, signal);
 		},
 	};
 }

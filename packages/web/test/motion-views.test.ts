@@ -93,6 +93,7 @@ describe("rail rows that come back", () => {
 				auth,
 				invitations: 0,
 				openSettings: () => {},
+				openPlans: () => undefined,
 				openFeedback: () => {},
 				openFriends: () => {},
 			});
