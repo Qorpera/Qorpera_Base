@@ -88,7 +88,7 @@ begin
 	end loop;
 end $$;
 
-select pg_temp.base_assert((select string_agg(listed.key, ', ' order by listed.key) from (values ('code/acme/shop/worktrees/w1/claude.md'), ('code/acme/shop/worktrees/w1/packages/web/agents.md'), ('code/acme/shop/worktrees/w1/.claude/settings.json'), ('code/acme/shop/worktrees/w1/.mcp.json'), ('code/acme/shop/main/claude.md'),
+select pg_temp.base_assert((select string_agg(listed.key, ', ' order by listed.key) from (values ('code/acme/shop/worktrees/w1/claude.md'), ('code/acme/shop/worktrees/w1/packages/web/agents.md'), ('code/acme/shop/worktrees/w1/.claude/settings.json'), ('code/acme/shop/worktrees/w1/.mcp.json'), ('code/acme/shop/main/claude.md'), ('code/acme/shop/repo.git/refs/heads/qorpera/claude.md'), ('code/company/desk/repo.git/refs/heads/.claude/x'),
 	('claude.md.txt'), ('my-claude.md'), ('marketing/agents'), ('marketing/claude/plan.md')) as listed(key) where public.qorpera_folder_coding_protected(listed.key)) is null, '4: inside an app''s repository such a file is the app''s, and another name is another name');
 select pg_temp.base_assert((select string_agg(listed.key, ', ' order by listed.key) from (values ('qorperaos/vision'), ('qorperaos/skills'), ('code/claude.md'), ('code/acme/agents.md'), ('code/acme/shop/claude.md'), ('code/acme/shop/.claude/settings.json'), ('code/acme/shop/worktrees/claude.md'), ('.claude/skills/x/skill.md'),
 	('marketing/claude.md'), ('marketing/spring/.claude/agents/x.md'), ('code/company/desk/worktrees/w1/claude.md'), ('code/company/desk/worktrees/w1/a/.claude/x')) as listed(key) where not public.qorpera_folder_coding_protected(listed.key)) is null, '4: everywhere else it is for members');
