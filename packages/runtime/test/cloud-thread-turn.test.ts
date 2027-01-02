@@ -264,13 +264,30 @@ describe("a turn with more in it than this runtime knows", () => {
 		expect(f.claudes[0]?.heard[0]).toContain(word!.says);
 	});
 
+	it("reads why nobody can open a hand-in, also for a reason that is new", async () => {
+		const [handIn] = exampleTurn.handIns;
+		const heard = async (cannotOpen: unknown) => {
+			const f = await threadTurnFixture({
+				turn: { handIns: [{ ...handIn!, state: "waiting", cannotOpen }] } as never,
+			});
+			expect((await f.run()).error).toBeUndefined();
+			return f.claudes[0]!.heard[0]!;
+		};
+		const since = "2027-01-06T07:00:00.000Z";
+		expect(await heard({ kind: "our_server", since })).toContain("Qorpera's own server could not start it");
+		expect(await heard({ kind: "the_moon", since, later: 1 })).toContain("nobody knows why yet");
+		expect(await heard(null)).not.toContain("nobody could open it");
+	});
+
 	it.each([
 		{ previewWithout: "MAP_KEY" },
 		{ previewWithout: [1] },
 		{ previewWithout: [""] },
 		{ previewWithoutDatabase: "" },
 		{ previewWithoutDatabase: ["till_db"] },
-	])("is refused with names that are none (%#)", async (without) => {
+		{ cannotOpen: "our_server" },
+		{ cannotOpen: { kind: "our_server" } },
+	])("is refused with what cannot be read (%#)", async (without) => {
 		const [handIn] = exampleTurn.handIns;
 		const f = await threadTurnFixture({ turn: { handIns: [{ ...handIn!, ...without }] } as never });
 		expect((await f.run()).error).toBeDefined();

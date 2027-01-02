@@ -19,6 +19,7 @@ import {
 	type ThreadAgreementAsk,
 	type ThreadCallName,
 	type ThreadCalls,
+	type ThreadCannotOpen,
 	type ThreadFoundFalse,
 	type ThreadHandInAsk,
 	type ThreadLeaves,
@@ -115,6 +116,17 @@ export type ThreadTurnRead = Omit<ThreadTurn, "memoryKey" | "agreements" | "lett
 	readonly letters: readonly (Omit<ThreadLetter, "letterId"> & { readonly letterId: string | null })[];
 };
 
+const CANNOT_OPEN_KINDS = ["does_not_start", "no_hours", "no_machine", "our_upload", "our_server"] as const;
+
+function parseCannotOpen(value: unknown, label: string): ThreadCannotOpen {
+	const cannot = parseRecord(value, label);
+	return {
+		kind: CANNOT_OPEN_KINDS.find((kind) => kind === cannot.kind) ?? "unknown",
+		...(cannot.saw === undefined ? {} : { saw: text(cannot.saw, `${label}.saw`, 4_000) }),
+		since: text(cannot.since, `${label}.since`, 64),
+	};
+}
+
 function parseAgreement(value: unknown, label: string): ThreadAgreement {
 	const agreement = parseRecord(value, label);
 	const outside = parseRecord(agreement.with, `${label}.with`);
@@ -207,6 +219,9 @@ export function parseThreadTurn(
 					: {
 							previewWithoutDatabase: text(handIn.previewWithoutDatabase, `${label}.previewWithoutDatabase`, 63),
 						}),
+				...(handIn.cannotOpen === undefined || handIn.cannotOpen === null
+					? {}
+					: { cannotOpen: parseCannotOpen(handIn.cannotOpen, `${label}.cannotOpen`) }),
 			};
 		}),
 		heardTo: count(turn.heardTo, "turn.heardTo"),

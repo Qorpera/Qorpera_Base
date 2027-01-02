@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- `cannotOpen` on `ThreadHandInBrief` (`ThreadCannotOpen`, `threads.ts`, migration `20261001539000`): why nobody can open the preview of a hand-in, in the turn of its thread.
 - `previewWithoutDatabase` on `ThreadHandInBrief` (`threads.ts`): the linked company database the preview of an open hand-in does not read, because nobody has named it for agents.
 - `previewWithout` on `ThreadHandInBrief` (`threads.ts`): the names of the secrets the preview of an open hand-in runs without. It says nothing about the thread's shell, which is `notReleased`.
 - What nobody could try without a key (`threads.ts`): `ThreadPartUntried`, and `untried` on `ThreadHandIn` with the parts and what was seen of the rest. The stranger of a thread's hand-in reports it with the status `skipped`, for the keys its turn names in `keys` alone. It counts neither as tried nor as a failed try.
