@@ -1244,6 +1244,44 @@ describe("reviewing website proposals", () => {
 			done();
 		});
 
+		it("still says what is shown together when the repository has moved, because that picture stands", async () => {
+			const { store, press, text, done } = await sitePanel({
+				shown: {
+					...externalWebsite,
+					liveHeadSha: "a".repeat(40),
+					hasUnpublishedChanges: true,
+					unpublishedChangeCount: 1,
+				},
+				recentHistory: [layer("landed", "New footer", "footer-change", "merged")],
+				website: websitePreview,
+				sessions: two(),
+				off: true,
+			});
+			await press(`layer:${HERO}`);
+			expect(store.layerPreviewIssue(SURFACE)).toBe("changed");
+			expect(text(".surface-site-together")).toMatch(/^Shows 2 changes together: New hero and /);
+			done();
+		});
+
+		it("does not say that two are shown together while they clash", async () => {
+			const { store, client, press, text, settle, done } = await sitePanel({ sessions: two(), off: true });
+			await press(`layer:${HERO}`);
+			const real = vi.mocked(client.setPreviewSelection).getMockImplementation()!;
+			vi.mocked(client.setPreviewSelection).mockImplementation(async (id, selection) => {
+				const state = await real(id, selection);
+				return { ...state, primary: { ...state.primary, status: "conflicted" } };
+			});
+			await press(`layer:${SUMMIT}`);
+			expect(store.layerPreviewIssue(SURFACE)).toBe("conflicted");
+			expect(text(".surface-site-publish-idle")).toContain("These changes clash.");
+			expect(text(".surface-site-together")).toBeNull();
+			vi.mocked(client.setPreviewSelection).mockImplementation(real);
+			await store.retryPreview(SURFACE);
+			await settle();
+			expect(text(".surface-site-together")).toBe("Shows 2 changes together: New hero and Summit plan");
+			done();
+		});
+
 		it("says which one holds the press back for the others", async () => {
 			const unchecked = { ...layer(SUMMIT, "Summit plan", SUMMIT_CHANGE), approvalBlock: "verification" as const };
 			const { text, press, done } = await sitePanel({

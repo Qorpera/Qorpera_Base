@@ -1335,7 +1335,8 @@ export class SurfaceSitePanel {
 			...landed,
 		];
 		const count = going.reduce((sum, { changes }) => sum + changes.length, landed.length + unnamed);
-		if (count < 2 || store.state.mode === "live" || store.isShownBeingBuilt(surface.id)) return { count, says: "" };
+		const stands = this.#host.previewReady(surface.id) || store.layerPreviewIssue(surface.id) === "changed";
+		if (count < 2 || store.state.mode === "live" || !stands) return { count, says: "" };
 		const named = unnamed ? [...titles, t("{count} more", { count: unnamed })] : titles;
 		return {
 			count,
