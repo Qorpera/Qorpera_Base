@@ -104,6 +104,16 @@ begin
 	perform pg_temp.lu_is('5: what she writes afterwards is a new one', pg_temp.lu(), 'Anna: Letter 2 (1)');
 	perform pg_temp.base_assert((pg_temp.lu_lines() #>> '{0,since}')::timestamptz = (select received_at from public.qorpera_mail_received where subject = 'Letter 2'), '5: and has waited since then');
 
+	perform pg_temp.lu_letter(21, 'Anna <anna@example.org>', '{"inReplyTo": "<1@mail.example.test>", "references": ["<1@mail.example.test>"], "automated": true, "precedence": "list", "listId": "<info.example.org>", "listUnsubscribe": "<https://example.org/off>"}');
+	perform pg_temp.lu_is('5: one who writes from a group address is a person where the company has written', pg_temp.lu(), 'Anna: Letter 21 (2)');
+	perform pg_temp.lu_letter(22, 'Anna <anna@example.org>', '{"inReplyTo": "<1@mail.example.test>", "references": ["<1@mail.example.test>"], "automated": true, "listId": "<info.example.org>", "autoSubmitted": "auto-replied"}');
+	perform pg_temp.lu_letter(23, 'Anna <anna@example.org>', '{"inReplyTo": "<1@mail.example.test>", "references": ["<1@mail.example.test>"], "automated": true, "listId": "<info.example.org>", "precedence": "bulk"}');
+	perform pg_temp.lu_letter(24, 'Anna <anna@example.org>', '{"inReplyTo": "<1@mail.example.test>", "references": ["<1@mail.example.test>"], "automated": true}');
+	perform pg_temp.lu_is('5: but what answers by itself is not, through a list or without', pg_temp.lu(), 'Anna: Letter 21 (2)');
+	set local session_replication_role = replica;
+	delete from public.qorpera_mail_received where subject in ('Letter 21', 'Letter 22', 'Letter 23', 'Letter 24');
+	set local session_replication_role = origin;
+
 	perform pg_temp.lu_puts(2, 'archive');
 	perform pg_temp.lu_is('6: one that is archived is done with', pg_temp.lu(), 'none');
 	perform pg_temp.lu_puts(2, 'unarchive');
@@ -161,3 +171,12 @@ begin
 	perform pg_temp.lu_is('9: and the link opens the conversation', pg_temp.cis_member(pg_temp.lu_owner(), format('select public.qorpera_member_mail_thread(%L, %L, null)', pg_temp.cwf_environment(),
 		(select line.value ->> 'mailThread' from jsonb_array_elements(v -> 'needs') as line(value) where line.value ->> 'kind' = 'letter_unanswered'))) #>> '{messages,0,subject}', 'Letter 1');
 end $$;
+rollback to savepoint lu_start;
+
+select pg_temp.base_assert((select count(*) = 3 from (values
+	(E'and not session.is_internal and session.state in (''needs_input'', ''ready'', ''failed'')\n', E'and not session.is_internal and session.thread_id is null and session.state in (''needs_input'', ''ready'', ''failed'')\n'),
+	(E'and public.qorpera_surface_turn_asked_by(held.itself) = p_user_id\n\t)\n', E'select ''agreement'', agreement.what,'),
+	(E'\t\t\t(card.told ->> ''count'')::integer, null, null, null::uuid, (card.told ->> ''sessionId'')::uuid,\n', E'(card.told ->> ''count'')::integer - letters.waiting')) as draft(looks_for, leaves)
+	cross join lateral (select pg_get_functiondef('public.qorpera_company_needs(uuid,uuid,timestamptz)'::regprocedure) as says) as needs
+	where (char_length(needs.says) - char_length(replace(needs.says, draft.looks_for, ''))) / char_length(draft.looks_for) = 1 or position(draft.leaves in needs.says) > 0),
+	'10: an older draft that goes live after this finds the text it looks for');

@@ -2843,6 +2843,8 @@ Members of the company only, signed in; everyone else gets the same refusal as f
   thrown away, while an answer waits for a yes (that has its own line), and when a routine was woken by the letter and its run did not break off. Automated
   letters, newsletters, codes for an account, blocked senders, members and the company's own mailboxes never stand there. **A mailbox kept in Gmail is left
   out:** an answer written in Gmail itself is not brought in, so nobody here can say that nobody has answered. Who wrote is what the sender calls itself.
+  Two prices. An agent that a routine woke and that read a letter and wrongly did nothing is not told of here. And somebody who writes for the first time from
+  a group address (an `info@` kept as a list) looks like a newsletter and does not stand here; in a conversation the company has written in, they do.
 - `places` is the sum over the `plans` that can pay for work here, as last reckoned. Of the check-in owner's own Claude plans these are the ones the company
   fills: the one in use, or all of them with `all_plans`, where a used-up plan has none and a refused or signed-out one is left out. Null where no plan says
   how many agents it has room for; then no number of places is shown.
