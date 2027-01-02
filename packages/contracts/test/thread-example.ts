@@ -579,6 +579,10 @@ export const threadExample = {
 			says: "Promise nothing yet: nobody here has said that they do it. Write that you will ask whoever does it here and come back to them. You hear when somebody has taken it.",
 		},
 	},
+	qorpera_thread_letter_asks: {
+		args: { p_binding: binding, p_request: { to: ["kim@example.invalid"], subject: "Wednesday", text: "We come." } },
+		answer: { schema: "qorpera.thread-letter/v1", held: false, says: null, others: [] },
+	},
 	qorpera_read_agreements: {
 		args: { p_profile_id: profile },
 		answer: { schema: "qorpera.agreements/v1", mails: false, needsYou: 1, standing: [agreement], past: [] },

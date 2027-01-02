@@ -455,6 +455,22 @@ export interface ThreadLetter {
 export const THREAD_SENT_LETTER_STATES = ["waits", "allowed", "on_its_way", "sent", "maybe_sent", "not_sent"] as const;
 export type ThreadSentLetterState = (typeof THREAD_SENT_LETTER_STATES)[number];
 
+export interface ThreadOtherLetter {
+	readonly by: string;
+	readonly at: string;
+	readonly to: readonly string[];
+	readonly subject: string;
+	readonly says: string;
+	readonly state: ThreadSentLetterState;
+}
+
+export interface ThreadLetterAsked {
+	readonly schema: "qorpera.thread-letter/v1";
+	readonly held: boolean;
+	readonly says: string | null;
+	readonly others: readonly ThreadOtherLetter[];
+}
+
 export const THREAD_LETTER_RESENDS = ["waits", "left"] as const;
 export type ThreadLetterResend = (typeof THREAD_LETTER_RESENDS)[number];
 
@@ -769,6 +785,11 @@ export interface ThreadCalls {
 		{ readonly p_binding: ThreadRunBinding; readonly p_agreement: ThreadAgreementAsk },
 		ThreadAgreementAnswer | ThreadRefused
 	>;
+	readonly qorpera_thread_letter_asks: ThreadCall<
+		"turn",
+		{ readonly p_binding: ThreadRunBinding; readonly p_request: unknown },
+		ThreadLetterAsked
+	>;
 	readonly qorpera_thread_hands_in: ThreadCall<
 		"turn",
 		{ readonly p_binding: ThreadRunBinding; readonly p_hand_in: ThreadHandInAsk },
@@ -881,6 +902,7 @@ export const THREAD_CALLS = {
 		args: { p_binding: "required", p_key: "required", p_number: "required", p_says: "required" },
 	},
 	qorpera_thread_agrees: { by: "turn", args: { p_binding: "required", p_agreement: "required" } },
+	qorpera_thread_letter_asks: { by: "turn", args: { p_binding: "required", p_request: "required" } },
 	qorpera_thread_hands_in: { by: "turn", args: { p_binding: "required", p_hand_in: "required" } },
 	qorpera_thread_found_false: { by: "turn", args: { p_binding: "required", p_found: "required" } },
 	qorpera_thread_leaves: { by: "turn", args: { p_binding: "required", p_heard_to: "required", p_leaves: "required" } },
