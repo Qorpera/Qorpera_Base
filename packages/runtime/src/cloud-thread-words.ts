@@ -149,11 +149,12 @@ const CANNOT_OPEN: Readonly<Record<Exclude<ThreadCannotOpen["kind"], "does_not_s
 const isItsToLookAt = (cannot: ThreadCannotOpen | undefined): boolean =>
 	cannot?.kind === "does_not_start" || cannot?.kind === "unknown";
 
-function cannotOpen({ cannotOpen: cannot }: ThreadHandInBrief): string {
+function cannotOpen({ cannotOpen: cannot, lastWord }: ThreadHandInBrief): string {
 	if (cannot === undefined) return "";
 	if (cannot.kind === "does_not_start") {
+		if (cannot.saw && oneLine(lastWord ?? "").includes(oneLine(cannot.saw))) return "";
 		const saw = cannot.saw ? ` What was seen: ${inQuotes(short(oneLine(cannot.saw), LAST_WORD_CHARS))}` : "";
-		return ` This version does not start, so nobody can say yes to it.${saw} It is not done: mend it and hand it in again.`;
+		return ` This version does not start, so nobody can say yes to it.${saw} It is not done: mend it and hand in a new one.`;
 	}
 	const yet = " Nobody can say yes to it yet, because nobody could open it";
 	if (cannot.kind === "unknown")

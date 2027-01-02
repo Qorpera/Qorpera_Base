@@ -328,7 +328,7 @@ function refusedOr<Answer>(
 	const answer = parseRecord(value, label);
 	if (!Object.hasOwn(answer, "refused")) return parse(answer);
 	return {
-		refused: oneOf(answer.refused, THREAD_REFUSALS, `${label}.refused`),
+		refused: THREAD_REFUSALS.find((known) => known === answer.refused) ?? "not_allowed",
 		says: text(answer.says, `${label}.says`, 2_000),
 	};
 }

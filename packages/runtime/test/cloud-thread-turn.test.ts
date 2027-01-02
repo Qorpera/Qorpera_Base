@@ -238,6 +238,36 @@ describe("the secrets of its things", () => {
 	});
 });
 
+describe("what the database refuses", () => {
+	const hears = async (answer: object) => {
+		let heard = "";
+		const f = await threadTurnFixture({
+			claude: [
+				async (claude) => {
+					f.database.answers.qorpera_thread_tells = [answer];
+					heard = JSON.parse(await claude.uses("tell_thread", { number: 2, says: "The price is there." })).content
+						.text;
+					return "Done.";
+				},
+			],
+		});
+		expect((await f.run()).error).toBeUndefined();
+		return heard;
+	};
+
+	it.each([
+		"Give the number of another thread: 2 (People nearby find us by themselves, without an advert and\u2026)",
+		`Somebody asked for this: "\u81ea\u884c\u8f66 \u{1F6B2}". ${"Say what you did about it. ".repeat(60)}`,
+	])("reaches the thread whole, in any script and at any length (%#)", async (says) => {
+		expect(await hears({ refused: "no_such_thread", says })).toBe(`REFUSED: ${says}`);
+	});
+
+	it("reaches it also for a reason that is new", async () => {
+		const says = "This commit was built and does not start.";
+		expect(await hears({ refused: "the_moon", says })).toBe(`REFUSED: ${says}`);
+	});
+});
+
 describe("a turn with more in it than this runtime knows", () => {
 	it("is read all the same, with what the preview of a hand-in runs without", async () => {
 		const [handIn] = exampleTurn.handIns;

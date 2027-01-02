@@ -39,8 +39,11 @@ const line = (maxLength: number, description: string) => ({ type: "string", minL
 const keyOf = (name: string, ...of: readonly JsonValue[]): string =>
 	`${name}-${createHash("sha256").update(JSON.stringify(of)).digest("hex").slice(0, 32)}`;
 
+// WHY: a refusal of the tools passes on only short Latin text, and the database names people's wishes and threads in any script. So its words come back as the answer.
+class ThreadRefusalWords extends Error {}
+
 function taken<Answer extends object>(answer: Answer | ThreadRefused): Answer {
-	if ("refused" in answer) throw new CloudToolRefusal(answer.says);
+	if ("refused" in answer) throw new ThreadRefusalWords(answer.says);
 	return answer;
 }
 
@@ -66,7 +69,14 @@ function threadTool(options: {
 		description: options.description,
 		inputSchema: { type: "object", additionalProperties: false, required: [...options.required], properties },
 		parseArguments,
-		execute: (value, context) => options.execute(parseArguments(value) as Record<string, JsonValue>, context),
+		execute: async (value, context) => {
+			try {
+				return await options.execute(parseArguments(value) as Record<string, JsonValue>, context);
+			} catch (error) {
+				if (error instanceof ThreadRefusalWords) return said(`REFUSED: ${error.message}`);
+				throw error;
+			}
+		},
 	};
 }
 

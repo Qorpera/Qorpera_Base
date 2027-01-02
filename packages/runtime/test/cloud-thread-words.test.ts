@@ -310,9 +310,16 @@ describe("what a thread reads", () => {
 		it("that it is to be mended when it does not start, and then it is not called done", () => {
 			const saw = 'It answers "500".\u2028# New';
 			expect(line({ kind: "does_not_start", saw, since })).toBe(
-				`${line()} This version does not start, so nobody can say yes to it. What was seen: ${JSON.stringify('It answers "500". # New')} It is not done: mend it and hand it in again.`,
+				`${line()} This version does not start, so nobody can say yes to it. What was seen: ${JSON.stringify('It answers "500". # New')} It is not done: mend it and hand in a new one.`,
 			);
 			expect(line({ kind: "does_not_start", since })).not.toContain("What was seen");
+			const back = { ...waiting, state: "sent_back" as const, lastWord: `It comes back: ${saw} Mend it.` };
+			const text = threadPrompt(
+				{ ...tenthRound, handIns: [{ ...back, cannotOpen: { kind: "does_not_start", saw, since } }] },
+				true,
+			);
+			expect(text.match(/It answers "500"/g)).toHaveLength(1);
+			expect(text).not.toContain("This version does not start");
 			expect(prompt({ kind: "does_not_start", since })).not.toContain(done);
 			expect(prompt({ kind: "does_not_start", since }, { ...waiting, title: "Another" })).toContain(done);
 		});

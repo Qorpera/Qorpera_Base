@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- What the database refuses a thread reaches it in its own words, in any script and at any length, also for a reason that is new (`cloud-thread-tools.ts`, `cloud-thread-calls.ts`).
 - A thread reads why nobody can open the preview of a hand-in (`cannotOpen`; `cloud-thread-calls.ts`, `cloud-thread-words.ts`, migration `20261001539000`): that it has nothing to mend when the fault is not its own, that it looks for itself when nobody knows why, and that the work is not done when it does not start. Beside what a preview runs without, it reads that the work has to open all the same.
 - A thread reads beside an open hand-in which company database its preview does not read, because nobody has named it for agents (`previewWithoutDatabase`; `cloud-thread-calls.ts`, `cloud-thread-words.ts`).
 - A thread reads beside each open hand-in which secrets its preview runs without, because nobody has released them for agents (`previewWithout`; `cloud-thread-calls.ts`, `cloud-thread-words.ts`).
