@@ -579,9 +579,32 @@ export function approvalBlockWords(block: ApprovalBlock): string {
 			return t("Related changes are reviewed together in the Co-Founder chat.");
 		case "cannot_open":
 			return t("Nobody has been able to open this, so nobody can say yes to it yet.");
+		case "other":
+			return t("There is no yes to this just now.");
 		default:
 			return t("These changes must pass checks before approval.");
 	}
+}
+
+export function showsAlone(
+	session: SurfaceSession,
+	workspace: Pick<SurfaceWorkspace, "activeSessions"> | undefined,
+	shownChangeIds: readonly string[],
+): boolean {
+	const own = session.changes.filter(isOpenChange);
+	const shown = new Set(shownChangeIds);
+	const landing = new Set(
+		(workspace?.activeSessions ?? []).flatMap(({ changes }) =>
+			changes.filter((change) => change.status === "merging").map(({ id }) => id),
+		),
+	);
+	if (!own.length || shownChangeIds.some((id) => !landing.has(id) && !own.some((change) => change.id === id)))
+		return false;
+	const groups = getSessionOptionGroups(session.changes);
+	return own.every(({ id, optionGroupKey }) => {
+		const options = optionGroupKey ? (groups.get(optionGroupKey) ?? []) : [];
+		return options.length < 2 ? shown.has(id) : options.filter((option) => shown.has(option.id)).length === 1;
+	});
 }
 
 export function isVerifyingSession(session: SurfaceSession): boolean {

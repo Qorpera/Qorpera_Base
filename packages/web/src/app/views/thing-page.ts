@@ -8,8 +8,7 @@ import { companySessionsOf } from "../company-sessions.ts";
 import { ago, clockWords, stateWords, whenWords } from "../company-words.ts";
 import { decidedWords } from "../decided-words.ts";
 import { sessionHash, surfaceHash, threadHash } from "../router.ts";
-import { othersShown } from "../session-words.ts";
-import { formatTrackTitle, isOpenChange, isRunningSession, type SurfacesStore } from "../surfaces-store.ts";
+import { formatTrackTitle, isOpenChange, isRunningSession, type SurfacesStore, showsAlone } from "../surfaces-store.ts";
 import { nowTone, threadLine } from "../thread-words.ts";
 import { type Threads, threadsOf } from "../threads.ts";
 import { fitPage } from "./fit-page.ts";
@@ -295,7 +294,7 @@ export class ThingPage {
 	#drawView(surface: SurfaceSummary, waiting: readonly SurfaceSession[]): void {
 		const picked = waiting.find((session) => session.id === this.#picked);
 		const frame = this.#store.workspace(surface.id)?.previewState.primary;
-		const exact = picked && frame && othersShown(picked, frame.toggledChangeIds) === 0;
+		const exact = picked && frame && showsAlone(picked, this.#store.workspace(surface.id), frame.toggledChangeIds);
 		const ready = frame?.status === "ready" && exact;
 		const key = picked ? (ready ? "door" : `waits:${picked.id}:${frame?.status}`) : "thing";
 		if (this.#shown?.key !== key) {

@@ -1288,21 +1288,51 @@ describe("what needs a person", () => {
 		});
 	});
 
-	it("holds the yes for the first minute while the picture is on its way, and then says it is being built", async () => {
+	it("has no yes as long as the picture is being built, and then a way on if none came", async () => {
 		const { surfaces, client, room } = await opened(page({ handIns: [] }), { state: "live" });
 		surfaces.setPreviewSelection.mockImplementation((() => new Promise(() => {})) as never);
 		client.page.mockResolvedValue(page({ handIns: [SITE] }));
 		await room.refresh();
 		await settle();
-		const yes = () =>
-			all(".thread-yes-acts button").find((item) => item.textContent === "Yes, put it live") as HTMLButtonElement;
-		expect([yes().disabled, text(".thread-yes-acts > p")]).toEqual([
-			true,
-			"The picture is on its way. You can say yes once you have seen it.",
-		]);
-		await vi.advanceTimersByTimeAsync(60_000);
-		expect([yes().disabled, text(".thread-yes-acts > p")]).toEqual([false, null]);
+		const acts = () => all(".thread-yes-acts button").map((item) => item.textContent);
+		const held = () => [
+			(all(".thread-yes-acts button")[0] as HTMLButtonElement).disabled,
+			text(".thread-yes-acts > p"),
+		];
+		const comes = "The picture is on its way. You can say yes once you have seen it.";
+		expect([acts()[0], held()]).toEqual(["Yes, put it live", [true, comes]]);
 		expect(text(".thread-yes-caption")).toContain("Being built, it takes a few minutes.");
+		await vi.advanceTimersByTimeAsync(9 * 60_000);
+		expect(held()).toEqual([true, comes]);
+		await vi.advanceTimersByTimeAsync(61_000);
+		expect(acts()).toEqual(["Open it again", "Ask for a change", "No"]);
+		expect(text(".thread-yes-note")).toBe("There is no picture of this version, so there is no yes to it yet.");
+	});
+
+	it("offers the old one anyway only once it can be seen", async () => {
+		const wishes: ThreadWishOnCard[] = [
+			{ ...PAGE.handIns[0]!.wishes[0]!, stands: "after", says: "Blue, please" } as ThreadWishOnCard,
+		];
+		const acts = () => all(".thread-yes-acts button").map((item) => item.textContent);
+		const seen = await opened(page({ handIns: [{ ...SITE, wishes }] }), { state: "live" });
+		expect(acts()).toContain("Put the old one live anyway");
+		seen.view.el.remove();
+		await opened(page({ handIns: [{ ...SITE, wishes }] }), {
+			state: "live",
+			prepare: (fake) => fake.setPreviewSelection.mockImplementation((() => new Promise(() => {})) as never),
+		});
+		expect(acts()).not.toContain("Put the old one live anyway");
+		expect(text(".thread-yes-acts > p")).toContain("The picture is on its way.");
+	});
+
+	it("lets the yes stand where there is nothing to look at, and says so", async () => {
+		await opened(page({ handIns: [SITE] }), {
+			website: { archetype: "studio", sourceKind: "folder", liveUrl: null },
+		});
+		expect(all(".thread-yes-may").map((item) => item.textContent)).toContain(
+			"There is nothing to look at in this one.",
+		);
+		expect((all(".thread-yes-acts button")[0] as HTMLButtonElement).disabled).toBe(false);
 	});
 
 	describe("opens exactly what its yes puts live", () => {
@@ -1421,6 +1451,115 @@ describe("what needs a person", () => {
 			await settle();
 			expect([door(), yes()!.disabled]).toEqual([true, false]);
 			expect(asked(surfaces)).toHaveLength(2);
+		});
+
+		it("and takes no yes to a picture of an app that has moved unseen: it says so and looks anew", async () => {
+			const head = { now: "1".repeat(40) };
+			const { surfaces } = await opened(page({ handIns: [SITE] }), {
+				state: "live",
+				website: { liveHeadSha: head.now },
+				prepare: (fake) => reads(fake, (space) => ({ surface: { ...space.surface, liveHeadSha: head.now } })),
+			});
+			head.now = "2".repeat(40);
+			await press("Yes, put it live");
+			expect(surfaces.answerShownWork).not.toHaveBeenCalled();
+			expect(text(".thread-yes-problem")).toBe(
+				"It has changed since you looked. Look at it again before you answer.",
+			);
+			expect([asked(surfaces).length, door()]).toEqual([2, true]);
+			await vi.advanceTimersByTimeAsync(2_000);
+			await press("Yes, put it live");
+			expect(surfaces.answerShownWork).toHaveBeenCalledOnce();
+		});
+
+		it("and looks at the page's own copy where the company hosts it elsewhere, and takes a no all the same", async () => {
+			const website = { commitSha: "1".repeat(40) };
+			const { surfaces } = await opened(page({ handIns: [SITE] }), {
+				state: "live",
+				prepare: (fake) =>
+					reads(fake, (space) => ({ previewState: { ...space.previewState, website: { ...website } } })),
+			});
+			website.commitSha = "2".repeat(40);
+			await press("Yes, put it live");
+			expect(surfaces.answerShownWork).not.toHaveBeenCalled();
+			website.commitSha = "3".repeat(40);
+			await vi.advanceTimersByTimeAsync(2_000);
+			await press("No");
+			document.querySelector<HTMLButtonElement>('.thread-no [type="submit"]')!.click();
+			await settle();
+			expect(surfaces.answerShownWork).toHaveBeenCalledOnce();
+		});
+
+		describe("and one that builds on another waiting change", () => {
+			const other = id(640);
+			const stands = (paths: readonly string[], base: object = {}) => ({
+				state: "live",
+				prepare: (fake: Fake) =>
+					reads(fake, (space) => ({
+						activeSessions: [
+							...space.activeSessions.map((one) => ({
+								...one,
+								changes: one.changes.map((change) => ({
+									...change,
+									affectedPaths: ["src/a.ts"],
+									previewBaseChangeIds: [other],
+								})),
+							})),
+							{
+								id: id(641),
+								title: "Opening hours",
+								state: "ready",
+								changes: [{ id: other, status: "staged", affectedPaths: paths }],
+								...base,
+							},
+						],
+					})),
+			});
+			const hold = () => text(".thread-yes-acts > p");
+
+			it("starts nothing by being looked at, has no yes, and says which one comes first", async () => {
+				const { surfaces } = await opened(page({ handIns: [SITE] }), stands(["src/a.ts"]));
+				expect(surfaces.setPreviewSelection).not.toHaveBeenCalled();
+				expect(hold()).toBe("It builds on another change. Say yes to “Opening hours” first.");
+				expect(yes()!.disabled).toBe(true);
+			});
+
+			it("is shown alone where the two share no file, or the other one is being put in", async () => {
+				const apart = await opened(page({ handIns: [SITE] }), stands(["src/b.ts"]));
+				expect([asked(apart.surfaces), hold()]).toEqual([[[SITE.changeId]], null]);
+				document.body.replaceChildren();
+				const landing = { changes: [{ id: other, status: "merging", affectedPaths: ["src/a.ts"] }] };
+				const going = await opened(page({ handIns: [SITE] }), stands(["src/a.ts"], landing));
+				expect([asked(going.surfaces), hold()]).toEqual([[[SITE.changeId]], null]);
+			});
+
+			it.each([
+				["at work", { state: "running" }, "It can be seen once “Opening hours” is finished."],
+				[
+					"being checked",
+					{ state: "needs_input", approvalBlock: "verification" },
+					"It can be seen once “Opening hours” is finished.",
+				],
+				[
+					"asking",
+					{ state: "needs_input", question: { text: "Blue?", options: [] } },
+					"Answer what “Opening hours” asks first.",
+				],
+				["failed", { state: "failed" }, "“Opening hours” has to be fixed first."],
+				[
+					"no longer fitting",
+					{ clashes: [{ sessionId: null, title: null }] },
+					"“Opening hours” has to be fixed first.",
+				],
+				[
+					"waiting for something else",
+					{ state: "needs_input" },
+					"It cannot be seen yet, because of “Opening hours”.",
+				],
+			])("says what the other one needs first: %s", async (_state, base, line) => {
+				await opened(page({ handIns: [SITE] }), stands(["src/a.ts"], base));
+				expect(hold()).toBe(`It builds on another change. ${line}`);
+			});
 		});
 
 		it("and names what goes along where a person publishes, and nothing where a yes puts it live", async () => {

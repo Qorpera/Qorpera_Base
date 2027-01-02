@@ -1,4 +1,5 @@
 import type { SurfacePreviewFrameState, SurfaceWorkspace, ThreadHandIn } from "@qorpera/contracts";
+import { buildsOnWords, waitingBases } from "./builds-on.ts";
 import type { ThreadSurfaces } from "./threads.ts";
 import { SurfaceDoorStage } from "./views/surface-door.ts";
 
@@ -31,6 +32,8 @@ export class ThreadPreview {
 	along: readonly string[] = [];
 	#head: string | null | undefined;
 	#main: string | null | undefined;
+	#builtOn: string | null | undefined;
+	buildsOn = "";
 	#toldMain: string | null | undefined;
 	failed = false;
 	readonly #abort = new AbortController();
@@ -63,12 +66,12 @@ export class ThreadPreview {
 		return this.frame?.status === "ready" ? this.frame : undefined;
 	}
 
-	get shownHead(): string | null | undefined {
-		return this.shown ? this.#head : undefined;
+	get looked(): Looked | undefined {
+		return this.shown ? { head: this.#head, main: this.#builtOn } : undefined;
 	}
 
 	get building(): boolean {
-		return !this.failed && (this.frame === undefined || BUILDING.has(this.frame.status));
+		return !this.failed && !this.buildsOn && (this.frame === undefined || BUILDING.has(this.frame.status));
 	}
 
 	again(): void {
@@ -119,6 +122,7 @@ export class ThreadPreview {
 		const leave = await takeTurn(this.#surfaces, thing.surfaceId);
 		try {
 			if (signal.aborted || asked !== this.#asked) return;
+			if (await this.#standsOnOthers()) return;
 			try {
 				const { primary } = await this.#surfaces.setPreviewSelection(
 					thing.surfaceId,
@@ -144,6 +148,20 @@ export class ThreadPreview {
 			leave();
 		}
 		if (asked === this.#asked) this.#lookLater();
+	}
+
+	async #standsOnOthers(): Promise<boolean> {
+		const { changeId, thing } = this.#handIn;
+		const { signal } = this.#abort;
+		try {
+			const workspace = await this.#surfaces.getSurfaceWorkspace(thing.surfaceId, signal);
+			this.buildsOn = buildsOnWords(waitingBases(workspace, changeId ?? ""));
+			this.#read(workspace);
+		} catch {
+			return signal.aborted;
+		}
+		if (this.buildsOn) this.#changed();
+		return this.buildsOn !== "";
 	}
 
 	#pause(): Promise<boolean> {
@@ -179,8 +197,11 @@ export class ThreadPreview {
 			const workspace = await this.#surfaces.getSurfaceWorkspace(thing.surfaceId, signal);
 			const { primary } = workspace.previewState;
 			mine = this.#isThis(primary);
-			if (mine) this.frame = primary;
-			if (mine) this.failed = false;
+			if (mine) {
+				this.frame = primary;
+				this.failed = false;
+				this.#builtOn = mainOf(workspace);
+			}
 			this.#read(workspace);
 		} catch {
 			if (signal.aborted) return false;
@@ -207,6 +228,18 @@ export class ThreadPreview {
 			).values(),
 		];
 	}
+}
+
+export interface Looked {
+	readonly head: string | null | undefined;
+	readonly main: string | null | undefined;
+}
+
+export function mainOf({
+	surface,
+	previewState,
+}: Pick<SurfaceWorkspace, "surface" | "previewState">): string | null | undefined {
+	return previewState.website?.commitSha ?? surface.liveHeadSha;
 }
 
 export function previewKey(handIn: ThreadHandIn): string {

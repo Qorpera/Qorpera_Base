@@ -291,6 +291,7 @@ export class YesCard {
 			stillOpen,
 			hold,
 			along,
+			nothing,
 			cannotOpen,
 			seeNewer,
 		} = ask;
@@ -316,6 +317,7 @@ export class YesCard {
 			stillOpen,
 			hold,
 			along,
+			nothing,
 			cannotOpen,
 			changes,
 		];
@@ -347,6 +349,7 @@ export class YesCard {
 				: null,
 			behind && !receipt ? h("p", { class: "thread-yes-may" }, behind) : null,
 			along && !receipt ? h("p", { class: "thread-yes-may" }, along) : null,
+			nothing && !receipt ? h("p", { class: "thread-yes-may" }, nothing) : null,
 			cannotOpen && !receipt ? h("p", { class: "thread-yes-note", role: "status" }, cannotOpen.says) : null,
 			tried
 				? h(
@@ -414,9 +417,10 @@ export class YesCard {
 			return h(
 				"div",
 				{ class: "thread-yes-acts is-small" },
+				hold ? h("p", { class: "thread-yes-may", role: "status" }, hold) : null,
 				ask.askForChange ? opens("change", t("Ask for something more")) : null,
 				opens("no", t("No")),
-				old
+				old && !hold
 					? surePress(
 							{
 								label: old,

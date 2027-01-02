@@ -417,4 +417,15 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"This company works in threads now, so this session does not go on. Tell the thread the work belongs to. What was made here is kept.":
 		"Virksomheden arbejder i tråde nu, så denne session går ikke videre. Sig det til den tråd, arbejdet hører til. Det, der er lavet her, er gemt.",
 	"The oldest since {time}.": "Det ældste siden {time}.",
+	"There is nothing to look at in this one.": "Der er ikke noget at se på i denne.",
+	"There is no picture of this version, so there is no yes to it yet.":
+		"Der er intet billede af denne udgave, så man kan ikke sige ja til den endnu.",
+	"There is no yes to this just now.": "Man kan ikke sige ja til det lige nu.",
+	"There is no yes to this just now": "Kan ikke få et ja lige nu",
+	"It builds on another change.": "Den bygger på en anden ændring.",
+	"Say yes to {titles} first.": "Sig først ja til {titles}.",
+	"Answer what {titles} asks first.": "Svar først på det, {titles} spørger om.",
+	"It can be seen once {titles} is finished.": "Den kan ses, når {titles} er færdig.",
+	"{titles} has to be fixed first.": "{titles} skal rettes først.",
+	"It cannot be seen yet, because of {titles}.": "Den kan ikke ses endnu på grund af {titles}.",
 };

@@ -63,7 +63,8 @@ import { openQuestion, ThreadTalk } from "./views/thread-talk.ts";
 
 const LOOK_BACK_PAGES = 20;
 const BETWEEN_ANSWERS_MS = 1_000;
-const PICTURE_MS = 60_000;
+const PICTURE_MS = 10 * 60_000;
+const PICTURE_COMES = () => t("The picture is on its way. You can say yes once you have seen it.");
 const LETTERS_AGAIN_MS = 60_000;
 const HIDDEN: ReadonlySet<string> = new Set(["unchanged", "dropped"]);
 
@@ -439,9 +440,11 @@ export class AgentThread implements ThreadSource {
 		if (!preview?.shown)
 			return {
 				...(now ? { now } : {}),
-				instead: preview?.building
-					? t("Being built, it takes a few minutes.")
-					: t("There is no picture of this version. The page could not be built for a look."),
+				instead: preview?.buildsOn
+					? ""
+					: preview?.building
+						? t("Being built, it takes a few minutes.")
+						: t("There is no picture of this version. The page could not be built for a look."),
 			};
 		const sync = () => preview.shown && preview.stage.sync(preview.shown, handIn.thing.title);
 		return {
@@ -502,6 +505,27 @@ export class AgentThread implements ThreadSource {
 		return Boolean(preview && !preview.shown && preview.building && Date.now() - from < PICTURE_MS);
 	}
 
+	#without(
+		handIn: ThreadHandIn,
+	): { readonly hold?: string; readonly nothing?: string } & Pick<AskedYes, "cannotOpen"> {
+		const surface = this.#surface(handIn.thing.surfaceId);
+		if (!surface && surfacesOf(this.#company)?.state.surfaces.length === 0) return { hold: PICTURE_COMES() };
+		if (!this.#facts(surface).hasAddress) return { nothing: t("There is nothing to look at in this one.") };
+		const again: PressThing = {
+			label: t("Open it again"),
+			busy: this.#busy.has(handIn.handInId),
+			press: () => this.#openAgain(handIn),
+		};
+		const stuck = this.#stuck(handIn);
+		if (stuck)
+			return { cannotOpen: { says: cannotOpenWords(stuck), ...(stuck.kind === "does_not_start" ? {} : { again }) } };
+		const preview = this.#previews.get(previewKey(handIn));
+		if (preview?.shown) return {};
+		if (preview?.buildsOn) return { hold: preview.buildsOn };
+		if (!preview || this.#pictureComes(handIn)) return { hold: PICTURE_COMES() };
+		return { cannotOpen: { says: t("There is no picture of this version, so there is no yes to it yet."), again } };
+	}
+
 	#yes(handIn: ThreadHandIn): AskedYes {
 		const { goesLiveByYes, seen } = this.#facts(this.#surface(handIn.thing.surfaceId));
 		const closed = goesLiveByYes && seen === false;
@@ -511,7 +535,6 @@ export class AgentThread implements ThreadSource {
 		const several = pieces.length > 1;
 		const answered = handIn.state !== "waiting";
 		const picture = this.#picture(handIn);
-		const stuck = this.#stuck(handIn);
 		const along = goesLiveByYes ? [] : (this.#previewOf(handIn)?.along ?? []);
 		const { entries } = this.#room.state;
 		const asked = this.#notIn(handIn);
@@ -605,25 +628,7 @@ export class AgentThread implements ThreadSource {
 								: t("Together with: {titles}, which already have a yes.", { titles: listed(along) }),
 					}
 				: {}),
-			...(stuck
-				? {
-						cannotOpen: {
-							says: cannotOpenWords(stuck),
-							...(stuck.kind === "does_not_start"
-								? {}
-								: {
-										again: {
-											label: t("Open it again"),
-											busy: this.#busy.has(key),
-											press: () => this.#openAgain(handIn),
-										},
-									}),
-						},
-					}
-				: {}),
-			...(!answered && !stuck && this.#pictureComes(handIn)
-				? { hold: t("The picture is on its way. You can say yes once you have seen it.") }
-				: {}),
+			...(answered ? {} : this.#without(handIn)),
 			...(answered ? { receipt: { ...this.#receipt(handIn), answered: this.#answeredWords(handIn) } } : {}),
 			say: (yes, no) => void this.#answer(handIn, yes, no),
 			...(this.#room.state.page?.mayWrite
@@ -642,7 +647,7 @@ export class AgentThread implements ThreadSource {
 			!yes && piece.headSha && no?.mayReturn.includes(piece.headSha) ? [piece.title] : [],
 		);
 		this.#answered.set(handIn.handInId, { yes, at: new Date().toISOString(), back: listed(back) });
-		const done = await this.#act(handIn.handInId, () => this.#room.decide(handIn, yes, preview?.shownHead, no));
+		const done = await this.#act(handIn.handInId, () => this.#room.decide(handIn, yes, preview?.looked, no));
 		if (done) return;
 		this.#answered.delete(handIn.handInId);
 		preview?.again();

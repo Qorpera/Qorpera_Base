@@ -7,7 +7,7 @@ import type { CompanyNames } from "../src/app/company-words.ts";
 import { parseRoute, routeHash } from "../src/app/router.ts";
 import { SessionThread, type SessionThreadHost } from "../src/app/session-thread.ts";
 import { madeState, sentenceWords, sessionState, startedWords } from "../src/app/session-words.ts";
-import { attachSurfaces } from "../src/app/surfaces-store.ts";
+import { attachSurfaces, showsAlone } from "../src/app/surfaces-store.ts";
 import { attachThreads, type Threads } from "../src/app/threads.ts";
 import { OldList } from "../src/app/views/old-list.ts";
 import { SessionList } from "../src/app/views/session-list.ts";
@@ -346,6 +346,44 @@ describe("the session's page", () => {
 		await opened(page, workspace([{ ...ready, originKind: "thread" }]));
 		expect(document.querySelector(".thread-yes")).toBeNull();
 		expect(text(".thread-page-state")).toBe("Waits for a yes on its agent's page");
+	});
+
+	it("does not call it being built because another change is just being put in, and knows a picked version", () => {
+		const own = session(["staged"], { state: "ready" });
+		const other = { ...session(["staged"]), id: "other", changes: [{ ...own.changes[0]!, id: "other-change" }] };
+		const alone = (shown: readonly string[], more: object = {}, mine = own) =>
+			showsAlone(mine, { activeSessions: [mine, { ...other, ...more }] }, shown);
+		const landing = { changes: [{ ...other.changes[0]!, status: "merging" as const }] };
+		expect([alone([CHANGES[0]]), alone([CHANGES[0], "other-change"]), alone([]), alone(["other-change"])]).toEqual([
+			true,
+			false,
+			false,
+			false,
+		]);
+		expect([alone([CHANGES[0], "other-change"], landing), alone(["other-change"], landing)]).toEqual([true, false]);
+		const versions = ["day", "night"].map((id) => ({ ...own.changes[0]!, id, optionGroupKey: "tone" }));
+		const offers = { ...own, changes: [own.changes[0]!, ...versions] };
+		expect([alone([CHANGES[0], "day"], {}, offers), alone([CHANGES[0]], {}, offers)]).toEqual([true, false]);
+		expect(alone([CHANGES[0], "day", "night"], {}, offers)).toBe(false);
+	});
+
+	it("holds the yes as long as the picture is being built, and a minute where nothing is", async () => {
+		const ready = session(["staged"], { state: "ready" });
+		const held = async (status: "building" | "live_baseline", minutes: number) => {
+			const space = workspace([ready]);
+			const primary = previewFrame({ toggledChangeIds: [CHANGES[0]], status, previewId: null });
+			const { view } = await opened(facts({ made: [made()], goesLive: "after_yes", seen: true }), {
+				...space,
+				previewState: { ...space.previewState, primary },
+			});
+			await vi.advanceTimersByTimeAsync(minutes * 60_000);
+			const disabled = button("Yes, put it live")!.disabled;
+			view.dispose();
+			view.el.remove();
+			return disabled;
+		};
+		expect([await held("building", 9), await held("building", 10.1)]).toEqual([true, false]);
+		expect([await held("live_baseline", 0.5), await held("live_baseline", 1.1)]).toEqual([true, false]);
 	});
 
 	it("says calmly what was found false, without a word of failure", async () => {

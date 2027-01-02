@@ -8,13 +8,14 @@ import type { CompanyController } from "./company.ts";
 import { clockWords } from "./company-words.ts";
 import { decidedWords } from "./decided-words.ts";
 import { thingHash } from "./router.ts";
-import { madeState, othersShown, sentenceWords, sessionState, startedWords } from "./session-words.ts";
+import { madeState, sentenceWords, sessionState, startedWords } from "./session-words.ts";
 import {
 	approvalBlockOf,
 	isOpenChange,
 	isRunningSession,
 	openExplorations,
 	type SurfacesStore,
+	showsAlone,
 } from "./surfaces-store.ts";
 import { takeBackRefused, takeBackState, takesBackNow } from "./take-back.ts";
 import type {
@@ -36,6 +37,8 @@ import { SurfaceSessionDrawer } from "./views/surface-session-drawer.ts";
 const REFRESH_MS = 20_000;
 
 const PICTURE_MS = 60_000;
+const BUILD_MS = 10 * 60_000;
+const BUILDING: ReadonlySet<string> = new Set(["composing", "reconciling", "building"]);
 
 export interface SessionThreadHost {
 	read(signal: AbortSignal): Promise<SessionPageFacts>;
@@ -345,9 +348,9 @@ export class SessionThread implements ThreadSource {
 		const frame = this.#page && this.#store.workspace(this.#page.surfaceId)?.previewState.primary;
 		if (frame?.status === "failed") return false;
 		const from = this.#pictureFrom.get(key);
-		if (from !== undefined) return Date.now() - from < PICTURE_MS;
+		if (from !== undefined) return Date.now() - from < (frame && BUILDING.has(frame.status) ? BUILD_MS : PICTURE_MS);
 		this.#pictureFrom.set(key, Date.now());
-		setTimeout(() => this.#changed(), PICTURE_MS);
+		for (const end of [PICTURE_MS, BUILD_MS]) setTimeout(() => this.#changed(), end);
 		return true;
 	}
 
@@ -415,7 +418,8 @@ export class SessionThread implements ThreadSource {
 		if (!surface || page.goesLive === null) return undefined;
 		const now = this.#host.hasLive(surface) ? { now: this.#liveSide(surface, "now") } : {};
 		const frame = this.#store.workspace(page.surfaceId)?.previewState.primary;
-		const exact = frame !== undefined && othersShown(session, frame.toggledChangeIds) === 0;
+		const exact =
+			frame !== undefined && showsAlone(session, this.#store.workspace(page.surfaceId), frame.toggledChangeIds);
 		if (frame?.status !== "ready" || !exact)
 			return {
 				...now,
@@ -527,7 +531,12 @@ export class SessionThread implements ThreadSource {
 			};
 		}
 		const frame = this.#store.workspace(page.surfaceId)?.previewState.primary;
-		if (choosing && session && frame?.status === "ready" && othersShown(session, frame.toggledChangeIds) === 0)
+		if (
+			choosing &&
+			session &&
+			frame?.status === "ready" &&
+			showsAlone(session, this.#store.workspace(page.surfaceId), frame.toggledChangeIds)
+		)
 			return {
 				key: "door",
 				caption: t("How it will look"),

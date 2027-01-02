@@ -2,7 +2,7 @@ import type { SurfaceSession } from "@qorpera/contracts";
 import type { SessionMade, SessionPageFacts } from "../cloud/session-page.ts";
 import { presentationDay, t } from "../ui/preferences.ts";
 import { type CompanyNames, isQuiet, whenWords, workLine } from "./company-words.ts";
-import { type ApprovalBlock, approvalBlockOf, isOpenChange, isVerifyingSession } from "./surfaces-store.ts";
+import { type ApprovalBlock, approvalBlockOf, isVerifyingSession } from "./surfaces-store.ts";
 import { takeBackState } from "./take-back.ts";
 
 export type SessionTone = "working" | "quiet" | "needs" | "plain" | "failed";
@@ -26,6 +26,7 @@ const BLOCKED: Readonly<Record<ApprovalBlock, () => string>> = {
 	mission: () => t("Is being checked"),
 	verification: () => t("Is being checked"),
 	cannot_open: () => t("Nobody could open it"),
+	other: () => t("There is no yes to this just now"),
 	own_page: () => t("Waits for a yes on its agent's page"),
 };
 
@@ -127,10 +128,4 @@ export function sentenceWords(facts: SessionPageFacts, now: number): SentenceWor
 			...found(tried.saw),
 		};
 	return { says: sentence.says, result: t("Nobody has tried it yet") };
-}
-
-export function othersShown(session: SurfaceSession, shownChangeIds: readonly string[]): number | undefined {
-	const open = session.changes.filter(isOpenChange).map((change) => change.id);
-	if (!open.length || open.some((id) => !shownChangeIds.includes(id))) return undefined;
-	return shownChangeIds.filter((id) => !open.includes(id)).length;
 }
