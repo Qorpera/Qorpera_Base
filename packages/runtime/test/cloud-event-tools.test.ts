@@ -559,7 +559,7 @@ describe("agent event tools", () => {
 	});
 
 	it("says in the database's words why a letter was held, and not that it was sent", async () => {
-		const says = "Not sent. Ida wrote to bob@acme.test ten minutes ago.";
+		const says = `Being found… wrote to bob@acme.test: "自行车 \u{1F6B2}". Nothing of yours was sent. ${"Read that first. ".repeat(80)}`;
 		const f = await fixture((_method, _args, runId) => ({
 			schema: "qorpera.agent-mail-held/v1",
 			runId,
@@ -573,8 +573,7 @@ describe("agent event tools", () => {
 				subject: "Hi",
 				text: "Hello",
 			});
-			expect(held.success).toBe(false);
-			expect(held.contentItems[0].text).toContain(says);
+			expect(JSON.parse(held.contentItems[0].text).content.text).toBe(says);
 		} finally {
 			f.run.close();
 		}

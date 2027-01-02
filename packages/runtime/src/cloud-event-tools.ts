@@ -554,8 +554,9 @@ export function cloudEventTools(
 				),
 			);
 			const r = result as Record<string, unknown> | null;
+			// WHY: a refusal passes on only short Latin text, and these words name people and subjects in any script.
 			if (r?.schema === "qorpera.agent-mail-held/v1" && r.runId === admitted.runId && typeof r.says === "string")
-				throw new CloudToolRefusal(r.says);
+				return { kind: "text", value: r.says };
 			if (
 				!r ||
 				typeof r !== "object" ||
