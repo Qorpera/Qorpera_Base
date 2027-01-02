@@ -154,6 +154,26 @@ end $$;
 rollback to savepoint yc_ready;
 
 do $$
+declare v_session uuid; v_one uuid; v_two uuid; v_three uuid; v_how text; v_went text;
+begin
+	foreach v_how in array array['merged', 'discarded', 'round in a circle'] loop
+		begin
+			v_session := pg_temp.yc_starts('shop', 'Booking');
+			v_one := pg_temp.yc_makes(v_session, '2'); v_two := pg_temp.yc_makes(v_session, '3', '2', array[v_one]); v_three := pg_temp.yc_makes(v_session, '4', '3', array[v_two]);
+			if v_how = 'round in a circle' then update public.qorpera_surface_changes set depends_on_change_ids = array[v_three] where id = v_one;
+			else set local session_replication_role = replica; update public.qorpera_surface_changes set status = v_how, resolved_at = clock_timestamp() where id = v_two; set local session_replication_role = origin; end if;
+			perform pg_temp.yc_is('6: what lies behind one that is ' || v_how || ' still goes along, and has to be shown', pg_temp.yc_says(pg_temp.yc_change(v_three, jsonb_build_object(v_three, repeat('4', 40)))), pg_temp.yc_changed());
+			perform pg_temp.yc_is('6: and shown, it is not refused: ' || v_how, pg_temp.yc_says(pg_temp.yc_change(v_three, pg_temp.yc_sees(v_session))), 'ok');
+			select string_agg(change.head_sha, ' ' order by change.seq) into v_went from public.qorpera_surface_jobs as job cross join lateral jsonb_array_elements_text(job.payload -> 'changeIds') as id(value)
+				join public.qorpera_surface_changes as change on change.id = id.value::uuid where job.session_id = v_session and job.kind = 'land_change';
+			perform pg_temp.yc_is('6: and the yes takes the same: ' || v_how, v_went, case when v_how = 'round in a circle' then repeat('2', 40) || ' ' || repeat('3', 40) || ' ' || repeat('4', 40) else repeat('2', 40) || ' ' || repeat('4', 40) end);
+			raise exception 'undone' using errcode = 'YC000';
+		exception when sqlstate 'YC000' then null; end;
+	end loop;
+end $$;
+rollback to savepoint yc_ready;
+
+do $$
 declare v_first uuid := pg_temp.yc_starts('shop', 'Booking'); v_second uuid := pg_temp.yc_starts('shop', 'Prices'); v_one uuid; v_two uuid; v_saw jsonb;
 begin
 	v_one := pg_temp.yc_makes(v_first, '2'); v_two := pg_temp.yc_makes(v_second, '3');
@@ -221,7 +241,7 @@ begin
 	-- WHY: a yes that waits for a new version to be recorded has to compare with that one. Two connections showed it; what made the difference is this.
 	perform pg_temp.yc_is('12: it compares with what is there once it holds the changes', (select string_agg(distinct provolatile::text, '') from pg_proc where pronamespace = 'public'::regnamespace and proname in ('qorpera_surface_assert_shown', 'qorpera_surface_hold_for_yes')), 'v');
 	foreach v_role in array array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker'] loop
-		foreach v_call in array array['public.qorpera_surface_change_version(public.qorpera_surface_changes)', 'public.qorpera_surface_assert_shown(jsonb,uuid[])', 'public.qorpera_surface_hold_for_yes(uuid,uuid[])'] loop
+		foreach v_call in array array['public.qorpera_surface_change_version(public.qorpera_surface_changes)', 'public.qorpera_surface_change_takes(public.qorpera_surface_changes,boolean)', 'public.qorpera_surface_assert_shown(jsonb,uuid[])', 'public.qorpera_surface_hold_for_yes(uuid,uuid[])'] loop
 			perform pg_temp.yc_is('12: ' || v_role || ' calls ' || v_call, has_function_privilege(v_role, v_call, 'execute')::text, 'false'); end loop;
 		foreach v_call in array array['public.qorpera_approve_session_all(uuid,jsonb)', 'public.qorpera_approve_surface_change(uuid,boolean,jsonb)', 'public.qorpera_ship_surface_track(uuid,boolean,jsonb)', 'public.qorpera_combine_surface_tracks(uuid,uuid[],boolean,jsonb)'] loop
 			perform pg_temp.yc_is('12: ' || v_role || ' calls ' || v_call, has_function_privilege(v_role, v_call, 'execute')::text, (v_role = 'authenticated')::text); end loop; end loop;

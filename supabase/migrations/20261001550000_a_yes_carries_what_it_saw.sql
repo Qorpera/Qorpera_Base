@@ -4,7 +4,25 @@ returns text language sql stable set search_path = '' as $$
 		else encode(sha256(convert_to(jsonb_build_array(p_change.patch_manifest, p_change.base_files)::text, 'UTF8')), 'hex') end
 $$;
 comment on function public.qorpera_surface_change_version(public.qorpera_surface_changes) is
-	'20261001550000: what tells two versions of one change apart: the commit, and for a change without commits its content, which is rewritten in place under the same head_sha.';
+	'20261001550000: what tells two versions of one change apart: the commit, and for a change without commits its content, which is rewritten in place under the same head_sha. '
+	'Work put on a newer main is a new version also when its own lines are the same, because what would go live is no longer what was seen. Title, summary and picture are no part of it: they describe the work and do not go live.';
+
+create function public.qorpera_surface_change_takes(p_change public.qorpera_surface_changes, p_include_dependencies boolean)
+returns uuid[] language sql stable security definer set search_path = '' as $$
+	with recursive along(id) as (
+		select p_change.id
+		union
+		select needed.id from along
+		join public.qorpera_surface_changes as change on change.id = along.id and change.session_id = p_change.session_id and change.surface_id = p_change.surface_id
+		cross join lateral unnest(change.depends_on_change_ids) as needed(id)
+		where coalesce(p_include_dependencies, true)
+	)
+	select coalesce(array_agg(change.id order by change.seq, change.id), '{}') from along
+	join public.qorpera_surface_changes as change on change.id = along.id and change.session_id = p_change.session_id and change.surface_id = p_change.surface_id
+	where change.status in ('staged', 'conflicted')
+$$;
+comment on function public.qorpera_surface_change_takes(public.qorpera_surface_changes, boolean) is
+	'20261001550000: the open changes a yes to this one takes: itself and what it depends on in its session, through changes of any status. The yes and the comparison of what was shown both ask here.';
 
 -- WHY: volatile, or it would compare with what was there before the locks were waited for, and a version that came in just then would pass as the one shown.
 create function public.qorpera_surface_assert_shown(p_shown jsonb, p_change_ids uuid[])
@@ -56,24 +74,12 @@ comment on function public.qorpera_approve_session_all(uuid, jsonb) is
 create function public.qorpera_approve_surface_change(p_change_id uuid, p_include_dependencies boolean, p_shown jsonb)
 returns jsonb language plpgsql security definer set search_path = '' as $$
 declare
-	v_surface_id uuid;
-	v_session_id uuid;
-	v_open uuid[];
+	v_change public.qorpera_surface_changes%rowtype;
 begin
-	select change.surface_id, change.session_id into v_surface_id, v_session_id from public.qorpera_surface_changes as change where change.id = p_change_id;
+	select change.* into v_change from public.qorpera_surface_changes as change where change.id = p_change_id;
 	if found and nullif(p_shown, 'null') is not null then
-		v_open := public.qorpera_surface_hold_for_yes(v_surface_id, array[v_session_id]);
-		perform public.qorpera_surface_assert_shown(p_shown, array(
-			with recursive along(id) as (
-				select p_change_id
-				union
-				select needed.id from along
-				join public.qorpera_surface_changes as change on change.id = along.id and change.session_id = v_session_id
-				cross join lateral unnest(change.depends_on_change_ids) as needed(id)
-				where coalesce(p_include_dependencies, true)
-			)
-			select along.id from along where along.id = any (v_open)
-		));
+		perform public.qorpera_surface_hold_for_yes(v_change.surface_id, array[v_change.session_id]);
+		perform public.qorpera_surface_assert_shown(p_shown, public.qorpera_surface_change_takes(v_change, p_include_dependencies));
 	end if;
 	return public.qorpera_approve_surface_change(p_change_id, p_include_dependencies);
 end $$;
@@ -106,6 +112,7 @@ comment on function public.qorpera_combine_surface_tracks(uuid, uuid[], boolean,
 	'20261001550000: ships several sessions together for exactly the versions in p_shown {changeId: version}. Null, or a preview, compares nothing.';
 
 revoke all on function public.qorpera_surface_change_version(public.qorpera_surface_changes) from public, anon, authenticated, service_role, qorpera_secret_broker;
+revoke all on function public.qorpera_surface_change_takes(public.qorpera_surface_changes, boolean) from public, anon, authenticated, service_role, qorpera_secret_broker;
 revoke all on function public.qorpera_surface_assert_shown(jsonb, uuid[]) from public, anon, authenticated, service_role, qorpera_secret_broker;
 revoke all on function public.qorpera_surface_hold_for_yes(uuid, uuid[]) from public, anon, authenticated, service_role, qorpera_secret_broker;
 revoke all on function public.qorpera_approve_session_all(uuid, jsonb) from public, anon, authenticated, service_role, qorpera_secret_broker;
@@ -127,7 +134,7 @@ begin
 			$old$				'headSha', ch.head_sha,
 $old$,
 			$new$				'headSha', ch.head_sha,
-				'version', public.qorpera_surface_change_version(ch),
+				'version', case when ch.status in ('staged', 'conflicted') then public.qorpera_surface_change_version(ch) end,
 $new$),
 		('public.qorpera_review_surface_session(uuid,text,uuid,jsonb)'::regprocedure,
 			$old$	if v_surface.status <> 'active' or v_session.state not in ('ready', 'completed') or v_session.question is not null
@@ -138,6 +145,36 @@ $old$,
 	end if;
 	p_review := p_review - 'shown';
 	if v_surface.status <> 'active' or v_session.state not in ('ready', 'completed') or v_session.question is not null
+$new$),
+		('public.qorpera_approve_surface_change(uuid,boolean)'::regprocedure,
+			$old$	-- WHY: 20260930860000 resolves transitive open dependencies safely with a depth/cycle guard and excludes merged/discarded rows.
+	if coalesce(p_include_dependencies, true) and cardinality(v_change.depends_on_change_ids) > 0 then
+		with recursive deps(cid, depth, visited) as (
+			select v_change.id, 0, array[v_change.id]
+			union all
+			select dep_id, d.depth + 1, d.visited || dep_id
+			from deps d
+			join public.qorpera_surface_changes ch
+				on ch.id = d.cid
+				and ch.surface_id = v_change.surface_id
+				and ch.session_id = v_change.session_id
+			cross join lateral unnest(coalesce(ch.depends_on_change_ids, '{}'::uuid[])) as dep_id
+			where d.depth < 32
+				and not (dep_id = any(d.visited))
+		)
+		select coalesce(array_agg(ch.id order by ch.seq asc, ch.id asc), array[v_change.id])
+		into v_target_ids
+		from (select distinct cid from deps) u
+		join public.qorpera_surface_changes ch
+			on ch.id = u.cid
+			and ch.surface_id = v_change.surface_id
+			and ch.session_id = v_change.session_id
+			and ch.status in ('staged', 'conflicted');
+	else
+		v_target_ids := array[v_change.id];
+	end if;
+$old$,
+			$new$	v_target_ids := public.qorpera_surface_change_takes(v_change, p_include_dependencies);
 $new$)
 	) as edit(function, before, after) loop
 		v_definition := pg_catalog.pg_get_functiondef(v_edit.function);
