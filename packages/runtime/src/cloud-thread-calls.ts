@@ -245,6 +245,7 @@ export function parseThreadTurn(
 							arguments: given,
 							by: text(call.by, `${label}.by`, 200),
 							at: text(call.at, `${label}.at`, 64),
+							...(call.until === undefined ? {} : { until: text(call.until, `${label}.until`, 64) }),
 						};
 					}),
 				}),

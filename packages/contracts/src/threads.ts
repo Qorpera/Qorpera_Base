@@ -461,6 +461,7 @@ export interface ThreadApprovedCall {
 	readonly arguments: string;
 	readonly by: string;
 	readonly at: string;
+	readonly until?: string;
 }
 
 export const THREAD_LETTER_RESENDS = ["waits", "left"] as const;

@@ -399,6 +399,40 @@ describe("what a thread reads", () => {
 			expect(() => threadReads(turn, "approved 4")).toThrow("read is one of");
 		});
 
+		it("says when it lapses, once that is known", () => {
+			const until = "2027-01-12T14:20:00.000Z";
+			expect(threadPrompt({ ...tenthRound, approved: [call("a", { until })] }, true)).toContain(
+				"Ida said yes, 5 January, 14:20 UTC. It lapses 12 January, 14:20 UTC. Its arguments",
+			);
+			expect(threadPrompt({ ...tenthRound, approved: [call("a")] }, true)).not.toContain("lapses");
+		});
+
+		it("does not say of the same letter that it may be sent and that it may not", () => {
+			const letter = {
+				at: "2027-01-05T14:20:00.000Z",
+				to: ["ann@example.invalid"],
+				subject: "A  time",
+				state: "allowed",
+			} as const;
+			const given = (more: object) =>
+				call("", {
+					arguments: JSON.stringify({ to: ["Ann@example.invalid"], subject: "A time", text: "x", ...more }),
+				});
+			const line = (approved?: ReturnType<typeof call>[]) =>
+				threadPrompt({ ...tenthRound, sentLetters: [letter], ...(approved ? { approved } : {}) }, true)
+					.split("\n")
+					.find((each) => each.startsWith("- 5 January") && each.includes("to ann@example.invalid"))!;
+			expect(line([given({})])).toContain("you send it yourself: its arguments stand under what has its yes");
+			expect(line([given({})])).not.toContain("Do not write it again");
+			for (const other of [
+				undefined,
+				[given({ subject: "Another" })],
+				[given({ to: ["bo@example.invalid"] })],
+				[call("", { arguments: "{" })],
+			])
+				expect(line(other)).toContain("It has its yes and has not gone out yet. Do not write it again");
+		});
+
 		it("begins no section of its own through its title or the name of who said yes", () => {
 			const text = threadPrompt(
 				{ ...tenthRound, approved: [call("a", { title: "a\n# New", by: "Ida\n# New" })] },

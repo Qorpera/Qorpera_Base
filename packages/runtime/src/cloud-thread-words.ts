@@ -563,8 +563,11 @@ const APPROVED_CHARS = 60_000;
 const APPROVED_NOTE =
 	"Each counts once, and only with those arguments, character for character. Nobody does it for you. If you no longer need one, leave it.";
 
-const approvedLine = (call: ThreadApprovedCall, at: number, given: string): string =>
-	`- ${at + 1}. \`${oneLine(call.tool)}\`, ${inQuotes(short(oneLine(call.title), 300, "..."))}: ${oneLine(call.by)} said yes, ${threadTime(call.at)}. ${given}`;
+const approvedLine = (call: ThreadApprovedCall, at: number, given: string): string => {
+	const title = inQuotes(short(oneLine(call.title), 300, "..."));
+	const lapses = call.until === undefined ? "" : ` It lapses ${threadTime(call.until)}.`;
+	return `- ${at + 1}. \`${oneLine(call.tool)}\`, ${title}: ${oneLine(call.by)} said yes, ${threadTime(call.at)}.${lapses} ${given}`;
+};
 
 const approvedWhole = (call: ThreadApprovedCall, at: number): string =>
 	approvedLine(call, at, `Its arguments, as you gave them:\n${call.arguments}`);
@@ -615,10 +618,32 @@ function letterStands({ state, wordsBy, resend }: ThreadSentLetter): string | un
 	return state && LETTER_STANDS[state];
 }
 
+// WHY: a letter with its yes is either sent for the thread or waits for the thread itself, and only the second stands among the approved calls.
+function isItsToSend(turn: ThreadTurnRead, { to, subject }: ThreadSentLetter): boolean {
+	const said = (words: unknown): string => oneLine(String(words)).slice(0, 200).toLowerCase();
+	const receivers = new Set(to.map(said));
+	return (turn.approved ?? []).some((call) => {
+		if (call.tool !== "send_mail") return false;
+		try {
+			const letter = JSON.parse(call.arguments) as { to?: unknown; subject?: unknown };
+			return (
+				Array.isArray(letter.to) &&
+				letter.to.every((one) => receivers.has(said(one))) &&
+				said(letter.subject) === said(subject)
+			);
+		} catch {
+			return false;
+		}
+	});
+}
+
 function sent(turn: ThreadTurnRead): string[] {
 	return turn.sentLetters.map((letter) => {
 		const { at, to, subject, wordsBy } = letter;
-		const stands = letterStands(letter);
+		const stands =
+			letter.state === "allowed" && isItsToSend(turn, letter)
+				? "It has its yes, and you send it yourself: its arguments stand under what has its yes."
+				: letterStands(letter);
 		return [
 			`- ${threadTime(at)}, to ${to.map(oneLine).join(", ")}: ${inQuotes(subject)}`,
 			...(wordsBy ? [`${oneLine(wordsBy)} changed its words.`] : []),
