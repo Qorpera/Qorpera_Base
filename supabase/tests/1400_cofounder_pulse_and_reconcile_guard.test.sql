@@ -283,7 +283,7 @@ begin
 		v_surface, array[v_c1, v_c3], array['identity/tokens.json'], v_anna, true, false
 	);
 	v_rec_sys := public.qorpera_surface_enqueue_silent_reconciliation(
-		v_surface, array[v_c2, v_c3], array['identity/tokens.json'], null, false, false
+		v_surface, array[v_c2], array['identity/tokens.json'], null, false, false
 	);
 	v_rec1 := public.qorpera_surface_enqueue_silent_reconciliation(
 		v_surface, array[v_c1, v_c2], array['identity/tokens.json'], v_anna, false, false

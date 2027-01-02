@@ -86,9 +86,8 @@ begin
 	v_all := pg_temp.old_ids(v_one, v_two, v_three, v_new);
 
 	v_first := pg_temp.old_building();
-	perform pg_temp.old_says(v_first.selected_change_ids = v_all and v_first.focus_session_id = v_new, '1: one preview of all that waits', v_first);
-	v_first := pg_temp.old_conflict(v_first, pg_temp.old_ids(v_one), 'src/gone.ts');
-	perform pg_temp.old_says(v_first.status = 'failed' and v_first.stand_in_id is not null, '1: it cannot be made, and one with less in it is', v_first);
+	perform pg_temp.old_says(v_first.selected_change_ids = pg_temp.old_ids(v_new) and v_first.focus_session_id = v_new, '1: a preview of the new work, without what waits', v_first);
+	perform pg_temp.old_ends(v_first, 'ready');
 	perform pg_temp.cis_done(v_turn, '9');
 	perform pg_temp.old_says((pg_temp.cis_session(v_new)).state = 'ready', '1: finished work is not sent back for what others left waiting',
 		pg_temp.cis_line(v_new));
@@ -100,6 +99,7 @@ begin
 	v_first := pg_temp.old_building();
 	perform pg_temp.old_says(v_first.selected_change_ids = v_all, '2: a member who looks asks for all of it', v_first);
 	v_first := pg_temp.old_conflict(v_first, pg_temp.old_ids(v_one), 'src/gone.ts');
+	perform pg_temp.old_says(v_first.status = 'failed' and v_first.stand_in_id is not null, '2: it cannot be made, and one with less in it is', v_first);
 	perform pg_temp.old_says((pg_temp.old_frame(v_owner)) ->> 'status' = 'composing', '2: sees that one is being made', pg_temp.old_frame(v_owner));
 	v_row := pg_temp.old_building();
 	perform pg_temp.old_says(v_row.id = v_first.stand_in_id and v_row.selected_change_ids = pg_temp.old_ids(v_two, v_three, v_new),
@@ -127,12 +127,12 @@ begin
 	v_turn := pg_temp.cis_turn(v_next);
 	perform pg_temp.cis_change(v_next, 'Opening hours', '8', 'src/hours.ts');
 	select * into v_row from public.qorpera_surface_previews where focus_session_id = v_next;
-	perform pg_temp.old_says(v_row.selected_change_ids = pg_temp.old_ids(v_three, v_new, v_next), '4: what is known not to fit is not tried again', v_row);
+	perform pg_temp.old_says(v_row.selected_change_ids = pg_temp.old_ids(v_next), '4: the next work is built alone as well', v_row);
 	perform pg_temp.old_main('c');
 	perform pg_temp.old_says(pg_temp.old_with(v_one) = '-', '4: until main moves, when nobody knows', pg_temp.old_with(v_one));
 	perform pg_temp.cis_change(v_next, 'Closed days', '7', 'src/hours.ts');
 	select * into v_row from public.qorpera_surface_previews where base_sha = repeat('c', 40);
-	perform pg_temp.old_says(cardinality(v_row.selected_change_ids) = 6, '4: and all are tried once more', v_row);
+	perform pg_temp.old_says(cardinality(v_row.selected_change_ids) = 2 and v_row.selected_change_ids = pg_temp.old_ids(v_next), '4: with all that is its own', v_row);
 	perform pg_temp.cis_service(format('select public.qorpera_surface_update_rebased_changes(%L, %L, null, ''[]'', %L, array[''src/gone.ts''])',
 		pg_temp.cis('shop'), v_one, (pg_temp.old_ids(v_one))[1]));
 	select string_agg(clash ->> 'base', ',') into v_text from public.qorpera_surface_changes cross join jsonb_array_elements(clashes) as clash
@@ -144,7 +144,6 @@ rollback to savepoint old_story;
 do $$
 declare v_owner constant uuid := pg_temp.clp_owner(); v_dana constant uuid := pg_temp.cis_dana(); v_old uuid; v_new uuid; v_turn jsonb; v_both uuid[];
 	v_row public.qorpera_surface_previews; v_frame jsonb; v_repair public.qorpera_surface_sessions; v jsonb;
-	v_note constant text := 'These changes overlap and are paid for by different accounts, so nothing combines them by itself. Combine them yourself to go on.';
 begin
 	v_old := pg_temp.old_waits(v_owner, 'Blue header', '2', 'src/a.ts');
 	delete from public.qorpera_surface_previews;
@@ -153,21 +152,21 @@ begin
 	perform pg_temp.cis_change(v_new, 'Green header', '9', 'src/a.ts');
 	perform pg_temp.cis_checks(v_new, v_turn, 'passed');
 	v_both := pg_temp.old_ids(v_old, v_new);
-	v_row := pg_temp.old_conflict(pg_temp.old_building(), v_both, 'src/a.ts');
+	perform pg_temp.old_ends(pg_temp.old_building(), 'ready');
 	perform pg_temp.cis_done(v_turn, '9');
-	perform pg_temp.old_says((pg_temp.cis_session(v_new)).state = 'ready', '5: two that exclude each other: the newest is still finished', pg_temp.cis_line(v_new));
-	perform pg_temp.old_says(pg_temp.old_with(v_old) = 'Green header' and pg_temp.old_with(v_new) = 'Blue header', '5: each of the two names the other',
+	perform pg_temp.old_says((pg_temp.cis_session(v_new)).state = 'ready', '5: new work beside older work it excludes is finished', pg_temp.cis_line(v_new));
+	perform pg_temp.old_says(pg_temp.old_with(v_old) = '-' and pg_temp.old_with(v_new) = '-', '5: and nobody knows before somebody looks at the two together',
 		array[pg_temp.old_with(v_old), pg_temp.old_with(v_new)]);
-	perform pg_temp.old_says((select count(*) = 2 from public.qorpera_surface_session_messages where body = v_note and session_id in (v_old, v_new)),
-		'5: and says how to go on', pg_temp.cis_line(v_old));
-	v_row := pg_temp.old_building();
-	perform pg_temp.old_says(v_row.selected_change_ids = pg_temp.old_ids(v_new), '5: the preview holds the newest work', v_row);
-	perform pg_temp.old_ends(v_row, 'ready');
 	perform pg_temp.old_frame(v_dana, v_both);
 	v_row := pg_temp.old_conflict(pg_temp.old_building(), v_both, 'src/a.ts');
+	perform pg_temp.old_says(pg_temp.old_with(v_old) = 'Green header' and pg_temp.old_with(v_new) = 'Blue header', '5: each of the two names the other',
+		array[pg_temp.old_with(v_old), pg_temp.old_with(v_new)]);
+	perform pg_temp.old_says(not exists (select 1 from public.qorpera_surface_sessions where is_internal)
+		and (select status = 'failed' and error_detail = 'These changes overlap. Combine them to go on.' from public.qorpera_surface_reconciliations), '5: and nothing combines them before somebody asks',
+		(select to_jsonb(repair) from public.qorpera_surface_reconciliations as repair));
 	v_frame := pg_temp.old_frame(v_dana);
 	perform pg_temp.old_says(v_frame #> '{kept,leftOut}' = jsonb_build_array(jsonb_build_object('sessionId', v_old, 'title', 'Blue header')),
-		'5: at once, since it is built already', v_frame);
+		'5: the newest is shown at once, since it is built already', v_frame);
 
 	perform pg_temp.cis_member(v_dana, format('select public.qorpera_select_surface_track_preview(%L, null, %L::uuid[], ''/'')', pg_temp.cis('shop'),
 		array[v_old, v_new]));
@@ -200,10 +199,15 @@ begin
 	v_change := pg_temp.cis_change(v_new, 'Footer', '9', 'src/a.ts');
 	perform pg_temp.cis_checks(v_new, v_turn, 'passed');
 	v_both := pg_temp.old_ids(v_old, v_new);
+	delete from public.qorpera_surface_previews;
+	perform pg_temp.old_frame(v_dana, v_both);
 	v_row := pg_temp.old_conflict(pg_temp.old_building(), v_both, 'src/a.ts');
+	perform pg_temp.old_says(v_row.status = 'failed' and not exists (select 1 from public.qorpera_surface_sessions where is_internal), '7: one payer: nor does the platform combine them unasked', v_row);
+	perform pg_temp.cis_member(v_dana, format('select public.qorpera_ensure_surface_reconciliation(%L, %L::uuid[], array[''src/a.ts''], true)', pg_temp.cis('shop'), v_both));
 	select * into strict v_repair from public.qorpera_surface_sessions where is_internal;
-	perform pg_temp.old_says(v_row.status = 'reconciling' and v_row.stand_in_id is null and pg_temp.cis_paid(v_repair.claude_binding_id)
-		and pg_temp.old_with(v_old) = '-', '7: one payer: the platform combines them, as before', v_row);
+	select * into v_row from public.qorpera_surface_previews where id = v_row.id;
+	perform pg_temp.old_says(v_row.status = 'reconciling' and pg_temp.cis_paid(v_repair.claude_binding_id)
+		and pg_temp.old_with(v_old) = '-', '7: and does when it is asked', v_row);
 	perform public.qorpera_surface_fail_reconciliation((v_repair.origin_ref ->> 'reconciliationId')::uuid, 'It could not be done');
 	select * into v_row from public.qorpera_surface_previews where id = v_row.id;
 	perform pg_temp.old_says(v_row.status = 'failed' and v_row.stand_in_id is not null and pg_temp.old_with(v_old) = 'Footer',
@@ -310,13 +314,13 @@ begin
 		and (select status = 'cancelled' from public.qorpera_wake_occurrences where id = v_wake), '12: and nobody is asked any more', pg_temp.cis_session(v_new));
 	perform pg_temp.old_says(not exists (select 1 from public.qorpera_surface_build_handbacks where state = 'queued'),
 		'12: with words that do not go stale while the plan that pays is used up', null::text);
-	perform pg_temp.old_says((select selected_change_ids = pg_temp.old_ids(v_old, v_new) and status = 'composing' from public.qorpera_surface_previews),
-		'12: its preview is made', (select to_jsonb(p) from public.qorpera_surface_previews as p));
+	perform pg_temp.old_says((select selected_change_ids = pg_temp.old_ids(v_new) and status = 'composing' from public.qorpera_surface_previews),
+		'12: its own preview is made', (select to_jsonb(p) from public.qorpera_surface_previews as p));
 	v_turn := pg_temp.cis_turn(v_new);
 	select input_text into v_before from public.qorpera_coding_session_turns where worker_id = (v_turn ->> 'worker')::uuid order by sequence desc limit 1;
 	perform pg_temp.old_says(v_before like 'The preview failed because of other waiting work, not because of yours.%', '12: its turn says why', v_before);
 	perform pg_temp.cis_checks(v_new, v_turn, 'passed');
-	v_row := pg_temp.old_conflict(pg_temp.old_building(), pg_temp.old_ids(v_old), 'src/gone.ts');
+	perform pg_temp.old_ends(pg_temp.old_building(), 'ready');
 	perform pg_temp.cis_done(v_turn, '9');
 	perform pg_temp.old_says((pg_temp.cis_session(v_new)).state = 'ready', '12: and is finished', pg_temp.cis_line(v_new));
 
@@ -344,17 +348,13 @@ begin
 	perform pg_temp.cis_change(v_way, 'Way one', '9', 'src/a.ts');
 	update public.qorpera_surface_sessions set base_sha = repeat('1', 40) where id = v_way;
 	v_row := pg_temp.old_building();
-	perform pg_temp.old_says(v_row.exploration_session_id = v_way and v_row.selected_change_ids = pg_temp.old_ids(v_old), '13: a version on top of what waits', v_row);
-	perform pg_temp.old_conflict(v_row, pg_temp.old_ids(v_old), 'src/a.ts');
-	perform public.qorpera_surface_fail_reconciliation((select id from public.qorpera_surface_reconciliations), 'It could not be done');
-	v_row := pg_temp.old_building();
-	perform pg_temp.old_says(v_row.exploration_session_id = v_way and v_row.selected_change_ids = '{}', '13: is shown by itself when that fails', v_row);
+	perform pg_temp.old_says(v_row.exploration_session_id = v_way and v_row.selected_change_ids = '{}', '13: one of several versions is built by itself, without what waits', v_row);
 
 	foreach v_role in array array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker'] loop
 		for v_name in select p.oid::regprocedure::text from pg_catalog.pg_proc as p where p.pronamespace = 'public'::regnamespace and p.proname in (
 			'qorpera_surface_main_now', 'qorpera_surface_preview_authors', 'qorpera_surface_preview_focus', 'qorpera_surface_preview_stand_in',
 			'qorpera_surface_preview_as_shown', 'qorpera_surface_preview_left_out', 'qorpera_surface_preview_leave_out', 'qorpera_surface_note_clash',
-			'qorpera_surface_change_misfits', 'qorpera_surface_session_clashes', 'qorpera_surface_preview_part', 'qorpera_surface_preview_needs_stand_in',
+			'qorpera_surface_change_misfits', 'qorpera_surface_hold_unasked_repair', 'qorpera_surface_session_clashes', 'qorpera_surface_preview_part', 'qorpera_surface_preview_needs_stand_in',
 			'qorpera_surface_own_preview_failure', 'qorpera_surface_finish_again', 'qorpera_surface_preview_selected', 'qorpera_surface_preview_kept_frame',
 			'qorpera_surface_note_unpaid_repair', 'qorpera_surface_hold_unpaid_repair') loop
 			perform pg_temp.base_assert(not has_function_privilege(v_role, v_name, 'execute'), v_role || ' calls ' || v_name);

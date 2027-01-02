@@ -1168,6 +1168,13 @@ describe("reviewing website proposals", () => {
 					done();
 				});
 
+				it("names what there is to pick by its own title", async () => {
+					const titled = versions.map((item) => ({ ...item, optionGroupTitle: "Color scheme" }));
+					const { text, done } = await stacked(["src/b.ts"], {}, HERO_CHANGE, { changes: titled });
+					expect(text(".surface-site-publish-idle")).toBe(`${builds}Pick a version of “Color scheme” first.`);
+					done();
+				});
+
 				const set: readonly (readonly [string, readonly SurfaceSession["state"][], string])[] = [
 					["finished", ["ready", "ready", "ready"], "Pick a version of “Homepage” first."],
 					["failed beside finished ones", ["ready", "failed", "ready"], "Pick a version of “Homepage” first."],
@@ -1253,6 +1260,42 @@ describe("reviewing website proposals", () => {
 				expect(text(".surface-proposal")).toContain(line);
 				expect(view.el.querySelector(".surface-trial-label")?.textContent).toBe(line);
 				expect(view.el.querySelector('[data-key="retry-version"]')).toBeNull();
+				done();
+			});
+
+			it("does not say that it is being built while the page's own copy is", async () => {
+				const { store, client, press, text, done } = await stacked(["src/b.ts"]);
+				await press(`layer:${SUMMIT}`);
+				const site = websitePreview();
+				vi.mocked(client.setPreviewSelection).mockResolvedValueOnce({
+					...readyPreview([]),
+					website: { ...site, frame: { ...site.frame!, status: "building", previewId: null } },
+				});
+				await press(`layer:${SUMMIT}`);
+				expect([store.isShownBeingBuilt(SURFACE), text(".surface-site-waits")]).toEqual([false, "2 wait"]);
+				done();
+			});
+
+			it("starts nothing where three that build on each other are switched on", async () => {
+				const row = [HERO, SUMMIT, BADGES].map((id, index) =>
+					session([], {
+						id,
+						title: `Number ${index + 1}`,
+						changes: [
+							change(`row-${index}`, 1, "staged", {
+								sessionId: id,
+								affectedPaths: ["src/a.ts"],
+								...(index ? { previewBaseChangeIds: ["row-0"] } : {}),
+							}),
+						],
+						openChangeCount: 1,
+					}),
+				);
+				const { client, press, done } = await sitePanel({ sessions: row, off: true });
+				client.ensureSurfaceReconciliation = vi.fn();
+				for (const id of [HERO, SUMMIT, BADGES]) await press(`layer:${id}`);
+				expect(vi.mocked(client.setPreviewSelection).mock.calls.at(-1)?.[1].toggledChangeIds).toHaveLength(3);
+				expect(client.ensureSurfaceReconciliation).not.toHaveBeenCalled();
 				done();
 			});
 
@@ -2516,7 +2559,7 @@ describe("the website site panel", () => {
 		});
 		const both = [HERO_CHANGE, SUMMIT_CHANGE];
 		const whole = readyPreview(both, "whole");
-		vi.mocked(client.setPreviewSelection).mockResolvedValueOnce({
+		const clashing: SurfacePreviewCompositionState = {
 			...whole,
 			primary: {
 				...whole.primary,
@@ -2528,7 +2571,8 @@ describe("the website site panel", () => {
 					leftOut: [{ sessionId: SUMMIT, title: "Old menu" }],
 				},
 			},
-		});
+		};
+		vi.mocked(client.setPreviewSelection).mockResolvedValueOnce(clashing);
 		await store.retryPreview(SURFACE);
 		await settle();
 		expect(view.el.querySelector<HTMLElement>(".surface-frames")!.hidden).toBe(false);
@@ -2543,6 +2587,18 @@ describe("the website site panel", () => {
 			"Old menu is left out, because it can't be combined with the rest. Switch off what is left out to publish the rest.",
 		);
 		expect(panel().querySelector('[data-key="retry-preview"]')?.textContent).toBe("Retry preview");
+		vi.mocked(client.setPreviewSelection).mockResolvedValueOnce({
+			...clashing,
+			primary: {
+				...clashing.primary,
+				errorDetail: "Preview reconciliation failed: These changes overlap. Combine them to go on.",
+			},
+		});
+		client.ensureSurfaceReconciliation = vi.fn();
+		await store.retryPreview(SURFACE);
+		await settle();
+		expect(panel().querySelector('[data-key="combine"]')?.textContent).toBe("Combine them");
+		expect(client.ensureSurfaceReconciliation).not.toHaveBeenCalled();
 
 		const held: SurfaceReconciliation = {
 			id: "55555555-5555-4555-8555-555555555501",
@@ -2560,14 +2616,32 @@ describe("the website site panel", () => {
 		client.ensureSurfaceReconciliation = vi.fn(async () => held);
 		await store.ensureReconciliation(SURFACE, both);
 		await settle();
-		expect(panel().querySelector('[data-key="retry-preview"]')?.textContent).toBe("Combine them");
+		const combineButton = () => panel().querySelector<HTMLButtonElement>('[data-key="combine"]')!;
+		expect(panel().querySelector('[data-key="retry-preview"]')).toBeNull();
+		expect(combineButton().textContent).toBe("Combine them");
+		expect(note()).toBe(
+			"Old menu is left out, because it can't be combined with the rest. Switch one of them off, or have an agent combine them. It starts only when you press.",
+		);
+		const asked = vi.mocked(client.ensureSurfaceReconciliation).mock.calls.length;
+		vi.mocked(client.setPreviewSelection).mockResolvedValueOnce(clashing);
+		await store.retryPreview(SURFACE);
+		await settle();
+		expect(client.ensureSurfaceReconciliation).toHaveBeenCalledTimes(asked);
+		client.ensureSurfaceReconciliation = vi.fn(async () => ({ ...held, errorDetail: "Both change the same line." }));
+		await press("combine");
+		expect(note()).toBe(
+			"An agent tried to combine them and could not. Switch one of them off, or have it try again.",
+		);
 		vi.mocked(client.ensureSurfaceReconciliation).mockResolvedValueOnce({
 			...held,
 			status: "queued",
 			errorDetail: null,
 		});
-		await press("retry-preview");
+		await press("combine");
 		expect(client.ensureSurfaceReconciliation).toHaveBeenLastCalledWith(SURFACE, both, [], true);
+		expect(panel().querySelector(".surface-site-waits")?.textContent).toBe(
+			"2 wait An agent is combining them. Until then you see the page as it is now.",
+		);
 
 		await press(`layer:${SUMMIT}`);
 		expect(store.layerPreviewReady(SURFACE)).toBe(true);

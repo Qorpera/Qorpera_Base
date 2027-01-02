@@ -860,7 +860,7 @@ export class SurfaceReportView {
 							class: "btn btn-small",
 							"data-act": "report-retry-preview",
 						},
-						t("Retry"),
+						reason ? t("Combine them") : t("Retry"),
 					),
 				),
 			);

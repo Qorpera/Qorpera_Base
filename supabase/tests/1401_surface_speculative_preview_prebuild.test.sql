@@ -201,7 +201,11 @@ begin
 		'theme-choice', 'Theme'
 	) ->> 'changeId')::uuid;
 	select * into strict v_preview from public.qorpera_surface_previews
-	where surface_id = v_surface and selected_change_ids = array[v_c1, v_opt1] and expires_at > clock_timestamp();
+	where surface_id = v_surface and selected_change_ids = array[v_opt1] and expires_at > clock_timestamp();
+	perform pg_temp.sspp_assert(
+		not exists (select 1 from public.qorpera_surface_previews where surface_id = v_surface and v_c1 = any(selected_change_ids) and v_opt1 = any(selected_change_ids)),
+		'what is built ahead of time is the newest change alone, without the others that wait'
+	);
 
 	v_opt2 := (public.qorpera_record_surface_change(
 		v_s2, 'Option B', 'Option B', 'git_range',
@@ -225,13 +229,13 @@ begin
 
 	perform pg_temp.sspp_as(v_owner);
 	set local role authenticated;
-	v_sel := public.qorpera_set_preview_selection(v_surface, array[v_opt1, v_c1], null, '{}'::uuid[], '/');
+	v_sel := public.qorpera_set_preview_selection(v_surface, array[v_opt1], null, '{}'::uuid[], '/');
 	reset role;
 	perform pg_temp.sspp_assert(
 		(v_sel #>> '{primary,previewId}')::uuid = v_preview_multi.id
 		and v_sel #>> '{primary,status}' = 'ready'
-		and v_sel #> '{primary,toggledChangeIds}' = jsonb_build_array(v_c1, v_opt1),
-		'multi-session selection in reverse updated_at order normalizes canonically and hits ready speculative preview'
+		and v_sel #> '{primary,toggledChangeIds}' = jsonb_build_array(v_opt1),
+		'switching on the one that was built ahead of time finds it ready'
 	);
 
 	perform pg_temp.sspp_as(v_owner);
@@ -250,7 +254,7 @@ begin
 	from public.qorpera_surface_previews
 	where surface_id = v_surface and exploration_session_id = v_var_a and status = 'composing' and expires_at > clock_timestamp();
 	perform pg_temp.sspp_assert(
-		v_preview_exp.selected_change_ids = array[v_c1, v_opt1]
+		v_preview_exp.selected_change_ids = '{}'::uuid[]
 		and v_preview_exp.requested_by_user_id = v_owner,
 		'recording a change on an exploration session enqueues a speculative preview for that exploration session'
 	);

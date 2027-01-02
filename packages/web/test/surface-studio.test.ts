@@ -488,8 +488,16 @@ describe("SurfaceStudioView", () => {
 		withDetail(REASON);
 		view.update();
 		expect(view.el.querySelector(".studio-reconcile-retry span")!.textContent).toBe(REASON);
+		const press = () => view.el.querySelector('[data-act="studio-retry-preview"]')!.textContent;
+		expect(press()).toBe("Combine them");
+		withDetail("These changes overlap. Combine them to go on.");
+		view.update();
+		expect(view.el.querySelector(".studio-reconcile-retry")!.textContent).toBe(
+			"These changes overlap. Combine them to go on.Combine them",
+		);
 		withDetail("Couldn't update preview");
 		view.update();
+		expect(press()).toBe("Retry");
 		view.el.querySelector<HTMLButtonElement>('[data-act="studio-retry-preview"]')!.click();
 		await new Promise((resolve) => setTimeout(resolve, 0));
 		expect(ensureSurfaceReconciliation).toHaveBeenLastCalledWith(

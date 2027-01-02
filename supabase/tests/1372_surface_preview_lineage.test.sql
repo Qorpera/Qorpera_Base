@@ -80,7 +80,6 @@ declare
 	v_f3_c1 uuid;
 	v_f3_c2 uuid;
 	v_f3_c3 uuid;
-	v_f3_rec record;
 begin
 	select count(*) into v_priv_leaks
 	from unnest(array[
@@ -245,12 +244,17 @@ begin
 		true
 	) ->> 'changeId')::uuid;
 
+	perform pg_temp.spl_assert(not exists (select 1 from public.qorpera_surface_reconciliations where surface_id = v_surface),
+		'C3 overlapping C1 starts nothing by itself: the three are the work of three sessions');
+	perform pg_temp.spl_as(v_owner);
+	perform public.qorpera_ensure_surface_reconciliation(v_surface, array[v_c1, v_c2, v_c3], array['tokens.json'], true);
+	perform pg_temp.as_service();
 	select * into v_rec
 	from public.qorpera_surface_reconciliations
 	where surface_id = v_surface
 	order by created_at desc
 	limit 1;
-	perform pg_temp.spl_assert(v_rec.id is not null, 'C3 overlapping C1 must proactively enqueue chain reconciliation');
+	perform pg_temp.spl_assert(v_rec.id is not null, 'Asking for it enqueues the chain reconciliation');
 	perform pg_temp.spl_assert(
 		v_rec.selected_change_ids = array[v_c1, v_c2, v_c3],
 		'Chain reconciliation must cover full chain [C1, C2, C3]'
@@ -263,8 +267,8 @@ begin
 	select * into v_rec_session from public.qorpera_surface_sessions where id = v_rec.session_id;
 	perform pg_temp.spl_assert(v_rec_session.is_internal, 'Chain reconciliation session must be internal');
 	perform pg_temp.spl_assert(
-		v_rec_session.origin_kind = 'cofounder',
-		'System-triggered chain reconciliation must use cofounder origin_kind'
+		v_rec_session.origin_kind = 'member',
+		'A chain reconciliation a member asked for must use member origin_kind'
 	);
 	perform pg_temp.spl_assert(
 		v_rec_session.origin_ref ->> 'chainMode' = 'true',
@@ -487,10 +491,14 @@ begin
 		repeat('a', 40), repeat('3', 40), '{}'::uuid[], array['src/Hero.tsx'], null, null, true
 	) ->> 'changeId')::uuid;
 
+	perform pg_temp.spl_assert(not exists (select 1 from public.qorpera_surface_reconciliations where surface_id = v_code_surface),
+		'code_repo C3 overlapping C1 starts nothing by itself');
+	perform pg_temp.spl_as(v_owner);
+	perform public.qorpera_ensure_surface_reconciliation(v_code_surface, array[v_code_c1, v_code_c2, v_code_c3], array['src/Hero.tsx'], true);
 	select * into v_code_rec
 	from public.qorpera_surface_reconciliations
 	where surface_id = v_code_surface and selected_change_ids = array[v_code_c1, v_code_c2, v_code_c3];
-	perform pg_temp.spl_assert(v_code_rec.id is not null, 'code_repo C3 overlapping C1 must enqueue chain reconciliation');
+	perform pg_temp.spl_assert(v_code_rec.id is not null, 'Asking for it enqueues the code_repo chain reconciliation');
 
 	perform pg_temp.spl_as(v_owner);
 	v_code_preview := public.qorpera_set_preview_selection(
@@ -741,15 +749,8 @@ begin
 		true
 	) ->> 'changeId')::uuid;
 
-	select * into v_f3_rec
-	from public.qorpera_surface_reconciliations
-	where surface_id = v_f3_surface
-	order by created_at desc
-	limit 1;
-	perform pg_temp.spl_assert(
-		v_f3_rec.id is not null and v_f3_rec.selected_change_ids = array[v_f3_ca, v_f3_c1, v_f3_c2, v_f3_c3],
-		'F3 chain reconciliation when C3 has preview bases [A, C1, C2] must include [A, C1, C2, C3]'
-	);
+	perform pg_temp.spl_assert(not exists (select 1 from public.qorpera_surface_reconciliations where surface_id = v_f3_surface),
+		'F3 C3 with preview bases [A, C1, C2] of three other sessions starts nothing by itself');
 
 	declare
 		v_ds_surface uuid;

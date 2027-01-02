@@ -62,9 +62,11 @@ import { Store } from "./state.ts";
 import {
 	automationClosedByClaude,
 	automationOffForKey,
+	changesOverlap,
 	chatGptCannotStart,
 	claudeCannotStart,
 	closedByClaude,
+	repairReason,
 } from "./surface-claude.ts";
 import {
 	isAppWorkbenchSurface,
@@ -920,6 +922,12 @@ export function isLayerReady(session: SurfaceSession): boolean {
 		session.changes.some((change) => change.status === "staged") &&
 		!session.changes.some((change) => change.status === "conflicted" || change.status === "merging")
 	);
+}
+
+function optionTitles(session: SurfaceSession): string[] {
+	return [...getSessionOptionGroups(session.changes).values()]
+		.filter((options) => options.length >= 2)
+		.flatMap(([first]) => (first?.optionGroupTitle ? [first.optionGroupTitle] : []));
 }
 
 type BaseNeeds = "on" | "pick" | "answer" | "wait" | "fix" | "unknown";
@@ -6571,6 +6579,7 @@ export class SurfacesStore {
 				const nextReconciliations = [record, ...prior.filter((item) => item.id !== record.id)];
 				const flipPreview =
 					retry &&
+					record.status !== "failed" &&
 					current.surface.sourceKind === "code_repo" &&
 					(current.previewState.primary.status === "failed" ||
 						current.previewState.primary.status === "conflicted");
@@ -6607,6 +6616,34 @@ export class SurfacesStore {
 		}
 	}
 
+	#sessionsOf(workspace: SurfaceWorkspace, changeIds: readonly string[]): SurfaceSession[] {
+		return workspace.activeSessions.filter((session) =>
+			session.changes.some((change) => changeIds.includes(change.id)),
+		);
+	}
+
+	toCombine(
+		surfaceId: string,
+	): { readonly changeIds: readonly string[]; readonly tried: boolean; readonly asking: boolean } | undefined {
+		const workspace = this.workspace(surfaceId);
+		const primary = workspace?.previewState.primary;
+		if (!workspace || primary?.status !== "failed" || !this.canEnsureReconciliation(surfaceId)) return undefined;
+		const changeIds = primary.toggledChangeIds;
+		const held = findMatchingStudioReconciliation(workspace.reconciliations, changeIds);
+		if (held ? held.status !== "failed" : !changesOverlap(primary.errorDetail)) return undefined;
+		if (this.#sessionsOf(workspace, changeIds).length < 2) return undefined;
+		return {
+			changeIds,
+			tried: Boolean(held) && repairReason(held?.errorDetail) === undefined,
+			asking: this.reconciliationRequestState(surfaceId, changeIds) === "pending",
+		};
+	}
+
+	async combine(surfaceId: string): Promise<void> {
+		const held = this.toCombine(surfaceId);
+		if (held && !held.asking) await this.ensureReconciliation(surfaceId, held.changeIds, [], true);
+	}
+
 	async retryPreview(surfaceId: string, options: { keepExplicitCombine?: boolean } = {}): Promise<void> {
 		const workspace = this.workspace(surfaceId);
 		const primary = workspace?.previewState.primary;
@@ -6615,6 +6652,7 @@ export class SurfacesStore {
 			primary &&
 			primary.status === "failed" &&
 			primary.toggledChangeIds.length > 0 &&
+			this.#sessionsOf(workspace, primary.toggledChangeIds).length < 2 &&
 			findMatchingStudioReconciliation(workspace.reconciliations, primary.toggledChangeIds)?.status === "failed" &&
 			this.#options.client?.ensureSurfaceReconciliation
 		) {
@@ -7179,16 +7217,6 @@ export class SurfacesStore {
 				const info = this.#previewSelectionInfo(surfaceId);
 				this.#lastPreviewSyncKey.set(surfaceId, info.selectionKey);
 				const currentWorkspace = this.workspace(surfaceId);
-				if (
-					currentWorkspace?.surface.sourceKind === "code_repo" &&
-					info.selection.explorationSessionId === null &&
-					info.selection.toggledChangeIds.length > 0
-				) {
-					const lineageTarget = this.lineageReconciliationTarget(surfaceId, info.selection.toggledChangeIds);
-					if (lineageTarget?.kind === "chain" && !this.reconciliationFor(surfaceId, lineageTarget.changeIds)) {
-						void this.ensureReconciliation(surfaceId, lineageTarget.changeIds, lineageTarget.conflictPaths);
-					}
-				}
 				try {
 					const previewState = await client.setPreviewSelection(
 						surfaceId,
@@ -7417,7 +7445,10 @@ export class SurfacesStore {
 		};
 		for (const base of bases) {
 			const set = openExplorations(workspace).find((item) => item.variantSessionIds.includes(base.id));
-			by[baseNeeds(base, set, workspace)].add(`“${set?.title || base.title || base.prompt}”`);
+			const needs = baseNeeds(base, set, workspace);
+			const groups = needs === "pick" && !set ? optionTitles(base) : [];
+			for (const title of groups.length ? groups : [set?.title || base.title || base.prompt])
+				by[needs].add(`“${title}”`);
 		}
 		const names = (titles: ReadonlySet<string>) => ({
 			titles: new Intl.ListFormat(presentationLocale(), { type: "conjunction" }).format(titles),

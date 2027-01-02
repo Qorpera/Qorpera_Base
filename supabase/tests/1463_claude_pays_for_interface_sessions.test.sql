@@ -390,11 +390,23 @@ begin
 	perform pg_temp.cis_service(format('select public.qorpera_surface_complete_preview(%L, ''conflicted'', null, null, %L, null, %L)',
 		v_preview, jsonb_build_object('paths', '["src/checkout.tsx"]'::jsonb, 'changeIds', jsonb_build_array(v_change, v_second)),
 		v_job ->> 'leaseToken'));
+	perform pg_temp.base_assert((select status = 'failed' and session_id is null from public.qorpera_surface_reconciliations where surface_id = pg_temp.cis('shop')::uuid),
+		'5: a teammate who opens a preview of two that clash has asked for nothing yet');
+	begin
+		perform pg_temp.cis_member(pg_temp.clp_owner(), format('select public.qorpera_ensure_surface_reconciliation(%L, %L::uuid[], array[''src/checkout.tsx''], true)',
+			pg_temp.cis('shop'), array[v_change, v_second]));
+		perform pg_temp.base_assert(not exists (select 1 from public.qorpera_surface_reconciliations as repair join public.qorpera_surface_sessions as session on session.id = repair.session_id
+			where repair.surface_id = pg_temp.cis('shop')::uuid and session.claude_binding_id = pg_temp.cis('binding')::uuid), '5: and one who asks does not spend the login of who made them');
+		raise exception 'cis-undo';
+	exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
+	end;
+	perform pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_ensure_surface_reconciliation(%L, %L::uuid[], array[''src/checkout.tsx''], true)',
+		pg_temp.cis('shop'), array[v_change, v_second]));
 	select session_id into v_repair from public.qorpera_surface_reconciliations where surface_id = pg_temp.cis('shop')::uuid;
 	perform pg_temp.base_assert((pg_temp.cis_session(v_repair)).claude_binding_id = pg_temp.cis('binding')::uuid
 		and (pg_temp.cis_session(v_repair)).created_by_user_id = pg_temp.cis_dana()
 		and (pg_temp.cis_session(v_repair)).claude_model = 'claude-fable-5-2',
-		'5: a teammate opens a preview, and its repair stays on the login: '
+		'5: who made them asks for the repair, and it stays on the login: '
 			|| coalesce((select error_detail from public.qorpera_surface_previews where id = v_preview), 'no error'));
 	v_turn := pg_temp.cis_turn(v_repair);
 	perform public.qorpera_record_surface_change(v_repair, 'Combined', 'Combined', 'git_range', repeat('1', 40), repeat('9', 40),
@@ -1517,10 +1529,8 @@ begin
 	v_one := pg_temp.cis_change(v_mine, 'Header', '2', 'src/a.ts', true);
 	v_two := pg_temp.cis_change(v_theirs, 'Footer', '3', 'src/a.ts', true);
 	v_row := pg_temp.cis_conflict(array[v_one, v_two], v_dana);
-	perform pg_temp.base_assert(v_row.status <> 'reconciling' and not exists (select 1 from public.qorpera_surface_sessions where is_internal)
-		and pg_temp.cis_line(v_mine) like 'These changes overlap and are paid for by different accounts%'
-		and pg_temp.cis_line(v_theirs) = pg_temp.cis_line(v_mine),
-		'15: nobody pays by itself for a repair of both, and both say so: ' || to_jsonb(v_row)::text);
+	perform pg_temp.base_assert(v_row.status <> 'reconciling' and not exists (select 1 from public.qorpera_surface_sessions where is_internal),
+		'15: nobody pays by itself for a repair of both: ' || to_jsonb(v_row)::text);
 	perform pg_temp.base_assert((select status = 'failed' and session_id is null from public.qorpera_surface_reconciliations),
 		'15: the app shows it as failed, with a way to press');
 	delete from public.qorpera_surface_reconciliations;
@@ -1528,10 +1538,8 @@ begin
 	foreach v_repair in array array[v_owner, v_dana, v_owner] loop
 		v := pg_temp.cis_member(v_repair, format('select public.qorpera_ensure_surface_reconciliation(%L, %L::uuid[], array[''src/a.ts''], false)',
 			pg_temp.cis('shop'), array[v_one, v_two]));
-		perform pg_temp.base_assert(v ->> 'status' = 'failed' and v ->> 'errorDetail' like 'These changes are paid for by different accounts%'
-			and v ->> 'id' is not null and not exists (select 1 from public.qorpera_surface_sessions where is_internal)
-			and (select count(*) from public.qorpera_surface_session_messages where session_id = v_mine
-				and body like 'These changes overlap%') = 1, '15: looking starts no repair of both either: ' || v::text);
+		perform pg_temp.base_assert(v ->> 'status' = 'failed' and v ->> 'errorDetail' = 'These changes overlap. Combine them to go on.'
+			and v ->> 'id' is not null and not exists (select 1 from public.qorpera_surface_sessions where is_internal), '15: looking starts no repair of both either: ' || v::text);
 	end loop;
 	v := pg_temp.cis_member(v_owner, format('select public.qorpera_get_surface_workspace(%L)', pg_temp.cis('shop')));
 	perform pg_temp.base_assert(v #>> '{reconciliations,0,status}' = 'failed', '15: and everyone reads the same');
@@ -1539,11 +1547,9 @@ begin
 		v_three := pg_temp.cis_change(pg_temp.cis_start(v_dana, 'Menu'), 'Menu', '5', 'src/a.ts', true);
 		v := pg_temp.cis_member(v_owner, format('select public.qorpera_ensure_surface_reconciliation(%L, %L::uuid[], array[''src/a.ts''], false)',
 			pg_temp.cis('shop'), array[v_one, v_three]));
-		select id into strict v_repair from public.qorpera_surface_sessions where is_internal;
-		perform pg_temp.base_assert(v ->> 'status' = 'queued' and pg_temp.cis_owner(v_repair) = v_dana
-			and (pg_temp.cis_session(v_repair)).created_by_user_id = v_dana and (pg_temp.cis_session(v_repair)).origin_kind = 'cofounder'
-			and not ((pg_temp.cis_session(v_repair)).origin_ref ->> 'inPerson')::boolean,
-			'15: a teammate who only looks counts as nobody, so the login repairs its own: ' || v::text);
+		perform pg_temp.base_assert(v ->> 'status' = 'failed' and v ->> 'errorDetail' = 'These changes overlap. Combine them to go on.'
+			and not exists (select 1 from public.qorpera_surface_sessions where is_internal),
+			'15: nor does a teammate who only looks start one of two sessions on one login: ' || v::text);
 		raise exception 'cis-undo';
 	exception when raise_exception then if sqlerrm <> 'cis-undo' then raise; end if;
 	end;

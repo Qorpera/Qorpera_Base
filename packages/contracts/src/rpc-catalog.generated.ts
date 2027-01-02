@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1042,
-	lastMigration: "20261001546000_work_its_agent_gave_up_on.sql",
-	migrationsSha256: "8af3aad1a322be5d535b89271aa365823917d8032566f636262e9c4f0d561b5e",
-	rpcCount: 3539,
+	migrationCount: 1043,
+	lastMigration: "20261001547000_build_the_newest_change_alone.sql",
+	migrationsSha256: "67833857c07b05c9a5ac155dc87d6d7972f0906f69a6899755ccb07a4f3a7972",
+	rpcCount: 3541,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3267,6 +3267,7 @@ export const RPC_CATALOG = {
 	qorpera_surface_guard_track_approval: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_history_json: { overloads: [{ r: ["p_surface"], o: [] }], roles: [] },
 	qorpera_surface_hold_for_usage: { overloads: [{ r: ["p_session_id","p_wait","p_requeue"], o: [] }], roles: [] },
+	qorpera_surface_hold_unasked_repair: { overloads: [{ r: ["p_surface_id","p_change_ids","p_conflict_paths"], o: [] }], roles: [] },
 	qorpera_surface_hold_unpaid_repair: { overloads: [{ r: ["p_surface_id","p_change_ids","p_conflict_paths"], o: [] }], roles: [] },
 	qorpera_surface_image_begin: { overloads: [{ r: ["p_surface_id","p_client_input_id","p_sha256","p_bytes","p_media_type"], o: [] }], roles: ["authenticated"] },
 	qorpera_surface_image_commit: { overloads: [{ r: ["p_user_id","p_surface_id","p_client_input_id","p_file"], o: [] }], roles: ["service_role"] },
@@ -3378,6 +3379,7 @@ export const RPC_CATALOG = {
 	qorpera_surface_steer_payer: { overloads: [{ r: ["p_profile_id","p_session_id","p_run_id"], o: [] }], roles: [] },
 	qorpera_surface_studio_ops_coding_ready: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_summary_json: { overloads: [{ r: ["p_surface"], o: [] }], roles: [] },
+	qorpera_surface_switched_off_bases: { overloads: [{ r: ["p_surface_id","p_change_ids"], o: [] }], roles: [] },
 	qorpera_surface_sync_coding_completion: { overloads: [{ r: ["p_session","p_worker","p_outcome","p_summary"], o: ["p_needs","p_options","p_artifacts","p_note_paths"] }], roles: [] },
 	qorpera_surface_tracks_from_github_delivery: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_trigger_automation: { overloads: [{ r: ["p_automation_id"], o: [] }], roles: ["service_role"] },

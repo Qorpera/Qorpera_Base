@@ -50,10 +50,17 @@ const SESSION_LINES = new Map<string, string>([
 	],
 ]);
 
+const CHANGES_OVERLAP = phrase("These changes overlap. Combine them to go on.");
+
+export function changesOverlap(detail: string | null | undefined): boolean {
+	return detail?.trim().endsWith(CHANGES_OVERLAP) ?? false;
+}
+
 const REPAIR_LINES = new Map<string, string>(
 	[
 		phrase("These changes were made on a member's own Claude account. Combine them yourself to go on."),
 		phrase("These changes are paid for by different accounts. Combine them yourself to go on."),
+		CHANGES_OVERLAP,
 	].map((line) => [line, line]),
 );
 
