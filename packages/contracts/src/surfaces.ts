@@ -537,7 +537,7 @@ export interface SurfaceSession {
 	readonly notifyOnReady?: boolean;
 	readonly reviewPolicy?: SurfaceReviewPolicy;
 	readonly missionId?: string | null;
-	readonly approvalBlock?: "mission" | "verification" | null;
+	readonly approvalBlock?: "mission" | "verification" | "cannot_open" | null;
 	readonly pendingSteer?: boolean;
 	readonly discardCategory?: SurfaceDiscardCategory | null;
 	readonly discardReason?: string | null;
@@ -1548,7 +1548,7 @@ export function parseSurfaceSession(value: unknown, label = "session"): SurfaceS
 	const approvalBlock =
 		raw.approvalBlock === null || raw.approvalBlock === undefined
 			? raw.approvalBlock
-			: parseEnum(raw.approvalBlock, ["mission", "verification"] as const, `${label}.approvalBlock`);
+			: parseEnum(raw.approvalBlock, ["mission", "verification", "cannot_open"] as const, `${label}.approvalBlock`);
 	const pendingSteer =
 		raw.pendingSteer === undefined
 			? undefined

@@ -857,7 +857,7 @@ describe("surfaces contracts", () => {
 		expect(cleared.changes[0]?.optionGroupKey).toBeNull();
 		expect(cleared.changes[0]?.optionGroupTitle).toBeNull();
 
-		for (const approvalBlock of ["mission", "verification", null]) {
+		for (const approvalBlock of ["mission", "verification", "cannot_open", null]) {
 			expect(parseSurfaceSession({ ...baseSession, approvalBlock }).approvalBlock).toBe(approvalBlock);
 		}
 		expect(() => parseSurfaceSession({ ...baseSession, approvalBlock: "pending" })).toThrow("session.approvalBlock");
