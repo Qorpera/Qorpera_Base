@@ -147,6 +147,8 @@ const summary: ThreadSummary = {
 	state: "at_work",
 	now: "working",
 	nowWhy: null,
+	whyCode: null,
+	waits: [],
 	doing: "Trying the booking page on a phone",
 	round: 4,
 	carries: "piece",
@@ -166,6 +168,15 @@ const siteOnPage: ThreadHandIn = {
 	title: "Book a time from the front page",
 	summary: "The front page has a button that opens the booking.",
 	says: "One gets from the front page to a booked time.",
+	holds: [
+		{
+			headSha: "b".repeat(40),
+			title: "Book a time from the front page",
+			saw: "I booked Wednesday at ten.",
+			at: "2027-01-04T09:40:00.000Z",
+		},
+	],
+	wishes: [],
 	tried: { worked: true, saw: "I booked Wednesday at ten." },
 	mayDecide: true,
 	askedAt: at(8),
@@ -180,6 +191,7 @@ const entry: ThreadEntry = {
 	from: ida,
 	says: "Make the button bigger.",
 	handInId: siteHandIn,
+	about: null,
 	question: null,
 	found: null,
 };
@@ -348,6 +360,7 @@ export const threadExample = {
 					from: self,
 					says: "Are you open every day?",
 					handInId: null,
+					about: null,
 					question: { askId: question, options: [], answeredBy: 13 },
 					found: null,
 				},
@@ -359,6 +372,7 @@ export const threadExample = {
 					from: ida,
 					says: "Tuesdays we are closed.",
 					handInId: null,
+					about: null,
 					question: null,
 					found: null,
 				},
@@ -370,6 +384,7 @@ export const threadExample = {
 					from: self,
 					says: siteOnPage.title,
 					handInId: siteHandIn,
+					about: null,
 					question: null,
 					found: null,
 				},
@@ -381,6 +396,7 @@ export const threadExample = {
 					from: self,
 					says: "People cannot pick their wheel size alone.",
 					handInId: null,
+					about: null,
 					question: null,
 					found: {
 						says: "People know their wheel size and can pick it alone.",
@@ -408,5 +424,9 @@ export const threadExample = {
 	qorpera_change_thread: {
 		args: { p_thread_id: thread, p_change: { carries: "always" } },
 		answer: { ...summary, carries: "always" },
+	},
+	qorpera_refuse_hand_in: {
+		args: { p_hand_in_id: siteHandIn, p_shown: { [id(19)]: "b".repeat(40) }, p_reason: "Too loud." },
+		answer: { handInId: siteHandIn, state: "dropped" },
 	},
 } satisfies { readonly [Name in ThreadCallName]: Pick<ThreadCalls[Name], "args" | "answer"> };

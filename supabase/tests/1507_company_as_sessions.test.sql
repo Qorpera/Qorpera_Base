@@ -119,6 +119,8 @@ $$;
 insert into public.qorpera_site_settings(id, enabled, public_enabled, hosts_domain, hosts_enabled) values (true, true, true, 'qorpera.com', true)
 on conflict (id) do update set enabled = true, public_enabled = true, hosts_domain = 'qorpera.com', hosts_enabled = true;
 
+savepoint the_checks;
+
 do $$
 declare v_role text; v_function text;
 begin

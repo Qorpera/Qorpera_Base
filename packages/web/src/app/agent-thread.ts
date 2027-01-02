@@ -1,0 +1,672 @@
+import type { SurfaceSummary, ThreadHandIn, ThreadSummary } from "@qorpera/contracts";
+import { CloudRpcError } from "../cloud/client.ts";
+import type { Letters } from "../cloud/letters.ts";
+import { h } from "../ui/dom.ts";
+import { t } from "../ui/preferences.ts";
+import { Answering } from "./answering.ts";
+import type { CompanyController } from "./company.ts";
+import { companySessionsOf } from "./company-sessions.ts";
+import { clockWords } from "./company-words.ts";
+import { sessionHash, surfaceHash, thingHash } from "./router.ts";
+import { surfacesOf } from "./surfaces-store.ts";
+import type {
+	AskedYes,
+	CardPicture,
+	CardSide,
+	MadeThing,
+	MadeView,
+	ManageThread,
+	OpenThread,
+	PressThing,
+	Receipt,
+	ResultCard,
+	SaidNo,
+	StandsCard,
+	ThreadSource,
+} from "./thread.ts";
+import { previewKey, ThreadPreview } from "./thread-preview.ts";
+import {
+	askedBackAt,
+	askedForChange,
+	backWords,
+	listed,
+	madeAfter,
+	needsALogin,
+	onlyName,
+	piecesOf,
+	resultState,
+	startedBy,
+	type ThingFacts,
+	threadStands,
+	togetherWith,
+	triedWords,
+	whyWords,
+	wishAnswer,
+} from "./thread-words.ts";
+import type { ThreadRoom, Threads } from "./threads.ts";
+import { fitPage } from "./views/fit-page.ts";
+import { companyNames } from "./views/session-list.ts";
+import { openQuestion, ThreadTalk } from "./views/thread-talk.ts";
+
+const LOOK_BACK_PAGES = 20;
+const BETWEEN_ANSWERS_MS = 1_000;
+const PICTURE_MS = 60_000;
+const LETTERS_AGAIN_MS = 60_000;
+const HIDDEN: ReadonlySet<string> = new Set(["unchanged", "dropped"]);
+
+function missingInDatabase(error: unknown): boolean {
+	return error instanceof CloudRpcError && error.code === "PGRST202";
+}
+
+export interface AgentThreadHost {
+	live(surface: SurfaceSummary, shown: (shown: boolean) => void, signal: AbortSignal): HTMLElement | undefined;
+	hasLive(surface: SurfaceSummary): boolean;
+	isOwner(): boolean;
+	canWrite(): boolean;
+	openLogins(): void;
+	letters(threadId: string, signal: AbortSignal): Promise<Letters>;
+	gone(): void;
+}
+
+export class AgentThread implements ThreadSource {
+	readonly talk: HTMLElement;
+	readonly cards: HTMLElement;
+	readonly #company: CompanyController;
+	readonly #threads: Threads;
+	readonly #room: ThreadRoom;
+	readonly #host: AgentThreadHost;
+	readonly #talk: ThreadTalk;
+	readonly #previews = new Map<string, ThreadPreview>();
+	readonly #listeners = new Set<() => void>();
+	readonly #busy = new Set<string>();
+	readonly #problems = new Map<string, string>();
+	readonly #answered = new Map<string, { readonly yes: boolean; readonly at: string; readonly back: string }>();
+	readonly #order: string[] = [];
+	readonly #answering = new Answering(() => this.#changed());
+	readonly #stop: () => void;
+	#answeredAt = Number.NEGATIVE_INFINITY;
+	#restTimer: ReturnType<typeof setTimeout> | undefined;
+	#lookedBackFor = "";
+	readonly #pictureFrom = new Map<string, number>();
+	readonly #abort = new AbortController();
+	#letters: Letters | undefined;
+	#lettersFailed = false;
+	#lettersFor = "";
+	#lettersAt = Number.NEGATIVE_INFINITY;
+	#disposed = false;
+
+	constructor(company: CompanyController, threads: Threads, threadId: string, host: AgentThreadHost) {
+		this.#company = company;
+		this.#threads = threads;
+		this.#room = threads.room(threadId);
+		this.#host = host;
+		this.#talk = new ThreadTalk(
+			this.#room,
+			(surfaceId) => this.#facts(this.#surface(surfaceId)),
+			(handIn) => (this.#answered.has(handIn.handInId) ? undefined : this.#result(handIn)),
+		);
+		this.talk = this.#talk.el;
+		this.cards = this.#talk.cards;
+		this.#stop = this.#room.store.subscribe(() => this.#changed());
+		this.#room.setActive(true);
+		window.addEventListener("online", this.#backOnline);
+		queueMicrotask(() => this.#changed());
+	}
+
+	subscribe(listener: () => void): () => void {
+		this.#listeners.add(listener);
+		return () => this.#listeners.delete(listener);
+	}
+
+	dispose(): void {
+		if (this.#disposed) return;
+		this.#disposed = true;
+		clearTimeout(this.#restTimer);
+		this.#abort.abort();
+		this.#stop();
+		window.removeEventListener("online", this.#backOnline);
+		this.#room.setActive(false);
+		for (const preview of this.#previews.values()) preview.dispose();
+		this.#listeners.clear();
+	}
+
+	readonly #backOnline = (): void => {
+		this.#problems.clear();
+		this.#changed();
+	};
+
+	#changed(): void {
+		if (this.#disposed) return;
+		if (this.#room.state.gone) {
+			this.#host.gone();
+			return;
+		}
+		this.#drawPreviews();
+		for (const listener of this.#listeners) listener();
+		this.#talk.update();
+		void this.#findQuestion();
+		void this.#readLetters();
+	}
+
+	async #readLetters(): Promise<void> {
+		const changedAt = this.#room.state.page?.thread.changedAt;
+		if (!changedAt) return;
+		if (this.#lettersFor === changedAt && Date.now() - this.#lettersAt < LETTERS_AGAIN_MS) return;
+		this.#lettersFor = changedAt;
+		this.#lettersAt = Date.now();
+		try {
+			this.#letters = await this.#host.letters(this.#room.threadId, this.#abort.signal);
+			this.#lettersFailed = false;
+		} catch (error) {
+			this.#lettersFailed = !missingInDatabase(error);
+		}
+		if (!this.#disposed) this.#changed();
+	}
+
+	async #findQuestion(): Promise<void> {
+		const { page, entries, sent } = this.#room.state;
+		if (!page || this.#lookedBackFor === page.thread.changedAt || openQuestion(entries, sent)) return;
+		const yes = page.handIns.filter((item) => item.state === "waiting" && item.mayDecide).length;
+		const back = page.thread.now === "back" ? 1 : 0;
+		if (page.thread.needsYou <= yes + back || sent.length) return;
+		this.#lookedBackFor = page.thread.changedAt;
+		for (let pages = 0; pages < LOOK_BACK_PAGES && !this.#disposed; pages++) {
+			const room = this.#room.state;
+			if (room.before === null || room.earlier === "failed" || openQuestion(room.entries, room.sent)) return;
+			await this.#room.readEarlier();
+		}
+	}
+
+	#surface(surfaceId: string): SurfaceSummary | undefined {
+		return surfacesOf(this.#company)?.state.surfaces.find((item) => item.id === surfaceId);
+	}
+
+	#facts(surface: SurfaceSummary | undefined): ThingFacts {
+		const hasAddress = surface?.archetype === "live_build";
+		const ownHost = hasAddress && (surface?.publishTarget ?? "qorpera_edge") !== "qorpera_edge";
+		const made = companySessionsOf(this.#company)?.state.view?.made.find((item) => item.id === surface?.id);
+		return {
+			hasAddress,
+			ownHost,
+			goesLiveByYes: hasAddress && !ownHost && surface?.autoPublish === true,
+			seen: made && made.state === "live",
+		};
+	}
+
+	#drawPreviews(): void {
+		const pictured = (this.#room.state.page?.handIns ?? []).filter(
+			(item) =>
+				item.state === "waiting" &&
+				item.changeId !== null &&
+				this.#facts(this.#surface(item.thing.surfaceId)).hasAddress,
+		);
+		const wanted = new Set(pictured.map(previewKey));
+		for (const [key, preview] of this.#previews)
+			if (!wanted.has(key) && !this.#answered.has(preview.handInId) && !this.#answering.keeps(key)) {
+				preview.dispose();
+				this.#previews.delete(key);
+			}
+		for (const handIn of pictured) {
+			const key = previewKey(handIn);
+			if (this.#previews.has(key)) continue;
+			this.#previews.set(key, new ThreadPreview(this.#threads.surfaces, handIn, () => this.#changed()));
+			if (this.#pictureFrom.has(key)) continue;
+			this.#pictureFrom.set(key, Date.now());
+			setTimeout(() => this.#changed(), PICTURE_MS);
+		}
+	}
+
+	thread(): OpenThread {
+		const { page, failed } = this.#room.state;
+		const now = Date.now();
+		const figure = { id: this.#room.threadId, staffAgentId: null };
+		const problem = failed ? { problem: t("This agent could not be read just now. Trying again.") } : {};
+		if (!page) return { title: t("Agent"), figure, yes: [], things: [], ...problem };
+		const { thread } = page;
+		const made = page.handIns.filter((item) => !HIDDEN.has(item.state));
+		const manage: ManageThread = {
+			everything: page.mayWrite,
+			carries: thread.carries,
+			state: thread.state,
+			change: (change) => this.#room.change(change),
+		};
+		const yes = this.#answering.shown(
+			this.#cardsOf(page.handIns).map((handIn) => ({ version: previewKey(handIn), ask: this.#yes(handIn) })),
+		);
+		const stands = this.#standsCard(thread, page.mayWrite);
+		return {
+			title: thread.name,
+			figure,
+			state: {
+				...threadStands(thread, now),
+				...(thread.needsYou > 0 || (thread.waits.length && thread.now === "needs_you")
+					? { go: () => this.#talk.toWhatWaits() }
+					: {}),
+			},
+			started: startedBy(thread),
+			...(onlyName(thread) ? { asksGoal: page.mayWrite } : { goal: thread.goal }),
+			...(thread.sign ? { sign: thread.sign } : {}),
+			...(thread.state !== "ended" && (page.mayWrite || this.#host.isOwner()) ? { manage } : {}),
+			...(stands ? { stands } : {}),
+			yes,
+			things: this.#things(made),
+			...(this.#letters?.letters.length || this.#lettersFailed
+				? {
+						letters: {
+							letters: this.#letters?.letters ?? [],
+							more: this.#letters?.more ?? false,
+							...(this.#lettersFailed
+								? { problem: t("Its letters could not be read just now. Trying again.") }
+								: {}),
+							answerAt: (sessionId) => sessionHash(this.#company.profile.profileId, sessionId),
+						},
+					}
+				: {}),
+			...(made.length || this.#letters?.letters.length || this.#lettersFailed
+				? {}
+				: { nothing: t("Nothing yet. What it finishes shows here.") }),
+			...problem,
+		};
+	}
+
+	#standsCard(thread: ThreadSummary, mayWrite: boolean): StandsCard | undefined {
+		if (!mayWrite) return undefined;
+		const act = (label: string, press: () => void): PressThing => ({ label, busy: this.#busy.has("stands"), press });
+		if (thread.now === "back")
+			return {
+				title: t("It gives its goal back to you"),
+				...(thread.nowWhy ? { says: thread.nowWhy } : {}),
+				newGoal: true,
+				acts: [
+					act(
+						t("Let it try again"),
+						() => void this.#act("stands", () => this.#room.change({ state: "at_work" })),
+					),
+				],
+			};
+		if (thread.now === "stopped" && needsALogin(thread))
+			return {
+				title: t("It can not work right now"),
+				says: whyWords(thread) ?? "",
+				acts: [act(t("See your logins"), () => this.#host.openLogins())],
+			};
+		return undefined;
+	}
+
+	#cardsOf(handIns: readonly ThreadHandIn[]): readonly ThreadHandIn[] {
+		for (const { handInId, state } of handIns) {
+			if (state !== "waiting") continue;
+			if (!this.#busy.has(handInId)) this.#answered.delete(handInId);
+			if (!this.#order.includes(handInId)) this.#order.push(handInId);
+		}
+		return handIns
+			.filter((item) => item.state === "waiting" || this.#answered.has(item.handInId))
+			.sort((a, b) => this.#order.indexOf(a.handInId) - this.#order.indexOf(b.handInId));
+	}
+
+	#previewOf(handIn: ThreadHandIn): ThreadPreview | undefined {
+		return (
+			this.#previews.get(previewKey(handIn)) ??
+			[...this.#previews.values()].find((preview) => preview.handInId === handIn.handInId)
+		);
+	}
+
+	#liveSide(surface: SurfaceSummary, key: string): CardSide {
+		return {
+			key: `now:${key}`,
+			caption: t("{title}, as it is right now", { title: surface.title }),
+			draw: (view, signal) => {
+				const site = this.#host.live(surface, (shown) => view.classList.toggle("is-shown", shown), signal);
+				if (site) view.append(site);
+			},
+		};
+	}
+
+	#picture(handIn: ThreadHandIn): CardPicture | undefined {
+		const surface = this.#surface(handIn.thing.surfaceId);
+		if (!surface || !this.#facts(surface).hasAddress) return undefined;
+		const now = this.#host.hasLive(surface)
+			? this.#liveSide(
+					surface,
+					`${handIn.handInId}:${handIn.state === "live" || handIn.state === "undone" ? handIn.changedAt : ""}`,
+				)
+			: undefined;
+		if (this.#answered.has(handIn.handInId) && ["live", "undone", "dropped"].includes(handIn.state))
+			return now ? { now } : undefined;
+		const preview = this.#previewOf(handIn);
+		if (!preview?.shown)
+			return {
+				...(now ? { now } : {}),
+				instead: !preview?.building
+					? t("There is no picture of this version. The page could not be built for a look.")
+					: this.#pictureComes(handIn)
+						? t("The page is being built, and shows here when it is ready.")
+						: t("There is no picture of this version yet. It is still being built."),
+			};
+		const sync = () => preview.shown && preview.stage.sync(preview.shown, handIn.thing.title);
+		return {
+			...(now ? { now } : {}),
+			next: {
+				key: `next:${preview.key}`,
+				caption: t("How it will look"),
+				...(preview.others
+					? {
+							note: t("How it will look, together with {count} other changes that wait", {
+								count: preview.others,
+							}),
+						}
+					: {}),
+				draw: (view, signal) => {
+					const fit = h("span", { class: "site-picture-page" }, preview.stage.el);
+					view.classList.add("is-door", "is-shown");
+					view.append(h("span", { class: "site-picture" }, fit));
+					fitPage(view, fit, signal);
+					sync();
+				},
+				update: sync,
+			},
+		};
+	}
+
+	#wishes({ wishes }: ThreadHandIn): AskedYes["wishes"] {
+		const { me, member } = companyNames(this.#company);
+		const mine = me && member(me);
+		return wishes.map((wish) => ({
+			wish:
+				wish.by === mine
+					? t("You asked: “{words}”", { words: wish.says })
+					: t("{name} asked: “{words}”", { name: wish.by, words: wish.says }),
+			...wishAnswer(wish),
+		}));
+	}
+
+	#pictureComes(handIn: ThreadHandIn): boolean {
+		const preview = this.#previews.get(previewKey(handIn));
+		const from = this.#pictureFrom.get(previewKey(handIn)) ?? Number.NEGATIVE_INFINITY;
+		return Boolean(preview && !preview.shown && preview.building && Date.now() - from < PICTURE_MS);
+	}
+
+	#yes(handIn: ThreadHandIn): AskedYes {
+		const { goesLiveByYes, seen } = this.#facts(this.#surface(handIn.thing.surfaceId));
+		const closed = goesLiveByYes && seen === false;
+		const key = handIn.handInId;
+		const problem = this.#problems.get(key);
+		const pieces = piecesOf(handIn);
+		const several = pieces.length > 1;
+		const answered = handIn.state !== "waiting";
+		const picture = this.#picture(handIn);
+		const { entries, sent } = this.#room.state;
+		const asked = askedForChange(handIn, entries, sent);
+		const after = asked ? undefined : madeAfter(handIn, entries);
+		const clock = (at: string) => clockWords(at, Date.now());
+		return {
+			key,
+			thing: handIn.thing.title,
+			asks: closed ? t("May this go on the page?") : goesLiveByYes ? t("May this go live?") : t("May this be used?"),
+			yes: closed ? t("Yes, put it on the page") : goesLiveByYes ? t("Yes, put it live") : t("Yes, use it"),
+			may: handIn.mayDecide,
+			...(several
+				? {
+						covers:
+							pieces.length === 2
+								? t("One yes covers both.")
+								: t("One yes covers all {count}.", { count: pieces.length }),
+					}
+				: {}),
+			changes: pieces.map((piece) => ({
+				title: piece.title,
+				says: piece.title === handIn.title ? handIn.summary || null : null,
+				...(several ? { seen: triedWords(piece) } : {}),
+				...(several && piece.headSha ? { returns: piece.headSha } : {}),
+			})),
+			...(several ? {} : { tried: this.#tried(handIn) }),
+			...(picture ? { picture } : {}),
+			busy: this.#busy.has(key) || Date.now() - this.#answeredAt < BETWEEN_ANSWERS_MS,
+			...(problem ? { problem } : {}),
+			...(asked && !answered
+				? {
+						asked: t("You asked {time}: “{words}”", { time: clock(asked.at), words: asked.says }),
+						old: goesLiveByYes ? t("Put the old one live anyway") : t("Use the old one anyway"),
+					}
+				: {}),
+			...(handIn.wishes.length && !answered
+				? { since: t("New version {time}", { time: clock(handIn.changedAt) }), wishes: this.#wishes(handIn) }
+				: after && !answered
+					? {
+							since: t("New version {time}, after you asked: “{words}”", {
+								time: clock(handIn.changedAt),
+								words: after.says,
+							}),
+						}
+					: {}),
+			...(!answered && this.#pictureComes(handIn)
+				? { hold: t("The picture is on its way. You can say yes once you have seen it.") }
+				: {}),
+			...(answered ? { receipt: { ...this.#receipt(handIn), answered: this.#answeredWords(handIn) } } : {}),
+			say: (yes, no) => void this.#answer(handIn, yes, no),
+			...(this.#room.state.page?.mayWrite
+				? { askForChange: (says: string) => this.#act(key, () => this.#room.wish(handIn, says)) }
+				: {}),
+		};
+	}
+
+	async #answer(handIn: ThreadHandIn, yes: boolean, no: SaidNo | undefined): Promise<void> {
+		if (Date.now() - this.#answeredAt < BETWEEN_ANSWERS_MS) return;
+		const preview = this.#previews.get(previewKey(handIn));
+		this.#answeredAt = Date.now();
+		clearTimeout(this.#restTimer);
+		this.#restTimer = setTimeout(() => this.#changed(), BETWEEN_ANSWERS_MS);
+		const back = piecesOf(handIn).flatMap((piece) =>
+			!yes && piece.headSha && no?.mayReturn.includes(piece.headSha) ? [piece.title] : [],
+		);
+		this.#answered.set(handIn.handInId, { yes, at: new Date().toISOString(), back: listed(back) });
+		const done = await this.#act(handIn.handInId, () => this.#room.decide(handIn, yes, preview?.shownHead, no));
+		if (done) return;
+		this.#answered.delete(handIn.handInId);
+		preview?.again();
+		this.#changed();
+	}
+
+	#answeredWords({ handInId }: ThreadHandIn): string {
+		const answer = this.#answered.get(handInId);
+		if (!answer) return "";
+		const time = clockWords(answer.at, Date.now());
+		if (answer.yes) return t("You said yes {time}.", { time });
+		const told = t("You said no {time}. It has been told.", { time });
+		return answer.back ? `${told} ${t("This may come back: {titles}.", { titles: answer.back })}` : told;
+	}
+
+	#receipt(handIn: ThreadHandIn): Omit<Receipt, "answered"> {
+		const surface = this.#surface(handIn.thing.surfaceId);
+		const facts = this.#facts(surface);
+		const time = clockWords(handIn.changedAt, Date.now());
+		const back = this.#takeBack(handIn, this.#busy.has(handIn.handInId), handIn.handInId);
+		const acts = back.act ? [back.act] : [];
+		const note = back.asked ? { note: back.asked } : {};
+		const goes = facts.seen === false ? t("Approved. It goes on the page now.") : t("Approved. It goes live now.");
+		switch (handIn.state) {
+			case "landing":
+				return { says: facts.goesLiveByYes ? goes : t("Approved. It is on its way in."), good: true, acts };
+			case "landed":
+				if (surface?.publishStatus === "failed")
+					return {
+						says: t("Approved, but it could not be put on the page"),
+						good: false,
+						acts: [...this.#putLive(surface), ...acts],
+						...note,
+					};
+				if (facts.goesLiveByYes) return { says: goes, good: true, acts, ...note };
+				if (!facts.hasAddress)
+					return { says: t("Approved, and in use {time}", { time }), good: true, acts, ...note };
+				return {
+					says: t("Approved, not live yet"),
+					good: true,
+					acts: [...this.#putLive(surface), ...acts],
+					...note,
+				};
+			case "live":
+				return {
+					says: !facts.hasAddress
+						? t("In use since {time}", { time })
+						: facts.ownHost
+							? t("Sent to the company's own host {time}", { time })
+							: facts.seen === false
+								? t("On the page since {time}, but the page is not public", { time })
+								: t("Live since {time}", { time }),
+					good: true,
+					acts,
+					...note,
+				};
+			case "undone":
+				return { says: t("Gone since {time}", { time }), good: false, acts: [] };
+			case "dropped":
+				return { says: t("Not used"), good: false, acts: [] };
+			case "sent_back":
+				return { says: t("It no longer fitted. The agent is mending it."), good: false, acts: [] };
+			default:
+				return { says: resultState(handIn, facts), good: false, acts: [] };
+		}
+	}
+
+	#result(handIn: ThreadHandIn): ResultCard {
+		const { says, good, note, acts } = this.#receipt(handIn);
+		const act = acts.at(-1);
+		return {
+			thing: handIn.thing.title,
+			title: listed(piecesOf(handIn).map((piece) => piece.title)),
+			says,
+			good,
+			...(note ? { note } : {}),
+			...(act ? { act } : {}),
+		};
+	}
+
+	#tried(handIn: ThreadHandIn): NonNullable<AskedYes["tried"]> {
+		if (!handIn.tried) return { result: t("Nobody has tried it"), saw: [handIn.says].filter(Boolean) };
+		return {
+			result: handIn.tried.worked
+				? t("Another agent tried it as a newcomer would, and it works")
+				: t("Another agent tried it as a newcomer would, and it does not work yet"),
+			saw: [handIn.says, handIn.tried.saw].filter(Boolean),
+		};
+	}
+
+	async #act(key: string, act: () => Promise<string | undefined>): Promise<boolean> {
+		if (this.#busy.has(key)) return false;
+		this.#busy.add(key);
+		this.#problems.delete(key);
+		this.#changed();
+		const problem = await act();
+		this.#busy.delete(key);
+		if (problem) this.#problems.set(key, problem);
+		this.#changed();
+		return !problem;
+	}
+
+	#putLive(surface: SurfaceSummary | undefined): PressThing[] {
+		if (!surface || !this.#host.canWrite() || !(surface.unpublishedChangeCount > 0)) return [];
+		const facts = this.#facts(surface);
+		if (!facts.hasAddress || (facts.goesLiveByYes && surface.publishStatus !== "failed")) return [];
+		return [
+			{
+				label: facts.ownHost ? t("Look it through and send it") : t("Put it live"),
+				busy: this.#busy.has(surface.id) || surface.publishStatus === "publishing",
+				press: () => {
+					if (facts.ownHost) location.hash = surfaceHash(this.#company.profile.profileId, surface.slug);
+					else void this.#act(surface.id, () => this.#room.putLive(surface.id));
+				},
+			},
+		];
+	}
+
+	#things(made: readonly ThreadHandIn[]): MadeThing[] {
+		const by = new Map<string, ThreadHandIn[]>();
+		for (const handIn of [...made].sort((a, b) => b.changedAt.localeCompare(a.changedAt)))
+			by.set(handIn.thing.surfaceId, [...(by.get(handIn.thing.surfaceId) ?? []), handIn]);
+		return [...by].map(([surfaceId, handIns]) => {
+			const surface = this.#surface(surfaceId);
+			const facts = this.#facts(surface);
+			const { slug, title } = handIns[0]!.thing;
+			const view = this.#view(surface, handIns);
+			const problem = this.#problems.get(surfaceId);
+			const busy = this.#busy.has(surfaceId);
+			const [act] = handIns.some((item) => item.state === "landed") ? this.#putLive(surface) : [];
+			return {
+				id: surfaceId,
+				title,
+				href: thingHash(this.#company.profile.profileId, slug),
+				view,
+				changes: handIns.map((handIn) => {
+					const back = this.#takeBack(handIn, busy, surfaceId);
+					const waits = handIn.state === "waiting";
+					return {
+						id: handIn.handInId,
+						title: handIn.title,
+						says:
+							[
+								waits || (view.words && view.of === handIn.handInId) ? "" : handIn.summary,
+								togetherWith(piecesOf(handIn)) ?? "",
+							]
+								.filter(Boolean)
+								.join(" ") || null,
+						state: resultState(handIn, facts),
+						...(back.asked ? { note: back.asked } : {}),
+						...(waits
+							? {
+									act: {
+										label: t("See it and answer"),
+										busy: false,
+										press: () => this.#talk.toWhatWaits(handIn.handInId),
+									},
+								}
+							: back.act
+								? { act: back.act }
+								: {}),
+					};
+				}),
+				...(act ? { act } : {}),
+				...(problem ? { problem } : {}),
+			};
+		});
+	}
+
+	#takeBack(handIn: ThreadHandIn, busy: boolean, key: string): { readonly act?: PressThing; readonly asked?: string } {
+		if (handIn.state !== "live" && handIn.state !== "landed") return {};
+		const alone = this.#surface(handIn.thing.surfaceId)?.sourceKind === "code_repo";
+		if (handIn.state === "landed" && alone && handIn.changeId && this.#host.canWrite())
+			return {
+				act: {
+					label: t("Take it back"),
+					sure: t("Take it back for everybody?"),
+					busy,
+					press: () => void this.#act(key, () => this.#room.takeChangeBack(handIn)),
+				},
+			};
+		const { entries, sent, page } = this.#room.state;
+		const at = askedBackAt(handIn, entries, sent);
+		if (at) return { asked: t("Asked to take this back {time}.", { time: clockWords(at, Date.now()) }) };
+		if (!page?.mayWrite) return {};
+		return {
+			act: {
+				label: t("Take it back"),
+				sure: t("Ask the agent to take it back?"),
+				busy,
+				press: () => this.#room.write(backWords(handIn.title), { handInId: handIn.handInId }),
+			},
+		};
+	}
+
+	#view(surface: SurfaceSummary | undefined, handIns: readonly ThreadHandIn[]): MadeView & { readonly of: string } {
+		const newest = handIns[0]!;
+		const settled = handIns.find((item) => item.state === "live" || item.state === "undone");
+		if (surface && this.#facts(surface).hasAddress && this.#host.hasLive(surface)) {
+			const side = this.#liveSide(surface, `thing:${settled?.handInId ?? ""}:${settled?.changedAt ?? ""}`);
+			return { of: "", ...side, words: { title: newest.title, says: newest.summary || null } };
+		}
+		return {
+			of: newest.handInId,
+			key: `words:${newest.handInId}:${newest.title}:${newest.summary}`,
+			words: { title: newest.title, says: newest.summary || null },
+		};
+	}
+}
