@@ -17,9 +17,18 @@ comment on table public.qorpera_thread_letters_told is
 alter table public.qorpera_thread_letters_told enable row level security;
 revoke all on public.qorpera_thread_letters_told from public, anon, authenticated, service_role, qorpera_secret_broker;
 
-alter table public.qorpera_action_reviews add column others_shown_to timestamptz, add column others_told_to timestamptz;
-comment on column public.qorpera_action_reviews.others_shown_to is 'Up to when a member has seen what others here wrote to the receivers of a thread''s waiting letter. A yes waits once for what is newer.';
-comment on column public.qorpera_action_reviews.others_told_to is 'The same for the thread that wrote the waiting letter.';
+alter table public.qorpera_action_reviews add column others_told_to timestamptz;
+comment on column public.qorpera_action_reviews.others_told_to is 'Up to when the thread that wrote a waiting letter has been told what others here wrote to its receivers.';
+create table public.qorpera_letter_others_shown (
+	review_id uuid not null references public.qorpera_action_reviews(id) on delete cascade,
+	user_id uuid not null references auth.users(id) on delete cascade,
+	shown_to timestamptz not null,
+	primary key (review_id, user_id)
+);
+comment on table public.qorpera_letter_others_shown is
+	'Up to when a member has seen what others here wrote to the receivers of a thread''s waiting letter. A yes of theirs waits once for what is newer. Several may answer a card, and each has seen only what was shown to them.';
+alter table public.qorpera_letter_others_shown enable row level security;
+revoke all on public.qorpera_letter_others_shown from public, anon, authenticated, service_role, qorpera_secret_broker;
 
 create function public.qorpera_letter_thread(p_mail public.qorpera_company_mail_outbox)
 returns uuid language sql stable security definer set search_path = '' as $$
@@ -68,8 +77,8 @@ create function public.qorpera_letter_yes_waits(p_review public.qorpera_action_r
 returns jsonb language plpgsql security definer set search_path = '' as $$
 declare v_others constant jsonb := public.qorpera_letter_others(p_review); v_newest constant timestamptz := (v_others #>> '{0,at}')::timestamptz;
 begin
-	if v_newest is null or v_newest <= p_review.others_shown_to then return null; end if;
-	update public.qorpera_action_reviews set others_shown_to = v_newest where id = p_review.id;
+	if v_newest is null or v_newest <= (select shown.shown_to from public.qorpera_letter_others_shown as shown where shown.review_id = p_review.id and shown.user_id = auth.uid()) then return null; end if;
+	insert into public.qorpera_letter_others_shown(review_id, user_id, shown_to) values (p_review.id, auth.uid(), v_newest) on conflict (review_id, user_id) do update set shown_to = excluded.shown_to;
 	return jsonb_build_object('reviewId', p_review.id, 'answer', null, 'inputId', null, 'savedRuleId', null, 'woke', false, 'others', v_others,
 		'says', 'Not sent yet. Since this letter waits, somebody else here has written to them. ' || public.qorpera_letter_others_say(v_others) || ' Say yes again if it is to go all the same.');
 end $$;
@@ -80,7 +89,8 @@ declare v_review public.qorpera_action_reviews%rowtype;
 begin
 	select review.* into v_review from public.qorpera_action_reviews as review where review.id = p_review_id;
 	if auth.uid() is null or not found or not public.qorpera_letter_may_answer(v_review) then raise exception 'There is no such letter' using errcode = 'P0002'; end if;
-	update public.qorpera_action_reviews set others_shown_to = greatest(others_shown_to, p_to) where id = p_review_id and answer is null and p_to <= clock_timestamp();
+	if v_review.answer is not null or p_to is null or p_to > clock_timestamp() then return; end if;
+	insert into public.qorpera_letter_others_shown as shown(review_id, user_id, shown_to) values (p_review_id, auth.uid(), p_to) on conflict (review_id, user_id) do update set shown_to = greatest(shown.shown_to, excluded.shown_to);
 end $$;
 
 create function public.qorpera_letter_others_pass()

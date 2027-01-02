@@ -51,7 +51,11 @@ with recursive reached(table_id) as (
 select pg_temp.acct_assert(not exists (
 	select table_id::regclass::text from reached
 	except
-	select unnest(array['qorpera_account_presence', 'qorpera_claude_login_links', 'qorpera_claude_logins', 'qorpera_claude_sign_in_members',
+	select unnest(array['qorpera_account_presence',
+		-- WHY: which person was told of which occasion of an agreement (20261001530000), nothing else. The agreement, its history
+		-- and who took it stay, as 1539 plays.
+		'qorpera_agreement_news',
+		'qorpera_claude_login_links', 'qorpera_claude_logins', 'qorpera_claude_sign_in_members',
 		'qorpera_claude_keys', 'qorpera_claude_key_opens', 'qorpera_claude_key_spend', 'qorpera_claude_key_tickets',
 		-- Which of a member's Claude Code workers runs on their Claude plan now (20260930770000): the member's own lease.
 		'qorpera_claude_member_parallel_caps',
@@ -62,6 +66,8 @@ select pg_temp.acct_assert(not exists (
 		-- Which machines a member watched and when (20260930712000): the member's own record, no picture.
 		'qorpera_company_machine_screen_watches',
 		'qorpera_founding_presence_devices', 'qorpera_friendships',
+		-- WHY: up to when a person has seen what others wrote to the receiver of a waiting letter (20261001541000), nothing else. The card and the letters stay.
+		'qorpera_letter_others_shown',
 		'qorpera_gemini_key_tickets', 'qorpera_gemini_keys',
 		-- WHY: both hold only what a member's own login did and what they answered to it (20261001506000), nothing of a company.
 		'qorpera_login_outcomes', 'qorpera_login_troubles_left',

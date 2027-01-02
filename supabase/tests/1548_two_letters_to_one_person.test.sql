@@ -37,9 +37,9 @@ begin
 	return v_review;
 end $$;
 create or replace function public.qorpera_agreement_mails_on() returns boolean language sql stable security definer set search_path = '' as 'select true';
-create function pg_temp.lp_presses(p_review uuid, p_answer text default 'allow_once') returns jsonb language plpgsql as $$
+create function pg_temp.lp_presses(p_review uuid, p_answer text default 'allow_once', p_user uuid default null) returns jsonb language plpgsql as $$
 begin
-	return pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_answer_action_review(%L, %L, %L, null, null, null)', p_review, extensions.gen_random_uuid(), p_answer));
+	return pg_temp.cis_member(coalesce(p_user, pg_temp.cis_dana()), format('select public.qorpera_answer_action_review(%L, %L, %L, null, null, null)', p_review, extensions.gen_random_uuid(), p_answer));
 exception when others then return jsonb_build_object('error', sqlerrm);
 end $$;
 create function pg_temp.lp_since(p_review uuid) returns text language plpgsql as $$
@@ -262,7 +262,7 @@ begin
 	select member.user_id into v_other from public.qorpera_profile_members as member where member.profile_id = pg_temp.clp_company() and member.user_id <> pg_temp.cis_dana() limit 1;
 	perform pg_temp.tl_is('19: only who may answer says what they have seen', pg_temp.cis_member_error(v_other, format('select to_jsonb(public.qorpera_letter_others_seen(%L, %L)::text)', v_second.id, v_at)), 'P0002 There is no such letter');
 	perform pg_temp.cis_member_error(pg_temp.cis_dana(), format('select to_jsonb(public.qorpera_letter_others_seen(%L, %L)::text)', v_second.id, clock_timestamp() + interval '1 day'));
-	perform pg_temp.base_assert((select review.others_shown_to is null from public.qorpera_action_reviews as review where review.id = v_second.id), '19: and nobody has seen what is still to come');
+	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_letter_others_shown as shown where shown.review_id = v_second.id), '19: and nobody has seen what is still to come');
 	perform pg_temp.tl_is('19: who has seen it on the page', pg_temp.cis_member_error(pg_temp.cis_dana(), format('select to_jsonb(public.qorpera_letter_others_seen(%L, %L)::text)', v_second.id, v_at)), 'ok');
 	perform pg_temp.cis_member_error(pg_temp.cis_dana(), format('select to_jsonb(public.qorpera_letter_others_seen(%L, %L)::text)', v_second.id, v_at - interval '1 hour'));
 	perform pg_temp.tl_is('19: says yes once', pg_temp.lp_presses(v_second.id) ->> 'answer', 'allow_once');
@@ -284,6 +284,29 @@ begin
 	update public.qorpera_threads set worker_id = null where number = 1;
 	set local session_replication_role = origin;
 	perform pg_temp.tl_is('20: and a card that is no thread''s answers as ever', pg_temp.lp_since(v_ordinary.id) || ' ' || (pg_temp.lp_presses(v_ordinary.id) ->> 'answer'), 'none allow_once');
+end $$;
+rollback to savepoint lp_ready;
+
+do $$
+declare v_binding jsonb := pg_temp.tl_begins(); v_review public.qorpera_action_reviews; v_two uuid[]; v_at timestamptz;
+begin
+	select array_agg(member.user_id) into v_two from (select member.user_id from public.qorpera_profile_members as member where member.profile_id = pg_temp.clp_company() and member.user_id <> pg_temp.cis_dana() order by member.user_id limit 2) as member;
+	set local session_replication_role = replica;
+	update public.qorpera_profile_members set role = 'admin' where profile_id = pg_temp.clp_company() and user_id = any (v_two);
+	set local session_replication_role = origin;
+	v_review := pg_temp.lp_reviews(v_binding, 'w1', pg_temp.lp_request('new@example.com'));
+	update public.qorpera_action_reviews set approver_scope = 'owners_admins', approver_user_id = null where id = v_review.id;
+	perform pg_temp.tl_pressed(null, extensions.gen_random_uuid(), 'new@example.com', 'Your lamp');
+	perform pg_temp.tl_is('22: of two who may answer the first hears the news', pg_temp.lp_presses(v_review.id, 'allow_once', v_two[1]) #>> '{others,0,subject}', 'Your lamp');
+	perform pg_temp.tl_is('22: and the second hears it as well, and sends nothing unknowing', pg_temp.lp_presses(v_review.id, 'allow_once', v_two[2]) #>> '{others,0,subject}', 'Your lamp');
+	perform pg_temp.tl_is('22: the first is not asked again', pg_temp.lp_presses(v_review.id, 'allow_once', v_two[1]) ->> 'answer', 'allow_once');
+	v_review := pg_temp.lp_reviews(v_binding, 'w2', pg_temp.lp_request('two@example.com'));
+	update public.qorpera_action_reviews set approver_scope = 'owners_admins', approver_user_id = null where id = v_review.id;
+	perform pg_temp.tl_pressed(null, extensions.gen_random_uuid(), 'two@example.com', 'Your lamp');
+	select max(mail.created_at) into v_at from public.qorpera_company_mail_outbox as mail where 'two@example.com' = any (mail.recipients_to);
+	perform pg_temp.tl_is('22: what the page showed to one', pg_temp.cis_member_error(v_two[1], format('select to_jsonb(public.qorpera_letter_others_seen(%L, %L)::text)', v_review.id, v_at)), 'ok');
+	perform pg_temp.tl_is('22: it did not show to the other', pg_temp.lp_presses(v_review.id, 'allow_once', v_two[2]) #>> '{others,0,subject}', 'Your lamp');
+	perform pg_temp.tl_is('22: but to that one', pg_temp.lp_presses(v_review.id, 'allow_once', v_two[1]) ->> 'answer', 'allow_once');
 end $$;
 rollback to savepoint lp_ready;
 
@@ -312,7 +335,7 @@ begin
 			perform pg_temp.base_assert(not has_function_privilege(v_role, 'public.' || v_call, 'execute'), '15: ' || v_role || ' may call ' || v_call); end loop;
 		perform pg_temp.base_assert(has_function_privilege(v_role, 'public.qorpera_letter_others_seen(uuid,timestamptz)', 'execute') = (v_role = 'authenticated'), '15: only a member says what they have seen: ' || v_role);
 		perform pg_temp.base_assert(has_function_privilege(v_role, 'public.qorpera_thread_letter_asks(jsonb,jsonb)', 'execute') = (v_role = 'service_role'), '15: only the platform asks for a thread: ' || v_role);
-		perform pg_temp.base_assert(not has_table_privilege(v_role, 'public.qorpera_thread_letters_told', 'select, insert, update, delete'), '15: ' || v_role || ' reaches the list');
+		perform pg_temp.base_assert(not has_table_privilege(v_role, 'public.qorpera_thread_letters_told', 'select, insert, update, delete') and not has_table_privilege(v_role, 'public.qorpera_letter_others_shown', 'select, insert, update, delete'), '15: ' || v_role || ' reaches the lists');
 	end loop;
 	perform pg_temp.base_assert((select relrowsecurity from pg_class where oid = 'public.qorpera_thread_letters_told'::regclass), '15: and it has its guard');
 end $$;
