@@ -41,11 +41,15 @@ create function pg_temp.wl_usage() returns text language sql as $$
 	select coalesce(string_agg((to_jsonb(used) - 'hour')::text, ',' order by used.profile_id, used.hour), '')
 	from public.qorpera_event_intake_usage as used
 $$;
-create function pg_temp.wl_fresh() returns void language plpgsql as $$
+do $$
+declare v_door constant text := pg_get_functiondef('public.qorpera_receive_website_letter(text,text,text,text,text,boolean)'::regprocedure);
 begin
-	if extract(second from clock_timestamp()) > 45 then perform pg_sleep(61 - extract(second from clock_timestamp())); end if;
-	delete from public.qorpera_website_letter_counts;
+	if v_door !~ 'v_minute timestamptz := date_trunc\(''minute'', clock_timestamp\(\)\)' then raise exception 'The letters'' minute begins elsewhere'; end if;
+	execute replace(v_door, 'clock_timestamp()', 'transaction_timestamp()');
 end $$;
+create function pg_temp.wl_fresh() returns void language sql as $$
+	delete from public.qorpera_website_letter_counts
+$$;
 create function pg_temp.wl_delivery(p_n integer) returns public.qorpera_event_deliveries language sql as $$
 	select * from public.qorpera_event_deliveries where delivery_key = 'mail:14820000-0000-4000-8000-' || lpad(p_n::text, 12, '0')
 $$;

@@ -460,6 +460,7 @@ end $$;
 -- 4. The claim ---------------------------------------------------------------------------------------------------------
 do $$
 declare v jsonb; v_item jsonb; v_import uuid; v_other uuid; v_undo uuid; q public.qorpera_code_requests%rowtype;
+	v_before timestamptz;
 begin
 	perform pg_temp.base_error($q$select pg_temp.imp_claim('{}')$q$, '22023', 'Code request kinds invalid');
 	perform pg_temp.base_error($q$select pg_temp.imp_claim(array['import','clone'])$q$, '22023', 'Code request kinds invalid');
@@ -495,6 +496,7 @@ begin
 		'import', '{}', 'member')$q$, '23505',
 		'duplicate key value violates unique constraint "qorpera_code_requests_one_import"');
 	-- One import a claim.
+	v_before := clock_timestamp();
 	v := pg_temp.imp_claim(array['import']);
 	v_item := v -> 0;
 	q := pg_temp.req_row(v_import);
@@ -503,7 +505,7 @@ begin
 			'environmentId', pg_temp.rec_here(), 'owner', 'company', 'name', 'base', 'kind', 'import', 'input', q.input,
 			'progress', null, 'looked', null)
 		and q.state = 'running' and q.attempts = 1
-		and q.lease_until between clock_timestamp() + interval '14 minutes' and clock_timestamp() + interval '15 minutes'
+		and q.lease_until between v_before + interval '15 minutes' and clock_timestamp() + interval '15 minutes'
 		and (pg_temp.req_row(v_other)).state = 'queued', 'one import, its item, 15 minutes: ' || v::text);
 	-- The next claim takes the other company's.
 	v := pg_temp.imp_claim(array['import']);

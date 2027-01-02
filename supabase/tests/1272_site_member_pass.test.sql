@@ -226,7 +226,7 @@ rollback to savepoint p_when;
 -- 5. Redeemed: a member's session of 12 hours, of the current password, that serves the site; one use.
 do $$
 declare v_pass text := pg_temp.p_open('12720000-0000-4000-8000-000000000100', '92400000-0000-4000-8000-000000000003');
-	v jsonb; v_session public.qorpera_company_site_sessions%rowtype;
+	v jsonb; v_session public.qorpera_company_site_sessions%rowtype; v_before constant timestamptz := clock_timestamp();
 begin
 	v := pg_temp.p_redeem('pass-shop.qorpera.com', v_pass);
 	perform pg_temp.p_same((select string_agg(key, ',' order by key) from jsonb_object_keys(v) as key) || ' '
@@ -236,7 +236,7 @@ begin
 	where session.token_sha256 = public.qorpera_site_sha256(v ->> 'token');
 	perform pg_temp.p_same(v_session.scope || ' ' || v_session.member_user_id || ' ' || v_session.password_version || ' '
 		|| (v_session.version_id is null) || ' '
-		|| (v_session.expires_at between clock_timestamp() + interval '11 hours 59 minutes' and clock_timestamp() + interval '12 hours'),
+		|| (v_session.expires_at between v_before + interval '12 hours' and clock_timestamp() + interval '12 hours'),
 		'site 92400000-0000-4000-8000-000000000003 1 true true', 'a member''s session, 12 hours, the current password''s');
 	perform pg_temp.p_same((select count(*)::text from public.qorpera_company_site_member_passes
 		where pass_sha256 = public.qorpera_site_sha256(v_pass)), '0', 'the pass is gone');

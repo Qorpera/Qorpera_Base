@@ -322,7 +322,7 @@ end $$;
 
 -- 4. Step -------------------------------------------------------------------------------------------------------------
 do $$
-declare v jsonb; v_token uuid; v_second uuid; r public.qorpera_code_repositories%rowtype;
+declare v jsonb; v_token uuid; v_second uuid; r public.qorpera_code_repositories%rowtype; v_before timestamptz;
 	v_lost jsonb := '{"schema":"qorpera.code-care-step/v1","state":"lost"}';
 	v_not_due jsonb := '{"schema":"qorpera.code-care-step/v1","state":"not-due"}';
 	v_busy jsonb := '{"schema":"qorpera.code-care-step/v1","state":"busy"}';
@@ -352,6 +352,7 @@ begin
 	update public.qorpera_code_repositories set next_care_at = clock_timestamp() - interval '3 hours' where name = 'shop';
 
 	-- Begin: a token and a lease of two hours, the two switches and an empty record; one start counted.
+	v_before := clock_timestamp();
 	v := pg_temp.care_step(null, 'begin');
 	v_token := (v ->> 'token')::uuid;
 	r := pg_temp.care_shop();
@@ -361,7 +362,7 @@ begin
 				'bundleName', null, 'deepAt', null))
 		and v_token is not null and r.care_token = v_token and r.care_owner = 'exec-1170' and r.care_attempts = 1
 		and r.care_until = (v ->> 'leaseUntil')::timestamptz
-		and r.care_until between clock_timestamp() + interval '119 minutes' and clock_timestamp() + interval '2 hours',
+		and r.care_until between v_before + interval '2 hours' and clock_timestamp() + interval '2 hours',
 		'begin: ' || v::text);
 	-- While its lease lives the repository is not due, and no second run begins.
 	perform pg_temp.base_assert(pg_temp.care_names() = 'site' and pg_temp.care_step(null, 'begin') = v_not_due

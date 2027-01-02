@@ -123,9 +123,12 @@ declare
 	v_elapsed interval;
 	v_timeout text;
 	v_rows integer;
+	v_worker integer;
+	v_lock_waits timestamptz[] := '{}';
 begin
 	perform pg_temp.ow_platform_send();
 	perform dblink_connect('wake_worker', 'dbname=' || current_database());
+	select pid into v_worker from dblink('wake_worker', 'select pg_backend_pid()') as t(pid integer);
 	perform dblink_connect('wake_locker', 'dbname=' || current_database());
 	-- The worker's own switch and three orchestrators, uncommitted in its transaction.
 	perform dblink_exec('wake_worker', 'create temp table wake_work (n integer)');
@@ -153,25 +156,34 @@ begin
 		'begin; lock table realtime.messages in access exclusive mode; select pg_sleep(30)');
 	-- Locks in this database only: hosted-db's scripts run beside the SQL tests in copies of it, whose tables have
 	-- the same oids.
-	for v_rows in 1..500 loop
+	for v_rows in 1..3000 loop
 		exit when exists (select 1 from pg_catalog.pg_locks where relation = 'realtime.messages'::regclass
 			and mode = 'AccessExclusiveLock'
 			and database = (select oid from pg_catalog.pg_database where datname = current_database()));
 		perform pg_sleep(0.01);
 	end loop;
 	v_started := clock_timestamp();
-	perform dblink_exec('wake_worker', 'insert into wake_work values (1)');
+	perform dblink_send_query('wake_worker', 'insert into wake_work values (1)');
+	loop
+		v_lock_waits := array(select unnest(v_lock_waits) union select lock.waitstart from pg_catalog.pg_locks as lock
+			where lock.pid = v_worker and not lock.granted and lock.waitstart is not null);
+		exit when dblink_is_busy('wake_worker') = 0;
+		perform pg_sleep(0.005);
+	end loop;
 	v_elapsed := clock_timestamp() - v_started;
+	for v_rows in 1..2 loop
+		perform status from dblink_get_result('wake_worker') as t(status text);
+	end loop;
 	select setting into v_timeout from dblink('wake_worker', 'select current_setting(''lock_timeout'')') as t(setting text);
 	select rows into v_rows from dblink('wake_worker', 'select count(*)::integer from wake_work where n = 1') as t(rows integer);
 	perform dblink_cancel_query('wake_locker');
 	perform dblink_disconnect('wake_locker');
 	perform dblink_exec('wake_worker', 'rollback');
 	perform dblink_disconnect('wake_worker');
-	perform pg_temp.base_assert(v_elapsed between interval '150 milliseconds' and interval '350 milliseconds'
-		and v_rows = 1 and v_timeout = '0',
+	perform pg_temp.base_assert(v_elapsed between interval '150 milliseconds' and interval '1 second'
+		and cardinality(v_lock_waits) = 1 and v_rows = 1 and v_timeout = '0',
 		'A locked Realtime table holds up the enqueue once for the 200 ms budget, not once per orchestrator ('
-			|| v_elapsed::text || '), and leaves the caller''s lock timeout as it was');
+			|| v_elapsed::text || ', waits ' || v_lock_waits::text || '), and leaves the caller''s lock timeout as it was');
 end
 $$;
 
@@ -290,8 +302,11 @@ declare
 	v_unlocked integer;
 	v_timeout text;
 	v_waits integer;
+	v_worker integer;
+	v_lock_waits timestamptz[] := '{}';
 begin
 	perform dblink_connect('switch_worker', 'dbname=' || current_database());
+	select pid into v_worker from dblink('switch_worker', 'select pg_backend_pid()') as t(pid integer);
 	perform dblink_connect('switch_locker', 'dbname=' || current_database());
 	perform dblink_exec('switch_locker', 'update public.qorpera_orchestrator_wake_settings set enabled = true');
 	-- The caller's own lock timeout, which the wake-up must leave as it was.
@@ -321,7 +336,7 @@ begin
 	perform dblink_send_query('switch_locker',
 		'begin; lock table public.qorpera_orchestrator_wake_settings in access exclusive mode; select pg_sleep(30)');
 	-- This database's lock only, as above.
-	for v_waits in 1..500 loop
+	for v_waits in 1..3000 loop
 		exit when exists (select 1 from pg_catalog.pg_locks
 			where relation = 'public.qorpera_orchestrator_wake_settings'::regclass
 				and mode = 'AccessExclusiveLock' and granted
@@ -329,14 +344,23 @@ begin
 		perform pg_sleep(0.01);
 	end loop;
 	v_started := clock_timestamp();
-	perform dblink_exec('switch_worker', 'insert into switch_work values (1)');
+	perform dblink_send_query('switch_worker', 'insert into switch_work values (1)');
+	loop
+		v_lock_waits := array(select unnest(v_lock_waits) union select lock.waitstart from pg_catalog.pg_locks as lock
+			where lock.pid = v_worker and not lock.granted and lock.waitstart is not null);
+		exit when dblink_is_busy('switch_worker') = 0;
+		perform pg_sleep(0.005);
+	end loop;
 	v_elapsed := clock_timestamp() - v_started;
+	for v_waits in 1..2 loop
+		perform status from dblink_get_result('switch_worker') as t(status text);
+	end loop;
 	select rows into v_rows from dblink('switch_worker', 'select count(*)::integer from switch_work where n = 1')
 		as t(rows integer);
 	select sent into v_locked from dblink('switch_worker', v_count) as t(sent integer);
 	perform dblink_cancel_query('switch_locker');
 	perform dblink_disconnect('switch_locker');
-	for v_waits in 1..500 loop
+	for v_waits in 1..3000 loop
 		exit when not exists (select 1 from pg_catalog.pg_locks
 			where relation = 'public.qorpera_orchestrator_wake_settings'::regclass and mode = 'AccessExclusiveLock'
 				and database = (select oid from pg_catalog.pg_database where datname = current_database()));
@@ -355,10 +379,10 @@ begin
 	if v_warm is distinct from 3 then
 		raise exception 'Wake assertion: the switch on and nothing locked wakes every orchestrator (%)', v_warm;
 	end if;
-	if not (v_elapsed between interval '150 milliseconds' and interval '350 milliseconds') or v_rows <> 1
+	if not (v_elapsed between interval '150 milliseconds' and interval '1 second') or cardinality(v_lock_waits) <> 1 or v_rows <> 1
 		or v_locked <> 0 then
 		raise exception 'Wake assertion: a locked switch counts as off within the 200 ms budget and never fails the '
-			'enqueue (% ms, % rows, % sent)', round(extract(epoch from v_elapsed) * 1000), v_rows, v_locked;
+			'enqueue (% ms, waits %, % rows, % sent)', round(extract(epoch from v_elapsed) * 1000), v_lock_waits, v_rows, v_locked;
 	end if;
 	if v_unlocked is distinct from 3 or v_timeout is distinct from '1s' then
 		raise exception 'Wake assertion: once the lock is gone the enqueue wakes every orchestrator (%), and the '

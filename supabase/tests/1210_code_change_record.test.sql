@@ -664,6 +664,7 @@ do $$
 declare v jsonb; v_row jsonb; v_bad jsonb; q public.qorpera_code_repositories%rowtype; r public.qorpera_code_changes%rowtype;
 	v_shop jsonb := jsonb_build_object('companyId', '92400000-0000-4000-8000-000000000010',
 		'environmentId', pg_temp.rec_here(), 'owner', 'company', 'name', 'shop');
+	v_before timestamptz;
 begin
 	-- Due: both repositories have rows whose file is behind, and a list to write. Each with its company and name.
 	v := pg_temp.rec_due();
@@ -795,24 +796,28 @@ begin
 		'the list is written');
 
 	-- A problem pauses the repository's files, twice as long each time, to 10 minutes at most.
+	v_before := clock_timestamp();
 	perform pg_temp.rec_written(pg_temp.rec_wrote(p_problem => 'CODE_HOST_JOB_FAILED'));
 	q := pg_temp.rec_shop();
 	perform pg_temp.base_assert(q.files_problem = 'CODE_HOST_JOB_FAILED' and q.files_attempts = 1
-		and q.files_not_before between clock_timestamp() + interval '1 second' and clock_timestamp() + interval '2 seconds'
-		and pg_temp.rec_due_names() = 'site', 'a problem: ' || to_jsonb(q)::text);
+		and q.files_not_before between v_before + interval '2 seconds' and clock_timestamp() + interval '2 seconds'
+		and case pg_temp.rec_due_names() when 'site' then true else clock_timestamp() >= q.files_not_before end, 'a problem: ' || to_jsonb(q)::text);
+	v_before := clock_timestamp();
 	perform pg_temp.rec_written(pg_temp.rec_wrote('[{"n":6,"version":2}]', null, 'CODE_HOST_FOLDER_UNAVAILABLE'));
 	q := pg_temp.rec_shop();
 	perform pg_temp.base_assert(q.files_problem = 'CODE_HOST_FOLDER_UNAVAILABLE' and q.files_attempts = 2
-		and q.files_not_before between clock_timestamp() + interval '3 seconds' and clock_timestamp() + interval '4 seconds'
+		and q.files_not_before between v_before + interval '4 seconds' and clock_timestamp() + interval '4 seconds'
 		and (pg_temp.rec_row(6)).file_written = 2, 'a second problem: ' || to_jsonb(q)::text);
 	update public.qorpera_code_repositories set files_attempts = 8 where name = 'shop';
+	v_before := clock_timestamp();
 	perform pg_temp.rec_written(pg_temp.rec_wrote(p_problem => 'CODE_HOST_JOB_FAILED'));
-	perform pg_temp.base_assert((select r2.files_attempts = 9 and r2.files_not_before between clock_timestamp() + interval '511 seconds'
+	perform pg_temp.base_assert((select r2.files_attempts = 9 and r2.files_not_before between v_before + interval '512 seconds'
 		and clock_timestamp() + interval '512 seconds' from pg_temp.rec_shop() r2), 'the ninth problem');
 	perform pg_temp.rec_written(pg_temp.rec_wrote(p_problem => 'CODE_HOST_JOB_FAILED'));
 	update public.qorpera_code_repositories set files_attempts = 400 where name = 'shop';
+	v_before := clock_timestamp();
 	perform pg_temp.rec_written(pg_temp.rec_wrote(p_problem => 'CODE_HOST_JOB_FAILED'));
-	perform pg_temp.base_assert((select r2.files_attempts = 401 and r2.files_not_before between clock_timestamp() + interval '599 seconds'
+	perform pg_temp.base_assert((select r2.files_attempts = 401 and r2.files_not_before between v_before + interval '10 minutes'
 		and clock_timestamp() + interval '10 minutes' from pg_temp.rec_shop() r2), 'ten minutes at most');
 	-- The pause over, it is due again; a write with no problem ends the pause.
 	update public.qorpera_code_repositories set files_not_before = clock_timestamp() - interval '1 second' where name = 'shop';

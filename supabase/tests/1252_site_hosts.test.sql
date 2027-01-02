@@ -556,7 +556,7 @@ end $$;
 -- 8. Look first ------------------------------------------------------------------------------------------------------------
 do $$
 declare v_open jsonb; v_ticket text; v jsonb; v_token text; v_v2 uuid := current_setting('qorpera_test.sh_v2')::uuid;
-	v_site uuid := (pg_temp.sh_site('look-shop')).id; i integer;
+	v_site uuid := (pg_temp.sh_site('look-shop')).id; i integer; v_before timestamptz;
 begin
 	-- Owners and admins only; a request that is not one; a repository the company does not keep.
 	perform pg_temp.base_error(format('select pg_temp.sh_open(%L, 2, %L)', 'h-look', pg_temp.rel_member()), '42501', 'Releases unavailable');
@@ -571,12 +571,13 @@ begin
 		and pg_temp.sh_open('h-drill', 1) = '{"schema":"qorpera.site-preview/v1","state":"moved"}', 'moved');
 	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_company_site_tickets), 'moved makes no ticket');
 	-- Open: a one-time ticket for version 2, kept as its digest, for 2 minutes.
+	v_before := clock_timestamp();
 	v_open := pg_temp.sh_open('h-look', 2, pg_temp.rel_admin());
 	v_ticket := pg_temp.sh_ticket(v_open);
 	perform pg_temp.base_assert(v_open - 'url' = '{"schema":"qorpera.site-preview/v1","state":"open"}'
 		and v_open ->> 'url' = 'https://look-shop--next.qorpera.com/.qorpera/enter?t=' || v_ticket and v_ticket is not null
 		and (select site_id = v_site and version_id = v_v2 and user_id = pg_temp.rel_admin()
-				and expires_at between clock_timestamp() + interval '119 seconds' and clock_timestamp() + interval '120 seconds'
+				and expires_at between v_before + interval '2 minutes' and clock_timestamp() + interval '2 minutes'
 			from public.qorpera_company_site_tickets where ticket_sha256 = pg_temp.sh_sha(v_ticket))
 		and not exists (select 1 from public.qorpera_company_site_tickets where ticket_sha256 = v_ticket), 'open: ' || v_open::text);
 	-- enter: a ticket of that shape only; on its site's next host only (it stays for the right one); once.

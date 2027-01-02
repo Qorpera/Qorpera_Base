@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { buildContainerName, checkLocale, LOCALE_QUERY, POSTGRES_IMAGE, POSTGRES_LOCALE, sortMigrationNames } from "./test-hosted-db.mjs";
 
@@ -45,9 +46,60 @@ export const FAST_POSTGRES_ARGS = [
 	"max_wal_size=512MB",
 	"-c",
 	"max_locks_per_transaction=640",
+	// WHY: an autovacuum between two tests can leave the statistics of an empty table, which the next test then plans on.
+	"-c",
+	"autovacuum=off",
 ];
 
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+
+const RESERVED_LABEL = "qorpera.hosted-db.reserved-mb";
+const MEGABYTES = { B: 1 / 1024 / 1024, KiB: 1 / 1024, MiB: 1, GiB: 1024, TiB: 1024 * 1024 };
+
+export function runGoesOn(container) {
+	const pid = Number(/^qorpera-hosted-db-(\d+)-/.exec(container)?.[1]);
+	if (!Number.isSafeInteger(pid) || pid < 1) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return error.code === "EPERM";
+	}
+}
+
+export function reservedStillToCome(reservations, usage, goesOn = runGoesOn) {
+	const used = new Map(
+		usage.split("\n").flatMap((line) => {
+			const match = /^(\S+) ([\d.]+)(B|KiB|MiB|GiB|TiB) /.exec(line);
+			return match ? [[match[1], Number(match[2]) * MEGABYTES[match[3]]]] : [];
+		}),
+	);
+	return reservations
+		.split("\n")
+		.map((line) => line.split(" "))
+		.filter(([container, reserved]) => /^\d+$/.test(reserved ?? "") && goesOn(container))
+		.reduce((sum, [container, reserved]) => sum + Math.max(0, Number(reserved) - (used.get(container) ?? 0)), 0);
+}
+
+export function reservedByOtherRuns() {
+	const reservations = run("docker", ["ps", "--filter", `label=${RESERVED_LABEL}`, "--format", `{{.Names}} {{.Label "${RESERVED_LABEL}"}}`]).trim();
+	if (!reservations) return 0;
+	const containers = reservations.split("\n").map((line) => line.split(" ")[0]);
+	const usage = spawnSync("docker", ["stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}}", ...containers], { encoding: "utf8" });
+	return reservedStillToCome(reservations, usage.stdout ?? "");
+}
+
+// WHY: the lock is on the directory itself, since a lock file in /tmp cannot be opened by another user of the machine,
+// and the kernel lets it go when this process dies.
+export function machineLock(directory = "/tmp", waitSeconds = 120) {
+	return new Promise((resolveLock) => {
+		const child = spawn("flock", ["--wait", String(waitSeconds), directory, "sh", "-c", "echo locked; cat"], { stdio: ["pipe", "pipe", "ignore"] });
+		child.stdin.on("error", () => {});
+		child.stdout.once("data", () => resolveLock(() => child.stdin.end()));
+		child.on("error", () => resolveLock(() => {}));
+		child.on("close", () => resolveLock(() => {}));
+	});
+}
 
 export function migrationNames() {
 	return sortMigrationNames(readdirSync(MIGRATIONS));
@@ -234,6 +286,9 @@ export function sessionOutput(child, sql) {
 	});
 }
 
+const QUEUE_MARK = "== hosted-db queue:";
+export const queueMark = (name) => `\\warn '${QUEUE_MARK}${name}'\n`;
+
 export class HostedDbCluster {
 	container;
 	snapshots = [];
@@ -248,7 +303,7 @@ export class HostedDbCluster {
 		this.#admin = checkDatabase(admin);
 	}
 
-	static async start({ restartable = false, admin = "postgres", warm = null, keepIn = null } = {}) {
+	static async start({ restartable = false, admin = "postgres", warm = null, keepIn = null, reservedMb = null, started = () => {} } = {}) {
 		run("docker", ["info", "--format", "{{.ServerVersion}}"]);
 		const container = buildContainerName(process.pid, randomBytes(4).toString("hex"));
 		const postgresArgs = restartable ? ["-c", "jit=off", "-c", "work_mem=16MB"] : FAST_POSTGRES_ARGS;
@@ -262,6 +317,7 @@ export class HostedDbCluster {
 			"512m",
 			"--name",
 			container,
+			...(reservedMb === null ? [] : ["--label", `${RESERVED_LABEL}=${reservedMb}`]),
 			"--env",
 			`POSTGRES_PASSWORD=${PASSWORD}`,
 			...POSTGRES_LOCALE,
@@ -273,6 +329,7 @@ export class HostedDbCluster {
 				? ["--entrypoint", "/bin/sh", POSTGRES_IMAGE, "-c", WARM_START, "--", ...postgresArgs]
 				: [POSTGRES_IMAGE, ...postgresArgs]),
 		]);
+		started();
 		const cluster = new HostedDbCluster(container, [], true, admin);
 		try {
 			await cluster.waitForPostgres();
@@ -289,12 +346,12 @@ export class HostedDbCluster {
 		return cluster;
 	}
 
-	static async startBuilt({ snapshotBefore = [], progress = true, keep = true, restartable = false, admin = "postgres" } = {}) {
+	static async startBuilt({ snapshotBefore = [], progress = true, keep = true, restartable = false, admin = "postgres", reservedMb = null, started } = {}) {
 		const names = migrationNames();
 		const chain = warmChain(names, readFileSync, admin);
 		const warm = warmCopy(warmVolumes(), chain, Math.floor(Date.now() / 1000));
 		if (warm) {
-			const cluster = await HostedDbCluster.start({ warm: warm.volume, restartable, admin });
+			const cluster = await HostedDbCluster.start({ warm: warm.volume, restartable, admin, reservedMb, started });
 			let drop = null;
 			try {
 				const present = cluster.psql(admin, "select datname from pg_database where datname like 'qorpera\\_%';", ["-qAt"]);
@@ -312,7 +369,7 @@ export class HostedDbCluster {
 			process.stdout.write(`The warm copy ${warm.volume} does not hold the databases a build leaves; replaying every migration\n`);
 		}
 		const out = keep ? warmVolumeName(chain.at(-1)) : null;
-		const cluster = await HostedDbCluster.start({ keepIn: out, restartable, admin });
+		const cluster = await HostedDbCluster.start({ keepIn: out, restartable, admin, reservedMb, started });
 		try {
 			cluster.build({ snapshotBefore, progress });
 		} catch (error) {
@@ -442,6 +499,34 @@ export class HostedDbCluster {
 			child.on("close", (code, signal) => {
 				if (code === 0) resolveScript();
 				else rejectScript(new Error(`psql on ${database} failed (exit ${code ?? signal}):\n${stderr}`));
+			});
+		});
+	}
+
+	queueInBackground(database, next, onTest) {
+		const child = spawn("docker", this.psqlArgs(database, ["-q"]), { cwd: repositoryRoot, stdio: ["pipe", "inherit", "pipe"] });
+		let stderr = "";
+		const feed = () => {
+			const text = next();
+			if (text === null) child.stdin.end();
+			else child.stdin.write(`${text}${queueMark("")}`);
+		};
+		child.stdin.on("error", () => {});
+		createInterface({ input: child.stderr }).on("line", (line) => {
+			if (!line.startsWith(QUEUE_MARK)) {
+				stderr = `${stderr}${line}\n`.slice(-8000);
+				return;
+			}
+			onTest(line.slice(QUEUE_MARK.length) || null);
+			if (line === QUEUE_MARK) feed();
+		});
+		child.stdin.write("\\o /dev/null\n");
+		feed();
+		return new Promise((resolveQueue, rejectQueue) => {
+			child.on("error", rejectQueue);
+			child.on("close", (code, signal) => {
+				if (code === 0) resolveQueue();
+				else rejectQueue(new Error(`psql on ${database} failed (exit ${code ?? signal}):\n${stderr}`));
 			});
 		});
 	}

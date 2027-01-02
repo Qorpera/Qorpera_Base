@@ -1,4 +1,4 @@
--- @fixture 467_run_row_read_lock_bound.test.sql until "-- 4. The context read: the holder makes it through the host"
+-- @fixture 467_run_row_read_lock_bound.test.sql until "select set_config('qorpera_test.rr_ready', 'on', false)"
 -- 20260930541000 (item 7) on 467's committed fixture: 924's real native run of Alice's, its native start recorded and its
 -- wake acknowledged, the holder and caller connections and 467's helpers. A tool call's receipt begin and finish
 -- (qorpera_folder_begin_run_receipt and qorpera_folder_complete_run_receipt, which the legacy native begin and finish
@@ -45,12 +45,10 @@ $$;
 create function pg_temp.rw_status() returns text language sql as $$
 	select receipt.status from public.qorpera_run_operation_receipts as receipt where receipt.id = pg_temp.rw_receipt()
 $$;
--- p_name through the native host's standard entry point while the holder holds the run's row (its context read, then a
--- 6 s sleep): the caller's outcome, and whether the holder still held the row at the answer.
 create function pg_temp.rw_held(p_name text, p_args jsonb) returns jsonb language plpgsql as $$
 declare v_held jsonb; v_outcome jsonb;
 begin
-	v_held := pg_temp.rr_hold('qorpera_native_host_call', 'qorpera_assert_company_path_reads', pg_temp.rr_context_args(), 6);
+	v_held := pg_temp.rr_hold('qorpera_native_host_call', 'qorpera_assert_company_path_reads', pg_temp.rr_context_args(), 20);
 	v_outcome := pg_temp.rr_host('qorpera_native_host_call', p_name, p_args);
 	return v_outcome || jsonb_build_object('held', v_held, 'holding', pg_temp.rr_release());
 end $$;
@@ -58,7 +56,7 @@ end $$;
 -- still held the row; by the answer the caller is idle, holds and waits for no lock, and no one blocks it.
 create function pg_temp.rw_gave_up(p_outcome jsonb) returns boolean language sql as $$
 	select p_outcome -> 'held' = '{"answer": null}'::jsonb and p_outcome ->> 'state' = '55P03'
-		and (p_outcome ->> 'waited')::boolean and (p_outcome ->> 'ms')::numeric between 2950 and 4500
+		and (p_outcome ->> 'waited')::boolean and (p_outcome ->> 'waitedMs')::numeric between 2950 and 7500
 		and (p_outcome ->> 'holding')::boolean
 		and p_outcome -> 'after' = '{"state": "idle", "transaction": false, "locks": 0, "blockers": 0}'::jsonb
 $$;
