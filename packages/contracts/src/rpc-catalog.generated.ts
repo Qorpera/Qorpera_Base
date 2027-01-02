@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1059,
 	lastMigration: "20261001572000_a_thread_names_itself.sql",
-	migrationsSha256: "7f4318b41ed06586f9c20350631383b869ec10cbea77f1951c826a0e6ae2c426",
-	rpcCount: 3742,
+	migrationsSha256: "cf0a58bcacf030aca0b0eeddaaf2b06c5b77437f4a14fa8070978d4b400a7927",
+	rpcCount: 3743,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2181,6 +2181,7 @@ export const RPC_CATALOG = {
 	qorpera_move_paused_run: { overloads: [{ r: ["p_run_id","p_connection_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_my_good_will: { overloads: [{ r: [], o: [] }], roles: ["authenticated"] },
 	qorpera_name_thread_database: { overloads: [{ r: ["p_profile_id","p_database","p_read_by"], o: [] }], roles: [] },
+	qorpera_name_words: { overloads: [{ r: ["p_name"], o: [] }], roles: [] },
 	qorpera_native_account_full_reading_hold: { overloads: [{ r: ["p_connection_id"], o: [] }], roles: [] },
 	qorpera_native_account_login_connections: { overloads: [{ r: ["p_connection_id"], o: [] }], roles: [] },
 	qorpera_native_account_paced_room: { overloads: [{ r: ["p_connection_id","p_connection_version"], o: [] }], roles: [] },

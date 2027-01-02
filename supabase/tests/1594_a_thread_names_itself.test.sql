@@ -55,6 +55,10 @@ begin
 	set local session_replication_role = replica; update public.qorpera_profile_members set display_name = 'Dana Holm' where profile_id = pg_temp.clp_company() and user_id = pg_temp.cis_dana(); set local session_replication_role = origin;
 	perform pg_temp.tn_is('5: nor who somebody here is, nor we', concat_ws(' ', pg_temp.tn_names(v_binding, 'dana'), pg_temp.tn_names(v_binding, 'Dana Holm'), pg_temp.tn_names(v_binding, 'Qorpera'), pg_temp.tn_names(v_binding, 'Co-Founder'), pg_temp.tn_names(v_binding, (select staff.display_name from public.qorpera_profile_staff as staff where staff.profile_id = pg_temp.clp_company() and char_length(staff.display_name) <= 40 and staff.display_name ~ '^[A-Za-z]+$' limit 1))),
 		case when exists (select 1 from public.qorpera_profile_staff as staff where staff.profile_id = pg_temp.clp_company() and staff.display_name ~ '^[A-Za-z]+$') then 'taken taken taken taken taken' else 'taken taken taken taken not_allowed' end);
+	foreach v_name in array array['Qorpera Support', 'Kontakt Qorpera', 'Qorperahjælp', 'Claudes venner', 'Your cofounder', 'Dana assistant', 'Danas hjælper', 'Dana''s desk', 'Mail-Dana', 'holm bikes', 'All found nearby', 'Found-nearby, too'] loop
+		perform pg_temp.tn_is('5: nor with such a name in it: ' || v_name, pg_temp.tn_names(v_binding, v_name), 'taken'); end loop;
+	foreach v_name in array array['Waits for you', 'Needs your yes', 'Error', 'Stopped', 'Account locked', 'Approve it now', 'Bikes, live', 'Support', 'Venter på dig', 'Ja tak', 'Konto spærret', 'Godkend nu', 'FEJL', 'Klar-melding'] loop
+		perform pg_temp.tn_is('5: nor what the page says of itself: ' || v_name, pg_temp.tn_names(v_binding, v_name), 'not_allowed'); end loop;
 	perform pg_temp.tn_is('5: nothing of all that changed anything', pg_temp.tn_page(), '"Somebody with a broken bike gets a time today, alone, on a…" goal');
 	set local session_replication_role = replica; update public.qorpera_threads set state = 'ended', why = 'Dana ended it.', due = null, due_at = null where number = 2; set local session_replication_role = origin;
 	perform pg_temp.tn_is('6: the name of one that has ended is free', pg_temp.tn_names(v_binding, 'Found nearby'), 'Found nearby');
@@ -64,7 +68,8 @@ rollback to savepoint tn_ready;
 do $$
 declare v_binding jsonb := pg_temp.tr_starts(); v_name text;
 begin
-	foreach v_name in array array['Bestillinger', 'Svar til kunder', 'Åbningstider & vejr', 'Kunder i Malmö', 'Læge-tider, børn'] loop
+	set local session_replication_role = replica; update public.qorpera_profile_members set display_name = 'Dana Holm' where profile_id = pg_temp.clp_company() and user_id = pg_temp.cis_dana(); set local session_replication_role = origin;
+	foreach v_name in array array['Bestillinger', 'Kontoplan', 'Danalund', 'Nearby', 'Errors in bikes', 'Svar til kunder', 'Åbningstider & vejr', 'Kunder i Malmö', 'Læge-tider, børn'] loop
 		begin
 			perform pg_temp.tn_is('7: a name', pg_temp.tn_names(v_binding, v_name), v_name); raise exception 'undone' using errcode = 'TN000';
 		exception when sqlstate 'TN000' then null; end;
@@ -86,6 +91,7 @@ begin
 	perform pg_temp.tr_over(v_binding);
 	perform pg_temp.tn_is('10: the first words follow a new goal, as long as nobody gave it a name', pg_temp.tn_changes('{"goal":"Somebody who likes old bikes finds one here."}') || ' ' || pg_temp.tn_page(), 'ok "Somebody who likes old bikes finds one here." goal');
 	perform pg_temp.tn_is('10: a name and a goal in one', pg_temp.tn_changes('{"goal":"Somebody finds us.","name":"Found"}') || ' ' || pg_temp.tn_page(), 'ok "Found" member');
+	perform pg_temp.tn_is('10: a member gives any name', pg_temp.tn_changes('{"name":"Dana''s \"live\" support: Qorpera"}') || ' ' || pg_temp.tn_page(), 'ok "Dana''s "live" support: Qorpera" member');
 	perform pg_temp.tn_is('10: what a member writes has no unseen signs in it', pg_temp.tn_changes(jsonb_build_object('name', ' Times' || chr(8238) || ' for' || chr(10) || ' you' || chr(8203))) || ' ' || pg_temp.tn_page(), 'ok "Times for you" member');
 	perform pg_temp.tn_is('10: and is as long as before', pg_temp.tn_changes(jsonb_build_object('name', repeat('a', 61))), '22023 name is text of 1 to 60 characters');
 	perform pg_temp.tn_is('11: started without a name and with one', concat_ws(' | ', pg_temp.tn_begins('The shop is quiet.'), pg_temp.tn_begins('The shop is loud.', ' The ' || chr(8203) || 'shop ')), '"The shop is quiet." goal | "The shop" member');
