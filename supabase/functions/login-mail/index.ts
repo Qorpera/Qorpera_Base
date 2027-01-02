@@ -7,11 +7,17 @@ import {
 } from "../_shared/http-guards.ts";
 import { getCachedPostgrestClient } from "../_shared/postgrest-rpc.ts";
 import { sendResendEmail } from "../_shared/resend-email.ts";
+import { parseAgreementMails, sendAgreementMails } from "./agreement-mail.ts";
 import { parseLoginMails, sendLoginMails } from "./login-mail.ts";
 
 const BATCH = 10;
+const BUDGET_MS = 40_000;
+const PACE_MS = 600;
+// WHY: this function is put live before the migration that brings the second kind of mail.
+const NO_SUCH_CALL = "PGRST202";
 
 Deno.serve(async (request) => {
+	const began = Date.now();
 	if (request.method !== "POST") return jsonResponse({ error: "Method not allowed" }, 405);
 	const readEnv = (name: string) => Deno.env.get(name);
 	const presentedKey = request.headers.get("apikey")?.trim() ?? "";
@@ -54,7 +60,37 @@ Deno.serve(async (request) => {
 				if (refused) throw new Error("The login mail was not recorded");
 			},
 		},
-		{ budgetMs: 40_000, paceMs: 600 },
+		{ budgetMs: BUDGET_MS, paceMs: PACE_MS },
 	);
-	return jsonResponse(result);
+	const agreements = await withAbortSignal(
+		client.rpc("qorpera_claim_agreement_mails", { p_limit: BATCH, p_lease_id: crypto.randomUUID() }),
+		request.signal,
+	);
+	if (agreements.error?.code === NO_SUCH_CALL) return jsonResponse(result);
+	if (agreements.error) return jsonResponse({ ...result, error: "Agreement mail claim failed" }, 503);
+	let claimedAgreements: ReturnType<typeof parseAgreementMails>;
+	try {
+		claimedAgreements = parseAgreementMails(agreements.data);
+	} catch {
+		return jsonResponse({ ...result, error: "Agreement mail claim was invalid" }, 503);
+	}
+	const told = await sendAgreementMails(
+		claimedAgreements,
+		appUrl,
+		(mail, key) => sendResendEmail(resendApiKey, { from, ...mail }, key),
+		{
+			finish: async (lease, answer) => {
+				const { error: refused } = await client.rpc("qorpera_finish_agreement_mail", {
+					p_mail_id: lease.mailId,
+					p_lease_id: lease.leaseId,
+					p_provider_message_id: "messageId" in answer ? answer.messageId : null,
+					p_error: "error" in answer ? answer.error : null,
+					p_retryable: "error" in answer && answer.retryable,
+				});
+				if (refused) throw new Error("The agreement mail was not recorded");
+			},
+		},
+		{ budgetMs: BUDGET_MS - (Date.now() - began), paceMs: PACE_MS },
+	);
+	return jsonResponse({ ...result, agreements: told });
 });

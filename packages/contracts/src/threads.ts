@@ -341,7 +341,15 @@ export const AGREEMENT_STATES = ["waits", "cannot", "taken", "moved", "cancelled
 export type AgreementState = (typeof AGREEMENT_STATES)[number];
 export const AGREEMENT_ANSWERS = ["seen", "cannot", "done", "fell_through"] as const;
 export type AgreementAnswer = (typeof AGREEMENT_ANSWERS)[number];
-export const AGREEMENT_EVENTS = ["made", "moved", "cancelled", ...AGREEMENT_ANSWERS, "left"] as const;
+export const AGREEMENT_EVENTS = [
+	"made",
+	"moved",
+	"cancelled",
+	...AGREEMENT_ANSWERS,
+	"left",
+	"unreached",
+	"reached",
+] as const;
 export type AgreementEventKind = (typeof AGREEMENT_EVENTS)[number];
 
 export interface AgreementDetails {
@@ -1004,7 +1012,7 @@ export const THREAD_PROMISES = {
 		"wishes on a hand-in holds them all, and stands says where each is: in, it is asked of the stranger who tries this version; answered, an earlier version answered it or the thread says why it was not done; behind, it waits behind the others and nobody has looked; after, it was written after this version was handed in and is not in it yet. A yes or a no closes in and answered. What stands behind or after stays open for the next version.",
 		"The stranger gets the wishes that are in the version word for word as ThreadWishAsked, without what the thread says it did. It answers each as ThreadWishSeen in checksSummary.wishes: all of them, once. A report of passed or failed without them is refused. One that is not met sends the hand-in back with what was seen. One that cannot be seen from outside stops nothing and stands there as unseen. met is null where nobody has looked.",
 		"An agreement is what somebody here has to do for somebody outside. qorpera_thread_agrees makes one, changes one with its number and all its details anew, or calls it off with cancelled. It belongs to the company: it stands until somebody has answered it, also when its thread has ended. The call has no field for a member's yes, for names a member or is left out for whoever can, and a line in said by a member is refused.",
-		"mayPromise on an agreement says whether the thread may tell those outside that it stands. It is true only when both hold: somebody here has seen the newest version and taken it, and the platform reminds people here by mail. mails in the turn says whether it does. Otherwise a thread offers, and says that it will ask and come back. That holds for every letter it writes. When who took it can't after all or is not in the company any more, or when it is changed, it is an offer again.",
+		"mayPromise on an agreement says whether the thread may tell those outside that it stands. It is true only when both hold: somebody here has seen the newest version and taken it, and the platform reminds them by mail, which needs a confirmed address that no mail has been refused for. mails in the turn says whether it does. Otherwise a thread offers, and says that it will ask and come back. That holds for every letter it writes. When who took it can't after all or is not in the company any more, or when it is changed, it is an offer again. unreached and reached among what happened say that nobody reminds the one who took it, because of their address, a fault of the platform or its switch, and that somebody does. The thread hears both once, as a word of the platform that starts a round, and lastWord is never one of them.",
 		"qorpera_answer_agreement is a member's own press: seen takes it, cannot gives it back, done and fell_through say what became of it. It names the version that was shown, and refuses with changed when there is a newer one. The first to take it has it. cannot and fell_through start a round of the thread, and so does seen when the agreement may be promised from then on, because those outside wait to hear it. Somebody who had taken it and leaves the company starts one too, as a word of the platform. When the thread is paused, has ended or threads are off, the company's check-in comes forward instead, and is given the agreement once. When none can run, or two hours later no letter to the one outside has gone out from that run or from a member, every owner and admin is told.",
 		"An agreement whose what, where, day, time, with or for has changed is another version. Who had taken it has to see it again, with what they saw before beside it, and until then it is not taken. One that is called off stands until they have seen that.",
 		"Who took it is told the day before and two hours before. What nobody has taken a day ahead is told to every owner and admin and to the one it is for, and once more two hours before; sooner than a day, at once; for a day without a time, until the end of that day; without a day, a day after it was made. Nobody is told the same twice.",

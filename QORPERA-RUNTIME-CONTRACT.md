@@ -3110,8 +3110,8 @@ company until an operator sets `threads_from`. The shapes and the promises of ev
    Co-Founder start no sessions and no missions beside them, and nobody is woken to look for work.
    **What a person here has to do for somebody outside** is an agreement (`20261001530000`): what, where, when, with whom, who said what, and for a member or for
    whoever can. It is the company's and not the agent's, and stands until somebody has taken it, also when its thread has ended. An agent can not say that a
-   member agreed. It may promise outside only what a member has taken as it stands now, and only while the platform reminds people here by mail; until then it
-   offers and comes back. Who can't, or had taken it and leaves the company, makes it an offer again and wakes the thread at once, or the check-in when the
+   member agreed. It may promise outside only what a member has taken as it stands now, and only while the platform reminds people here by mail (`20261001531000`, off until
+   an operator turns it on, `supabase/LOGIN-MAIL.md`); until then it offers and comes back. Who can't, or had taken it and leaves the company, makes it an offer again and wakes the thread at once, or the check-in when the
    thread has ended; where neither can run, every owner and admin is told. What changes has to be seen again. Who took it is reminded; what nobody has taken a
    day ahead is told to every owner and admin.
 7. **A first letter** to somebody who has never written to the company needs a member's yes. Each round is told the last eight
