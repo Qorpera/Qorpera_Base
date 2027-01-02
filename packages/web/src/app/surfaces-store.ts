@@ -922,6 +922,25 @@ export function isLayerReady(session: SurfaceSession): boolean {
 	);
 }
 
+type BaseNeeds = "on" | "pick" | "answer" | "wait" | "fix" | "unknown";
+
+function baseNeeds(
+	base: SurfaceSession,
+	set: SurfaceExplorationSet | undefined,
+	workspace: SurfaceWorkspace,
+): BaseNeeds {
+	if (set)
+		return workspace.activeSessions.some((item) => set.variantSessionIds.includes(item.id) && isLayerReady(item))
+			? "pick"
+			: "unknown";
+	if (isLayerUpdating(base)) return hasOptions(base) ? "unknown" : "wait";
+	if (base.question) return "answer";
+	if (base.state === "failed" || hasConflictedChange(base) || base.clashes?.some((clash) => clash.sessionId === null))
+		return "fix";
+	if (hasOptions(base)) return "pick";
+	return isLayerReady(base) ? "on" : "unknown";
+}
+
 export function surfaceLayers(
 	state: Pick<SurfacesState, "layersOn">,
 	workspace: SurfaceWorkspace | undefined,
@@ -7388,24 +7407,17 @@ export class SurfacesStore {
 		const workspace = this.workspace(surfaceId);
 		const bases = this.switchedOffBases(surfaceId);
 		if (!workspace || !bases.length) return "";
-		const by = {
-			on: new Set<string>(),
-			pick: new Set<string>(),
-			answer: new Set<string>(),
-			wait: new Set<string>(),
-			fix: new Set<string>(),
+		const by: Record<BaseNeeds, Set<string>> = {
+			on: new Set(),
+			pick: new Set(),
+			answer: new Set(),
+			wait: new Set(),
+			fix: new Set(),
+			unknown: new Set(),
 		};
 		for (const base of bases) {
 			const set = openExplorations(workspace).find((item) => item.variantSessionIds.includes(base.id));
-			const title = `“${set?.title || base.title || base.prompt}”`;
-			if (base.question || base.state === "needs_input") by.answer.add(title);
-			else if (isLayerUpdating(base)) by.wait.add(title);
-			else if (set) by.pick.add(title);
-			else if (base.state === "failed" || base.changes.some((change) => change.status === "conflicted"))
-				by.fix.add(title);
-			else if (hasOptions(base)) by.pick.add(title);
-			else if (isLayerReady(base)) by.on.add(title);
-			else by.fix.add(title);
+			by[baseNeeds(base, set, workspace)].add(`“${set?.title || base.title || base.prompt}”`);
 		}
 		const names = (titles: ReadonlySet<string>) => ({
 			titles: new Intl.ListFormat(presentationLocale(), { type: "conjunction" }).format(titles),
@@ -7417,6 +7429,7 @@ export class SurfacesStore {
 			by.answer.size ? t("Answer what {titles} asks first.", names(by.answer)) : "",
 			by.wait.size ? t("It can be seen once {titles} is finished.", names(by.wait)) : "",
 			by.fix.size ? t("{titles} has to be fixed first.", names(by.fix)) : "",
+			by.unknown.size ? t("It cannot be seen yet, because of {titles}.", names(by.unknown)) : "",
 		]
 			.filter(Boolean)
 			.join(" ");
