@@ -805,6 +805,7 @@ export class SharedCloudSecretBrokerCompanies implements CloudSecretBrokerCompan
 			...[...this.#served.values()].map((served) => served.upkeep.close()),
 			...[...this.#served.values()].map((served) => served.scope.modelLoginUsage.close()),
 			...(this.#accountUpkeep ? [this.#accountUpkeep.close()] : []),
+			...(this.#claudeRenewer ? [this.#claudeRenewer.close()] : []),
 			...this.#running,
 		]);
 	}

@@ -1,9 +1,11 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ClaudeLoginReader } from "@qorpera/runtime/cloud-claude-login-reader";
 import {
+	CLAUDE_RENEWALS_CLOSE_MS,
 	type ClaudeLoginCheck,
 	type ClaudeLoginRenewalAuthority,
 	CloudClaudeLoginRenewer,
@@ -13,7 +15,11 @@ import {
 	parseClaudeLoginCheck,
 } from "@qorpera/runtime/cloud-claude-login-renewal";
 import { type ClaudeLoginRunAuthority, CloudClaudeLoginVault } from "@qorpera/runtime/cloud-claude-login-vault";
-import { ModelLoginHelperClient, ModelLoginHelperService } from "@qorpera/runtime/cloud-model-login-helper";
+import {
+	CLAUDE_CHECK_ENDS_MS,
+	ModelLoginHelperClient,
+	ModelLoginHelperService,
+} from "@qorpera/runtime/cloud-model-login-helper";
 import { CLAUDE_LOGIN_FILES_SCHEMA } from "@qorpera/runtime/cloud-model-login-sign-in";
 import type { ModelLoginRunBinding } from "@qorpera/runtime/cloud-model-login-vault";
 import { CLAUDE_LOGIN_FIELD } from "@qorpera/runtime/cloud-model-login-vault-sign-in";
@@ -30,7 +36,7 @@ import {
 } from "@qorpera/runtime/cloud-secret-broker-shared";
 import { CloudSecretKeyring } from "@qorpera/runtime/cloud-secret-crypto";
 import { CloudSecretBrokerBusyError, cloudVaultDatabaseBusy } from "@qorpera/runtime/cloud-vault-database-failure";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const CANARY = `CANARY-PARALLEL-${randomUUID()}`;
 const credentials = (tag: string) =>
@@ -538,6 +544,517 @@ describe("the vault's Claude renewer", () => {
 			keyring: db.keyring,
 		});
 		await expect(renewer.check(db.login.id, "open")).rejects.toThrow("Claude login renewal is invalid");
+	});
+});
+
+describe("a vault that stops", () => {
+	const slow = (db: ReturnType<typeof database>, options: { commitRetryMs?: number } = {}) => {
+		const answers: ((check: ClaudeLoginCheck) => void)[] = [];
+		const renewer = new CloudClaudeLoginRenewer({
+			authority: db.authority,
+			checker: {
+				checkClaudeLogin: () => new Promise((resolve) => answers.push(resolve)),
+			},
+			keyring: db.keyring,
+			...options,
+		});
+		return { renewer, answers };
+	};
+	const settled = async (work: Promise<unknown>) =>
+		(await Promise.race([work.then(() => "done"), Promise.resolve().then(() => "waiting")])) === "done";
+	beforeEach(() => {
+		vi.useFakeTimers();
+		output.length = 0;
+	});
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("waits for a renewal of 24 s that no run waits for any more, until the new login is saved", async () => {
+		const db = database();
+		const { renewer, answers } = slow(db);
+		const open = renewer.checkForRun(db.login.id, "open");
+		await vi.advanceTimersByTimeAsync(15_000);
+		expect(await open).toBe("pending");
+		const closing = renewer.close();
+		await vi.advanceTimersByTimeAsync(8999);
+		expect(await settled(closing)).toBe(false);
+		await vi.advanceTimersByTimeAsync(1);
+		answers[0]?.({ outcome: "renewed", credentials: b64(credentials("v2")) });
+		await vi.advanceTimersByTimeAsync(0);
+		expect(await settled(closing)).toBe(true);
+		expect(db.login.version).toBe(2);
+		expect(await db.opened()).toEqual({ ".credentials.json": credentials("v2"), ".claude.json": SETTINGS });
+		expect(output).toEqual([]);
+	});
+
+	it("lets a check run as long as the helper lets it, and not for ever", async () => {
+		for (const [afterMs, version] of [
+			[CLAUDE_CHECK_ENDS_MS + 5000, 2],
+			[CLAUDE_CHECK_ENDS_MS + 15_000, 1],
+		] as const) {
+			const db = database();
+			const renewer = new CloudClaudeLoginRenewer({
+				authority: db.authority,
+				checker: {
+					checkClaudeLogin: (_files, signal) =>
+						new Promise((resolve, reject) => {
+							signal.addEventListener("abort", () => reject(new Error("over")));
+							setTimeout(() => resolve({ outcome: "renewed", credentials: b64(credentials("v2")) }), afterMs);
+						}),
+				},
+				keyring: db.keyring,
+			});
+			void renewer.check(db.login.id, "poll");
+			await vi.advanceTimersByTimeAsync(0);
+			const closing = renewer.close();
+			await vi.advanceTimersByTimeAsync(afterMs);
+			expect(await settled(closing)).toBe(true);
+			expect(db.login.version).toBe(version);
+		}
+	});
+
+	it("gives up a renewal that never ends after 80 s, and says whose login that is", async () => {
+		const db = database();
+		const { renewer } = slow(db);
+		void renewer.check(db.login.id, "poll");
+		await vi.advanceTimersByTimeAsync(0);
+		const closing = renewer.close();
+		await vi.advanceTimersByTimeAsync(CLAUDE_RENEWALS_CLOSE_MS - 1);
+		expect(await settled(closing)).toBe(false);
+		expect(output).toEqual([]);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(await settled(closing)).toBe(true);
+		expect(output).toHaveLength(1);
+		expect(output[0]).toContain(`Claude Code has not answered for the login ${db.login.id}`);
+		expect(output[0]).toContain("has to sign in again");
+		expect(output[0]).not.toContain(db.login.owner);
+	});
+
+	it("ends by itself before systemd kills it, and both units keep nothing of a crash on the disk", async () => {
+		const unit = (name: string) =>
+			readFile(new URL(`../../../deploy/cloud-secret-broker/${name}.service`, import.meta.url), "utf8");
+		const vault = await unit("qorpera-shared-vault");
+		const helper = await unit("qorpera-model-login-helper");
+		const killedAfterMs = (text: string) => Number(/^TimeoutStopSec=(\d+)$/m.exec(text)?.[1]) * 1000;
+		expect(CLAUDE_RENEWALS_CLOSE_MS).toBeGreaterThanOrEqual(CLAUDE_CHECK_ENDS_MS + 10_000 + 15_000);
+		expect(CLAUDE_RENEWALS_CLOSE_MS).toBeLessThanOrEqual(killedAfterMs(vault) - 10_000);
+		expect(CLAUDE_CHECK_ENDS_MS).toBeLessThanOrEqual(killedAfterMs(helper) - 30_000);
+		for (const text of [vault, helper])
+			expect(text.match(/^(LimitCORE|CoredumpFilter)=.*$/gm)).toEqual(["LimitCORE=1", "CoredumpFilter=0"]);
+	});
+
+	it("takes no new renewal, and gives back one the database handed out just then", async () => {
+		const db = database();
+		const take = db.authority.takeClaudeLoginRenewal;
+		let handOut: () => void = () => undefined;
+		db.authority.takeClaudeLoginRenewal = async (request, signal) => {
+			await new Promise<void>((resolve) => {
+				handOut = resolve;
+			});
+			return take(request, signal);
+		};
+		const { renewer, answers } = slow(db);
+		const late = renewer.check(db.login.id, "poll");
+		await vi.advanceTimersByTimeAsync(0);
+		const closing = renewer.close();
+		expect(await renewer.check(randomUUID(), "poll")).toBe("none");
+		expect(await renewer.idle()).toBe(0);
+		handOut();
+		expect(await late).toBe("failed");
+		await closing;
+		expect(answers).toEqual([]);
+		expect(db.calls).toEqual(["take:poll", "release:failed"]);
+		expect(db.login).toMatchObject({ token: null, version: 1, status: "active" });
+	});
+
+	it("ends an idle pass after the login in hand", async () => {
+		const db = database();
+		const { renewer, answers } = slow(db);
+		const pass = renewer.idle();
+		await vi.advanceTimersByTimeAsync(0);
+		const closing = renewer.close();
+		answers[0]?.({ outcome: "unchanged" });
+		db.login.checkedAt = Number.NEGATIVE_INFINITY;
+		await pass;
+		await closing;
+		expect(db.calls.filter((call) => call === "idle")).toHaveLength(1);
+	});
+
+	it("saves a renewal the database would not take before, every second, and hurries one that pauses", async () => {
+		const db = database();
+		const commit = db.authority.commitClaudeLoginRenewal;
+		let away = true;
+		let tries = 0;
+		db.authority.commitClaudeLoginRenewal = async (request, signal) => {
+			tries += 1;
+			if (away) throw new Error("database away");
+			return commit(request, signal);
+		};
+		const { renewer, answers } = slow(db);
+		void renewer.check(db.login.id, "poll");
+		await vi.advanceTimersByTimeAsync(0);
+		answers[0]?.({ outcome: "renewed", credentials: b64(credentials("v2")) });
+		await vi.advanceTimersByTimeAsync(8000);
+		expect(tries).toBe(4);
+		const closing = renewer.close();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(tries).toBe(5);
+		away = false;
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(await settled(closing)).toBe(true);
+		expect(tries).toBe(6);
+		expect(db.login.version).toBe(2);
+	});
+
+	it("goes on saving until its own end, however long the renewal had been tried before", async () => {
+		const db = database();
+		const commit = db.authority.commitClaudeLoginRenewal;
+		let away = true;
+		db.authority.commitClaudeLoginRenewal = async (request, signal) => {
+			if (away) throw new Error("database away");
+			return commit(request, signal);
+		};
+		const { renewer, answers } = slow(db);
+		void renewer.check(db.login.id, "poll");
+		await vi.advanceTimersByTimeAsync(0);
+		answers[0]?.({ outcome: "renewed", credentials: b64(credentials("v2")) });
+		await vi.advanceTimersByTimeAsync(95_000);
+		const closing = renewer.close();
+		await vi.advanceTimersByTimeAsync(CLAUDE_RENEWALS_CLOSE_MS - 2000);
+		expect(await settled(closing)).toBe(false);
+		away = false;
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(await settled(closing)).toBe(true);
+		expect(db.login.version).toBe(2);
+		expect(output).toEqual([]);
+	});
+
+	it("tries once more to save what it kept, and names it when the database stays away", async () => {
+		for (const back of [true, false]) {
+			output.length = 0;
+			const db = database();
+			const commit = db.authority.commitClaudeLoginRenewal;
+			let away = true;
+			db.authority.commitClaudeLoginRenewal = async (request, signal) => {
+				if (away) throw new Error("database away");
+				return commit(request, signal);
+			};
+			const { renewer, answers } = slow(db, { commitRetryMs: 10 });
+			const checked = renewer.check(db.login.id, "poll");
+			await vi.advanceTimersByTimeAsync(0);
+			answers[0]?.({ outcome: "renewed", credentials: b64(credentials("v2")) });
+			await vi.advanceTimersByTimeAsync(20);
+			expect(await checked).toBe("failed");
+			output.length = 0;
+			away = !back;
+			const closing = renewer.close();
+			await vi.advanceTimersByTimeAsync(back ? 0 : CLAUDE_RENEWALS_CLOSE_MS);
+			expect(await settled(closing)).toBe(true);
+			expect(db.login.version).toBe(back ? 2 : 1);
+			expect(output.join("\n").includes(`the database has not taken the renewed login ${db.login.id}`)).toBe(!back);
+		}
+	});
+
+	it("is closed by the shared vault's own close", async () => {
+		const db = database();
+		const answers: ((check: ClaudeLoginCheck) => void)[] = [];
+		const unused = async () => {
+			throw new Error("not in this test");
+		};
+		const companies = new SharedCloudSecretBrokerCompanies({
+			principal: {
+				...db.authority,
+				companies: async () => ({ schema: "qorpera.broker-principal-companies/v1", companies: [], register: [] }),
+				register: unused,
+				authority: () => ({}),
+				eventVerificationsDue: async () => ({ companies: [] }),
+				bankSyncsDue: async () => ({ companies: [] }),
+				digitalPostSyncsDue: async () => ({ companies: [] }),
+			} as never,
+			keyring: db.keyring,
+			adapters: [],
+			helper: {
+				renew: unused,
+				beginSignIn: unused,
+				readSignIn: unused,
+				listCompletedSignIns: async () => [],
+				finishSignIn: async () => undefined,
+				checkClaudeLogin: () => new Promise((resolve) => answers.push(resolve)),
+			},
+		});
+		const pass = companies.upkeep();
+		await vi.advanceTimersByTimeAsync(0);
+		const closing = companies.close();
+		await vi.advanceTimersByTimeAsync(24_000);
+		expect(await settled(closing)).toBe(false);
+		answers[0]?.({ outcome: "renewed", credentials: b64(credentials("v2")) });
+		await vi.advanceTimersByTimeAsync(0);
+		await pass;
+		await closing;
+		expect(db.login.version).toBe(2);
+	});
+});
+
+describe("a helper whose vault is gone", () => {
+	const old = { ".credentials.json": b64(credentials("v1")), ".claude.json": b64(SETTINGS) };
+	const fresh = { ...old, ".credentials.json": b64(credentials("v2")) };
+	const renewed = { outcome: "renewed", credentials: b64(credentials("v2")) } as const;
+	const unused = { renew: async () => ({ outcome: "transient", reason: "unused" }) as const };
+	const closers: (() => Promise<void>)[] = [];
+	afterEach(async () => {
+		for (const close of closers.splice(0)) await close();
+	});
+	async function helper(
+		check?: (files: unknown, signal: AbortSignal) => Promise<ClaudeLoginCheck>,
+		kept: { claudeChecksKept?: number; claudeChecksKeptMs?: number } = {},
+	) {
+		const root = await mkdtemp(join(tmpdir(), "claude-kept-"));
+		const socketPath = join(root, "helper.sock");
+		const [token, vaultToken] = [0, 1].map(() => randomBytes(32).toString("base64url")) as [string, string];
+		const answers: ((check: ClaudeLoginCheck) => void)[] = [];
+		const checkClaudeLogin = vi.fn(
+			check ?? (() => new Promise<ClaudeLoginCheck>((resolve) => answers.push(resolve))),
+		);
+		const service = new ModelLoginHelperService({
+			socketPath,
+			token,
+			vaultToken,
+			renewer: unused,
+			claude: { checkClaudeLogin },
+			...kept,
+		});
+		await service.start();
+		closers.push(async () => {
+			await service.close(0);
+			await rm(root, { recursive: true, force: true });
+		});
+		output.length = 0;
+		return {
+			service,
+			answers,
+			checkClaudeLogin,
+			vault: new ModelLoginHelperClient({ socketPath, token: vaultToken }),
+			brokers: new ModelLoginHelperClient({ socketPath, token }),
+		};
+	}
+	const soon = () => AbortSignal.timeout(5000);
+	const pause = () => new Promise((resolve) => setTimeout(resolve, 50));
+	const open = async (work: Promise<unknown>) =>
+		(await Promise.race([work.then(() => "closed"), Promise.resolve("open")])) === "open";
+	async function leftBehind(vault: ModelLoginHelperClient, answers: unknown[], files = old) {
+		const before = answers.length;
+		const killed = new AbortController();
+		const asked = vault.checkClaudeLogin(files, killed.signal);
+		await vi.waitFor(() => expect(answers).toHaveLength(before + 1));
+		killed.abort(new Error("killed"));
+		await expect(asked).rejects.toThrow();
+		await pause();
+	}
+
+	it("ends the renewal all the same, and gives the new login to the vault that asks again", async () => {
+		const { answers, checkClaudeLogin, vault } = await helper();
+		const killed = new AbortController();
+		const asked = vault.checkClaudeLogin(old, killed.signal);
+		await vi.waitFor(() => expect(answers).toHaveLength(1));
+		killed.abort(new Error("killed"));
+		await expect(asked).rejects.toThrow();
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(checkClaudeLogin.mock.calls[0]?.[1].aborted).toBe(false);
+		const again = vault.checkClaudeLogin(old, soon());
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		answers[0]?.(renewed);
+		expect(await again).toEqual(renewed);
+		expect(await vault.checkClaudeLogin(old, soon())).toEqual(renewed);
+		expect(checkClaudeLogin).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps it until the vault comes with the new one, and never for the other client", async () => {
+		const { checkClaudeLogin, vault, brokers } = await helper(async () => renewed);
+		await vault.checkClaudeLogin(old, soon());
+		await vault.checkClaudeLogin(old, soon());
+		expect(checkClaudeLogin).toHaveBeenCalledTimes(1);
+		await brokers.checkClaudeLogin(old, soon());
+		expect(checkClaudeLogin).toHaveBeenCalledTimes(2);
+		await brokers.checkClaudeLogin(fresh, soon());
+		await vault.checkClaudeLogin(old, soon());
+		expect(checkClaudeLogin).toHaveBeenCalledTimes(3);
+		checkClaudeLogin.mockResolvedValueOnce({ outcome: "unchanged" });
+		await vault.checkClaudeLogin(fresh, soon());
+		await vault.checkClaudeLogin(old, soon());
+		expect(checkClaudeLogin).toHaveBeenCalledTimes(5);
+	});
+
+	it("keeps no other answer, so a login that failed once is asked for again", async () => {
+		for (const outcome of ["unchanged", "refused", "failed"] as const) {
+			const { checkClaudeLogin, vault } = await helper(async () => ({ outcome }));
+			expect(await vault.checkClaudeLogin(old, soon())).toEqual({ outcome });
+			expect(await vault.checkClaudeLogin(old, soon())).toEqual({ outcome });
+			expect(checkClaudeLogin).toHaveBeenCalledTimes(2);
+		}
+		const { checkClaudeLogin, vault } = await helper(async () => {
+			throw new Error("no answer");
+		});
+		expect(await vault.checkClaudeLogin(old, soon())).toEqual({ outcome: "failed" });
+		expect(await vault.checkClaudeLogin(old, soon())).toEqual({ outcome: "failed" });
+		expect(checkClaudeLogin).toHaveBeenCalledTimes(2);
+	});
+
+	it("gives the waiting vault its answer whenever the renewal ends, and not before", async () => {
+		const { answers, vault } = await helper();
+		const turns = async () => {
+			for (let turn = 0; turn < 200; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+		};
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const waits = vi.spyOn(AbortSignal, "timeout");
+		try {
+			const asked = vault.checkClaudeLogin(old, new AbortController().signal);
+			while (answers.length === 0) await turns();
+			await vi.advanceTimersByTimeAsync(CLAUDE_CHECK_ENDS_MS - 1);
+			await turns();
+			expect(await open(asked)).toBe(true);
+			answers[0]?.(renewed);
+			expect(await asked).toEqual(renewed);
+			expect(waits.mock.calls).toEqual([[CLAUDE_CHECK_ENDS_MS + 5000]]);
+		} finally {
+			waits.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
+	it("still gives a kept login while it stops, waits for that, and begins nothing new", async () => {
+		const { service, answers, checkClaudeLogin, vault, brokers } = await helper();
+		await leftBehind(vault, answers);
+		answers[0]?.(renewed);
+		await pause();
+		const closing = service.close();
+		await pause();
+		expect(await open(closing)).toBe(true);
+		const other = { ...old, ".credentials.json": b64(credentials("other")) };
+		await expect(vault.checkClaudeLogin(other, soon())).rejects.toThrow();
+		await expect(brokers.checkClaudeLogin(old, soon())).rejects.toThrow();
+		await expect(vault.renew(JSON.stringify({ tokens: {} }), soon())).rejects.toThrow();
+		expect(await open(closing)).toBe(true);
+		expect(await vault.checkClaudeLogin(old, soon())).toEqual(renewed);
+		await closing;
+		expect(checkClaudeLogin).toHaveBeenCalledTimes(1);
+		expect(output).toEqual([]);
+	});
+
+	it("gives a renewal that is still under way while it stops to the vault that asks again", async () => {
+		const { service, answers, checkClaudeLogin, vault } = await helper();
+		await leftBehind(vault, answers);
+		const closing = service.close();
+		const again = vault.checkClaudeLogin(old, soon());
+		await pause();
+		expect(await open(closing)).toBe(true);
+		answers[0]?.(renewed);
+		expect(await again).toEqual(renewed);
+		await closing;
+		expect(checkClaudeLogin).toHaveBeenCalledTimes(1);
+		expect(output).toEqual([]);
+	});
+
+	it("waits no longer than its own time for a login nobody fetches, and says so", async () => {
+		const { service, answers, vault } = await helper();
+		await leftBehind(vault, answers);
+		const closing = service.close(400);
+		await pause();
+		answers[0]?.(renewed);
+		await pause();
+		expect(await open(closing)).toBe(true);
+		expect(output).toEqual([]);
+		await closing;
+		expect(output).toHaveLength(1);
+		expect(output[0]).toContain("no vault has fetched is dropped (the helper stops)");
+	});
+
+	it("counts a login as fetched only when the answer went out", async () => {
+		const { service, answers, vault } = await helper();
+		const asked = vault.checkClaudeLogin(old, soon());
+		await vi.waitFor(() => expect(answers).toHaveLength(1));
+		const end = vi.spyOn(ServerResponse.prototype, "end").mockImplementationOnce(function (this: ServerResponse) {
+			this.destroy();
+			return this;
+		});
+		answers[0]?.(renewed);
+		await expect(asked).rejects.toThrow();
+		end.mockRestore();
+		await service.close(100);
+		expect(output.join("\n")).toContain("no vault has fetched");
+	});
+
+	it("drops the fetched ones first when it keeps too many, and says when it drops another", async () => {
+		const login = (name: string) => ({ ...old, ".credentials.json": b64(credentials(name)) });
+		const given = (name: string) => ({ outcome: "renewed", credentials: b64(credentials(`${name}-new`)) }) as const;
+		const { answers, checkClaudeLogin, vault } = await helper(undefined, { claudeChecksKept: 2 });
+		const fetches = async (name: string) => {
+			const before = answers.length;
+			const asked = vault.checkClaudeLogin(login(name), soon());
+			await vi.waitFor(() => expect(answers).toHaveLength(before + 1));
+			answers.at(-1)?.(given(name));
+			await asked;
+			await pause();
+		};
+		await leftBehind(vault, answers, login("a"));
+		answers[0]?.(given("a"));
+		await fetches("b");
+		await fetches("c");
+		expect(output).toEqual([]);
+		expect(await vault.checkClaudeLogin(login("c"), soon())).toEqual(given("c"));
+		expect(checkClaudeLogin).toHaveBeenCalledTimes(3);
+		for (const name of ["d", "e"]) {
+			await leftBehind(vault, answers, login(name));
+			answers.at(-1)?.(given(name));
+			await pause();
+		}
+		expect(output).toHaveLength(1);
+		expect(output[0]).toContain("no vault has fetched is dropped (too many are kept)");
+		expect(await vault.checkClaudeLogin(login("d"), soon())).toEqual(given("d"));
+		expect(await vault.checkClaudeLogin(login("e"), soon())).toEqual(given("e"));
+		expect(checkClaudeLogin).toHaveBeenCalledTimes(5);
+	});
+
+	it("keeps a login a day at most, and says when nobody has fetched it by then", async () => {
+		const { answers, vault } = await helper(undefined, { claudeChecksKeptMs: 80 });
+		await leftBehind(vault, answers);
+		answers[0]?.(renewed);
+		await vi.waitFor(() => expect(output.join("\n")).toContain("is dropped (it was kept for a day)"));
+	});
+
+	it("ends Claude Code when its own time to stop is over", async () => {
+		const { service, answers, checkClaudeLogin, vault } = await helper();
+		const asked = vault.checkClaudeLogin(old, soon());
+		await vi.waitFor(() => expect(answers).toHaveLength(1));
+		await Promise.all([service.close(0), expect(asked).rejects.toThrow()]);
+		expect(checkClaudeLogin.mock.calls[0]?.[1].aborted).toBe(true);
+	});
+
+	it("says nothing at its stop of a login the vault has fetched", async () => {
+		const { service, vault } = await helper(async () => renewed);
+		await vault.checkClaudeLogin(old, soon());
+		await service.close();
+		expect(output).toEqual([]);
+	});
+
+	it("loses nothing with a vault that is killed before it has saved", async () => {
+		const db = database();
+		const { checkClaudeLogin, vault } = await helper(async () => renewed);
+		const killed = new CloudClaudeLoginRenewer({
+			authority: { ...db.authority, commitClaudeLoginRenewal: () => new Promise(() => undefined) },
+			checker: vault,
+			keyring: db.keyring,
+		});
+		void killed.check(db.login.id, "poll");
+		await vi.waitFor(() => expect(checkClaudeLogin).toHaveBeenCalledTimes(1));
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(db.login.version).toBe(1);
+		db.login.token = null;
+		const next = new CloudClaudeLoginRenewer({ authority: db.authority, checker: vault, keyring: db.keyring });
+		expect(await next.check(db.login.id, "poll")).toBe("renewed");
+		expect(checkClaudeLogin).toHaveBeenCalledTimes(1);
+		expect(db.login.version).toBe(2);
+		expect(await db.opened()).toEqual({ ".credentials.json": credentials("v2"), ".claude.json": SETTINGS });
 	});
 });
 
