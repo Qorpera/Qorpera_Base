@@ -325,7 +325,7 @@ describe("files the company folder did not take from a session", () => {
 		await files.written();
 	});
 
-	it("is read back with its kind, and a book from before kinds holds changed files", async () => {
+	it("is read back with its kind, and a kind it does not know is passed over", async () => {
 		const first = await book();
 		note(first.files, [A]);
 		denies(first.files, ["CLAUDE.md", "moved", "moved/a.md"]);
@@ -334,10 +334,12 @@ describe("files the company folder did not take from a session", () => {
 		await second.files.load(signal());
 		expect(second.files.of(WORKER).map((file) => file.kind)).toEqual(["changed", "members", "members-folder"]);
 		const kept = join(first.root, "unsaved.json");
-		await writeFile(kept, (await readFile(kept, "utf8")).replaceAll(/"kind":"[a-z-]+",/g, ""), { mode: 0o600 });
+		await writeFile(kept, (await readFile(kept, "utf8")).replace('"kind":"changed"', '"kind":"newer"'), {
+			mode: 0o600,
+		});
 		const third = await book({ root: first.root });
 		await third.files.load(signal());
-		expect(third.files.of(WORKER).map((file) => file.kind)).toEqual(["changed", "changed", "changed"]);
+		expect(third.files.of(WORKER).map((file) => file.kind)).toEqual(["members", "members-folder"]);
 	});
 
 	it("asks to take such a file out of the work when it lies in a checkout", async () => {
