@@ -5,6 +5,7 @@ import { WebCompanyFiles } from "../../cloud/company-files.ts";
 import { createWebConnectors } from "../../cloud/connectors.ts";
 import { createWebDefaultModels } from "../../cloud/default-models.ts";
 import { createWebGeminiKey } from "../../cloud/gemini-key.ts";
+import { chooseMail, readMailChoices } from "../../cloud/mail-choices.ts";
 import { createWebNativeSubscription } from "../../cloud/native-subscription.ts";
 import { createWebReviewRules } from "../../cloud/review-rules.ts";
 import type { HostedProfile, HostedStaffAgent } from "../../cloud/types.ts";
@@ -22,6 +23,7 @@ import { type AccountViewState, renderAccount } from "./account.ts";
 import { renderAppearance } from "./appearance.ts";
 import { FriendsController } from "./friends.ts";
 import type { HubController } from "./hub.ts";
+import { MailChoicesView } from "./mail-choices.ts";
 import { AccountSubscriptionsView } from "./settings-ai-subscriptions.ts";
 import { CompanyBrandView } from "./settings-brand.ts";
 import { ConnectionsView, memberPlanSignIn, memberProviderSignIns } from "./settings-connections.ts";
@@ -120,6 +122,8 @@ export class SettingsView {
 	/** General: the account's settings, then how the app looks. */
 	readonly #accountPanel = h("div");
 	readonly #myGoodWillSlot = h("div");
+	#mailChoices: MailChoicesView | undefined;
+	readonly #mailChoicesSlot = h("div", { class: "account" });
 	readonly #accountHealthHost: HTMLElement | undefined;
 	#feedback: TeamFeedback = {};
 
@@ -575,6 +579,7 @@ export class SettingsView {
 					null,
 					...(this.#accountHealthHost ? [this.#accountHealthHost] : []),
 					this.#accountPanel,
+					this.#mailChoicesSlot,
 					renderAppearance(),
 					this.#myGoodWillSlot,
 				),
@@ -584,6 +589,14 @@ export class SettingsView {
 			this.#account = { ...this.#account, ...next };
 			this.#general();
 		});
+		if (!this.#mailChoices && this.#tab === "general") {
+			const { cloud } = this.#api;
+			this.#mailChoices = new MailChoicesView(
+				{ read: (signal) => readMailChoices(cloud, signal), choose: (on) => chooseMail(cloud, on) },
+				this.#lifetime.signal,
+			);
+			replace(this.#mailChoicesSlot, this.#mailChoices.el);
+		}
 		const company = this.#company;
 		// With no company open, the good will of the member's companies, read once General shows.
 		if (!company && !this.#myGoodWill && this.#tab === "general")

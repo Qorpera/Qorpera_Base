@@ -294,6 +294,10 @@ function agreementLine(kind: NonNullable<ThreadEntry["agreement"]>["kind"], numb
 			return t("{name} says that agreement {number} came to nothing", { name, number });
 		case "left":
 			return t("{name} has left the company, so agreement {number} waits for somebody again", { name, number });
+		case "unreached":
+			return t("Whoever has agreement {number} gets no mail about it just now", { number });
+		case "reached":
+			return t("Whoever has agreement {number} gets mail about it again", { number });
 	}
 }
 

@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Settings, General: a section "Mails from Qorpera" with one switch for the mail about what waits (`cloud/mail-choices.ts`, `app/views/mail-choices.ts`). It is there only where such a mail is sent (`sends`). The app tells the platform the time zone it shows times in, beside its language (`tellTimeZone` in `cloud/login-troubles.ts`).
 - "Letters" (`app/views/letters-page.ts`, `app/letter-words.ts`, migration `20261001533000`): everything said in the company's name in one place and under one word. What waits for a yes stands on top with what it answers; each letter says why it went out or why it asks. Whoever may answer can change a letter first and send it in their own name (`app/answer-letter.ts`), and has it to solve when it does not go out, and an owner or an admin can have every letter asked about.
 - "What everybody knows" (`app/views/everybody-dialog.ts`) has its own place instead of a press below the Co-Founder's field: what stands, who said it, who has heard it by name, and each word corrected in one step. A new agent shows what it knows from the start.
 - Everything that is or was live says who decided and when (`app/decided-words.ts`): on its page, which keeps the time of each piece and has its own "Last published" (`cloud/thing-history.ts`), on its card, in the last day and in an agent's results. What the database does not know is said so.

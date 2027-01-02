@@ -9,7 +9,7 @@ import type { MemberNotification } from "../../cloud/member-notifications.ts";
 import { modelName } from "../../cloud/session-model.ts";
 import { claudeCosts } from "../../ui/claude-words.ts";
 import { button, fmtTime, h } from "../../ui/dom.ts";
-import { presentationLocale, t } from "../../ui/preferences.ts";
+import { presentationLocale, presentationTimeZone, t } from "../../ui/preferences.ts";
 
 const REFRESH_MS = 60_000;
 const NAMES_SHOWN = 3;
@@ -176,6 +176,8 @@ export class LoginLine {
 	#missing = false;
 	#language: "en" | "da" | "missing" | undefined;
 	#telling = false;
+	#timeZone: string | undefined;
+	#timeZoneTold: "missing" | "telling" | undefined;
 	#open = new Set<string>();
 	#problem: { login: string; text: string } | undefined;
 	#busy = false;
@@ -196,6 +198,7 @@ export class LoginLine {
 		window.addEventListener("focus", () => void this.refresh(), listens);
 		window.addEventListener("online", () => void this.refresh(), listens);
 		window.addEventListener("qorpera-language-change", () => void this.#tellLanguage(), listens);
+		window.addEventListener("qorpera-time-zone-change", () => void this.#tellTimeZone(), listens);
 		this.#timer = setInterval(() => void this.refresh(), REFRESH_MS);
 		void this.refresh();
 	}
@@ -261,10 +264,25 @@ export class LoginLine {
 		}
 	}
 
+	async #tellTimeZone(): Promise<void> {
+		const timeZone = presentationTimeZone();
+		if (!this.#told || this.#timeZoneTold || this.#timeZone === timeZone) return;
+		this.#timeZoneTold = "telling";
+		try {
+			const known = await this.#client.tellTimeZone(timeZone);
+			this.#timeZone = timeZone;
+			this.#timeZoneTold = known ? undefined : "missing";
+		} catch {
+			// WHY: it is told again with the next read of the logins.
+			this.#timeZoneTold = undefined;
+		}
+	}
+
 	#show(troubles: readonly LoginTrouble[]): void {
 		const changed = !this.#told || JSON.stringify(troubles) !== JSON.stringify(this.#troubles);
 		this.#told = true;
 		void this.#tellLanguage();
+		void this.#tellTimeZone();
 		this.#troubles = troubles;
 		this.#draw();
 		if (changed) this.#onChange?.();

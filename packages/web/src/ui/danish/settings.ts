@@ -981,4 +981,8 @@ export const SETTINGS: Record<string, string> = {
 		"Du har allerede en Claude API-nøgle, så denne blev ikke gemt. Brug Udskift nøgle på den i stedet.",
 	"The key you were replacing is gone. Add the new one with Add account.":
 		"Den nøgle, du var ved at udskifte, er væk. Tilføj den nye med Tilføj konto.",
+	"Mails from Qorpera": "Mails fra Qorpera",
+	"Mail about what waits for you": "Mail om det, der venter på dig",
+	"At most one a day, never between 10 PM and 7 AM. It holds for all your companies.":
+		"Højst én om dagen, aldrig mellem kl. 22 og 7. Det gælder for alle dine virksomheder.",
 };
