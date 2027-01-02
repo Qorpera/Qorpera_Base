@@ -110,6 +110,7 @@ describe("a round of a thread", () => {
 			stopped: false,
 			began: true,
 			saved: true,
+			heard: ["letters"],
 			heardTo: 14,
 		});
 		expect(f.coding.submission).toEqual({
