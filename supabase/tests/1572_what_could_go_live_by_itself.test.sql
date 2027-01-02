@@ -251,12 +251,12 @@ begin
 	perform pg_temp.base_assert(jsonb_array_length(public.qorpera_threads_letters(pg_temp.clp_company(), 8)) = 1, 'a letter is there');
 	if strpos(pg_get_functiondef('public.qorpera_threads_letters(uuid,integer)'::regprocedure), 'qorpera_agreement_mails_on') > 0 then
 		begin
-			execute format(v_switch, false);
+			execute format(v_switch, 'false');
 			v_binding := pg_temp.tr_starts(); perform pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
 			perform pg_temp.po_is('15: where letters are off a round is not given their words, and is not marked', (pg_temp.tr_thread()).heard_outside ? 'letters' || ' ' || public.qorpera_threads_heard_outside(pg_temp.clp_company()), 'false false');
 			raise exception using errcode = 'BI001';
 		exception when sqlstate 'BI001' then null; end;
-		execute format(v_switch, true);
+		execute format(v_switch, 'true');
 	end if;
 	v_binding := pg_temp.tr_starts(); perform pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
 	perform pg_temp.po_is('15: a round that is given a letter''s words is marked, and so is every thread of the company', (pg_temp.tr_thread()).heard_outside ? 'letters' || ' ' || public.qorpera_threads_heard_outside(pg_temp.clp_company()), 'true true');
