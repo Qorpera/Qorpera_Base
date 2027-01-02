@@ -130,6 +130,77 @@ describe("cloud-surface-verifier", () => {
 		).toBe(true);
 	});
 
+	describe("a preview that did not come up", () => {
+		const ours = "APP_HOST_NOT_AVAILABLE\nQorpera's own machines could not start the app.";
+		const theApps =
+			"APP_HOST_DEPLOY_FAILED_422 APP_START_FAILED\nNothing answered on the app's address within the time.";
+		const verifies = async (
+			preview: object,
+			more: Record<string, unknown> = {},
+			critic?: ReturnType<typeof vi.fn>,
+		) => {
+			const inspection = sampleInspection({ preview, ...more });
+			const requestVerificationHandback = vi
+				.fn()
+				.mockResolvedValue({ handbackId: randomUUID(), state: "queued", fixNumber: 1, maxAttempts: 3 });
+			const result = await verifySurfaceSessionCompletion({
+				sessionId: inspection.sessionId as string,
+				prompt: "Build checkout",
+				reviewPolicy: critic ? "critic" : "checks_only",
+				port: { inspectSurfaceSession: vi.fn().mockResolvedValue(inspection), requestVerificationHandback },
+				context: toolContext(),
+				...(critic ? { critic: critic as never } : {}),
+			});
+			return { result, sentBack: requestVerificationHandback.mock.calls };
+		};
+
+		it.each([
+			ours,
+			"PREVIEW_BUILD_NO_HOURS\nThe company has no computer hours left.",
+			"PREVIEW_BUILD_NO_MACHINE\nNo machine was free.",
+			"PREVIEW_BUILD_NO_HOURS",
+		])(
+			"never sends a session back for what it cannot mend, however often it is looked at: %j",
+			async (errorDetail) => {
+				for (let time = 0; time < 4; time += 1) {
+					const { result, sentBack } = await verifies({ status: "failed", errorDetail });
+					expect(result).toMatchObject({ skipped: false, verdict: { verdict: "approve" }, handback: null });
+					expect(sentBack).toEqual([]);
+				}
+			},
+		);
+
+		it("still has the critic look at the work when the fault is ours", async () => {
+			const critic = vi.fn().mockResolvedValue({ verdict: "revise", feedback: "The invoice is missing." });
+			const { sentBack } = await verifies({ status: "failed", errorDetail: ours }, {}, critic);
+			expect(critic).toHaveBeenCalledTimes(1);
+			expect(sentBack[0]?.[0]).toMatchObject({ kind: "critic", feedback: "The invoice is missing." });
+		});
+
+		it("still sends it back for failed checks when the fault is ours", async () => {
+			const checksSummary = { status: "failed", summary: "2 tests failed", commands: [] };
+			const { sentBack } = await verifies({ status: "failed", errorDetail: ours }, { checksSummary });
+			expect(sentBack[0]?.[0]).toMatchObject({
+				kind: "verify",
+				feedback: expect.stringContaining("2 tests failed"),
+			});
+		});
+
+		it.each([
+			["failed", theApps],
+			["failed", "APP_HOST_DEPLOY_FAILED_422"],
+			["failed", "PREVIEW_BUILD_FAILED\nThe build said: APP_HOST_NOT_AVAILABLE"],
+			["failed", "PREVIEW_BUILD_FAILED\nPREVIEW_BUILD_NO_HOURS"],
+			["failed", "PREVIEW_BUILD_TOO_LARGE\nToo large."],
+			["failed", null],
+			["conflicted", ours],
+		])("sends it back as before when it is %s with %j", async (status, errorDetail) => {
+			const { sentBack } = await verifies({ status, errorDetail });
+			expect(sentBack).toHaveLength(1);
+			expect(sentBack[0]?.[0]).toMatchObject({ feedback: expect.stringContaining("Fix the preview error") });
+		});
+	});
+
 	it("runs independent critic when reviewPolicy is critic and hands back on revise", async () => {
 		const inspection = sampleInspection({ reviewPolicy: "critic" });
 		const inspectSurfaceSession = vi.fn().mockResolvedValue(inspection);

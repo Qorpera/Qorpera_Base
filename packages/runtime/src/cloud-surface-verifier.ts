@@ -196,6 +196,13 @@ export function parseSurfaceVerificationInspection(
 	};
 }
 
+// WHY: first lines of a preview's error that no change to the work can mend: our host, the company's hours, our machines.
+const NOT_THE_WORKS_FAULT: ReadonlySet<string> = new Set([
+	"APP_HOST_NOT_AVAILABLE",
+	"PREVIEW_BUILD_NO_HOURS",
+	"PREVIEW_BUILD_NO_MACHINE",
+]);
+
 export function evaluateDeterministicSurfaceChecks(
 	inspection: SurfaceVerificationInspection,
 ): SurfaceVerificationVerdict | null {
@@ -234,7 +241,10 @@ export function evaluateDeterministicSurfaceChecks(
 		};
 	}
 
-	if (inspection.preview?.status === "failed" || inspection.preview?.status === "conflicted") {
+	const notItsFault =
+		inspection.preview?.status === "failed" &&
+		NOT_THE_WORKS_FAULT.has(inspection.preview.errorDetail?.split("\n", 1)[0]?.trim() ?? "");
+	if (!notItsFault && (inspection.preview?.status === "failed" || inspection.preview?.status === "conflicted")) {
 		return {
 			verdict: "revise",
 			kind: "verify",
