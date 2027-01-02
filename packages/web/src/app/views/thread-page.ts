@@ -201,24 +201,30 @@ export class ThreadPage {
 					sessionFigure(this.#company, figure, state?.tone === "working", FIGURE_SIZE),
 				),
 				h("h1", { title }, title),
-				state
+				state || pause
 					? h(
 							"span",
-							{ class: `thread-page-state is-${state.tone}`, role: "status" },
-							h("b", null, state.says),
-							state.doing ? h("i", { "aria-hidden": "true" }, "·") : null,
-							state.doing
-								? state.go
-									? h(
-											"button",
-											{ type: "button", title: state.doing, onclick: () => state.go?.() },
-											state.doing,
-										)
-									: h("span", { title: state.doing }, state.doing)
+							{ class: "thread-page-now" },
+							state
+								? h(
+										"span",
+										{ class: `thread-page-state is-${state.tone}`, role: "status" },
+										h("b", null, state.says),
+										state.doing ? h("i", { "aria-hidden": "true" }, "·") : null,
+										state.doing
+											? state.go
+												? h(
+														"button",
+														{ type: "button", title: state.doing, onclick: () => state.go?.() },
+														state.doing,
+													)
+												: h("span", { title: state.doing }, state.doing)
+											: null,
+									)
 								: null,
+							pause ? h("span", { class: "thread-page-pause" }, surePress(pause, { small: true })) : null,
 						)
 					: null,
-				pause ? h("span", { class: "thread-page-pause" }, surePress(pause, { small: true })) : null,
 				started ? h("span", { class: "thread-page-started" }, started) : null,
 				manage
 					? h(

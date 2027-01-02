@@ -9,9 +9,9 @@
 .thread-page .mobile-navigation-toggle { display: none; }
 .thread-page-figure { display: grid; flex: none; place-items: center; width: 30px; height: 30px; }
 .thread-page-line h1, .thing-page-head h1 { flex: 0 1 auto; min-width: 0; overflow: hidden; font-size: 16px; font-weight: 680; line-height: 21px; text-overflow: ellipsis; white-space: nowrap; }
-.thread-page-state { display: flex; flex: 1 1 0; gap: 8px; min-width: 0; font-size: 12.5px; white-space: nowrap; }
+.thread-page-now { display: flex; flex: 1 1 0; align-items: center; gap: 11px; min-width: 0; }
+.thread-page-state { display: flex; gap: 8px; min-width: 0; font-size: 12.5px; white-space: nowrap; }
 .thread-page-pause { flex: none; }
-.thread-page-state:has(+ .thread-page-pause) { flex: 0 1 auto; }
 .thread-page-pause .btn { min-height: 28px; padding: 3px 11px; border-radius: 999px; font-size: 12.5px; }
 .thread-page-state b { flex: none; color: var(--text-muted); font-weight: 620; }
 .thread-page-state i { flex: none; color: var(--text-muted); font-style: normal; }
@@ -299,7 +299,8 @@
 	:is(.thread-page-line, .thing-page-head) { flex-wrap: wrap; gap: 4px 10px; padding: 8px 14px; }
 	.thread-page .mobile-navigation-toggle { display: inline-grid; }
 	:is(.thread-page-line, .thing-page-head) h1 { flex: 1 1 0; }
-	.thread-page-state { flex: 1 1 100%; font-size: 13.5px; }
+	.thread-page-now { flex: 1 1 100%; }
+	.thread-page-state { flex: 1 1 0; font-size: 13.5px; }
 	.thread-page-started { flex: 1 1 100%; margin: 0; font-size: 13.5px; }
 	.thread-page-tabs { display: flex; flex: none; gap: 4px; padding: 8px 14px; border-bottom: 1px solid var(--border); }
 	.thread-page-tabs button { flex: 1; min-height: 40px; border: 0; border-radius: 999px; background: none; color: var(--text-muted); font: inherit; font-size: 14.5px; font-weight: 560; }
@@ -309,9 +310,7 @@
 	.thread-page-body > * { flex: 1; }
 	.thread-page[data-tab="talk"] .thread-page-made, .thread-page[data-tab="made"] .thread-page-talk { display: none; }
 	.thread-page-more { order: 1; }
-	.thread-page-state { order: 2; }
-	.thread-page-state:has(+ .thread-page-pause) { flex: 1 1 0; }
-	.thread-page-pause { order: 3; }
+	.thread-page-now { order: 2; }
 	.thread-page-pause .btn { min-height: 36px; padding: 6px 13px; font-size: 14px; }
 	.thread-page-state > span { white-space: normal; }
 	.thread-page-line .thread-page-started { display: none; }
