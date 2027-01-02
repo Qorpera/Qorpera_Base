@@ -82,6 +82,7 @@ import {
 	type CloudCompanyFolderBytes,
 	CloudCompanyFolderClient,
 	type CloudCompanyFolderSignedHooks,
+	cloudCompanyFolderRelease,
 } from "./cloud-company-folder-client.ts";
 import { type CloudCompanyPathControl, CloudCompanyPathGateway } from "./cloud-company-path-gateway.ts";
 import {
@@ -119,6 +120,7 @@ import { CloudFolderSearch, cloudFolderSearchTool } from "./cloud-folder-search-
 import { CloudFolderSidebar } from "./cloud-folder-sidebar.ts";
 import { CloudFolderTodos } from "./cloud-folder-todos.ts";
 import { CloudFolderWorkers } from "./cloud-folder-workers.ts";
+import { releaseToolText } from "./cloud-folder-writer-shared.ts";
 import type { SentenceVerdict } from "./cloud-found-false.ts";
 import {
 	GEMINI_ACTION_REVIEW_MODEL,
@@ -3579,7 +3581,20 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		try {
 			const vision = await folder
 				.readText(CLOUD_AGENT_VISION_PATH, 16_384, signal)
-				.then((found) => found?.text.trim() || null)
+				.then(async (found) => {
+					const text = found?.text.trim();
+					if (!found || !text) return null;
+					return await releaseToolText({
+						folder,
+						runId: identity.runId,
+						callId: "vision",
+						namespace: "qorpera.thread-vision-release/v1",
+						rawOutput: text,
+						reads: [cloudCompanyFolderRelease(found.entry)],
+						signal,
+						mapError: false,
+					});
+				})
 				.catch(() => {
 					signal.throwIfAborted();
 					return null;

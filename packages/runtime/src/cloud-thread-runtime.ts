@@ -328,7 +328,8 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 			{ workerId: scope.workerId, sequence: scope.turn },
 			initial.home,
 		);
-		const { turn, memoryKey } = await codingTurnRead((checked) => calls.turn(checked), signal);
+		const { turn: given, memoryKey } = await codingTurnRead((checked) => calls.turn(checked), signal);
+		const turn: ThreadTurnRead = { ...given, vision: context.review?.vision ?? null };
 		context.observability?.telemetry.update({ runKind: "coding", harness: "claude-code", model: claude.model });
 
 		const submit = async (summary: string, checked: AbortSignal): Promise<void> => {

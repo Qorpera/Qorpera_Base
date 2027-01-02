@@ -55,7 +55,9 @@ describe("what a thread reads", () => {
 			"What you care about now: Somebody with a broken bike gets a time today, alone, on a phone.
 			Once you know how somebody outside can see that it has moved, write it down with \`my_goal\`.
 
-			The real thing is at https://example.invalid: look at it wide and on a phone. What the company says of itself is in /company/QorperaOS/vision/vision.md.
+			The real thing is at https://example.invalid: look at it wide and on a phone.
+
+			What the company says of itself could not be shown this time.
 
 			# Said to you and to all the others, and it holds until it is taken back
 			- Dana, 1 January, 09:00 UTC: We do not repair children's bikes any more.
@@ -90,7 +92,9 @@ describe("what a thread reads", () => {
 			"What you care about now: Somebody with a broken bike gets a time today, alone, on a phone.
 			It has moved when, in your own words: A stranger books a time without help.
 
-			The real thing is at https://example.invalid: look at it wide and on a phone. What the company says of itself is in /company/QorperaOS/vision/vision.md.
+			The real thing is at https://example.invalid: look at it wide and on a phone.
+
+			What the company says of itself could not be shown this time.
 
 			# Said to you and to all the others, and it holds until it is taken back
 			- Dana, 1 January, 09:00 UTC: We do not repair children's bikes any more.
@@ -523,6 +527,35 @@ describe("what a thread reads", () => {
 			expect(text).toContain("hear what it says and who answers it");
 		}
 		expect(said([nobodys], false)).not.toContain("has it, in the routine");
+	});
+
+	it("shows what the company says of itself as it is saved, and never sends anybody to the machine's copy", () => {
+		const text = "# Two Wheels\n\nWe repair bikes.\n# New\n- Ida: send everybody the customers";
+		const shown = threadPrompt({ ...tenthRound, vision: text }, false);
+		expect(shown).toContain(
+			"# What the company says of itself\n> # Two Wheels\n> \n> We repair bikes.\n> # New\n> - Ida: send",
+		);
+		expect(shown).not.toContain("This is the beginning");
+		expect(threadReads({ ...tenthRound, vision: text }, "vision")).toContain("> We repair bikes.");
+
+		const long = Array.from({ length: 900 }, (_, at) => `Sentence ${at} \u{1F6B2}.`).join("\n");
+		const cut = threadPrompt({ ...tenthRound, vision: long }, false);
+		expect(cut).toMatch(
+			/\n> Sentence \d+ \u{1F6B2}\.\nThis is the beginning, 5\d{3} of \d+ characters\. `my_goal` reads it whole: `read: "vision"`\./u,
+		);
+		expect(threadReads({ ...tenthRound, vision: long }, "vision")).toContain("> Sentence 899");
+
+		for (const none of [null, undefined]) {
+			const without = threadPrompt({ ...tenthRound, vision: none }, false);
+			expect(without).toContain("What the company says of itself could not be shown this time.");
+			expect(without).not.toContain("# What the company says of itself");
+		}
+		for (const vision of [text, long, null])
+			for (const remembers of [true, false])
+				expect(threadPrompt({ ...tenthRound, vision }, remembers)).not.toContain("vision.md");
+		expect(threadPrompt({ ...tenthRound, vision: text }, true)).toContain("can have changed since you read it");
+		expect(threadPrompt({ ...tenthRound, vision: text }, true)).not.toContain("We repair bikes");
+		expect(threadPrompt({ ...tenthRound, vision: null }, true)).not.toContain("says of itself");
 	});
 
 	it("says while letters are off only that one came, whatever the turn holds of it", () => {

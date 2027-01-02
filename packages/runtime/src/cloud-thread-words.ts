@@ -7,7 +7,6 @@ import type {
 	ThreadSentLetterState,
 	ThreadWord,
 } from "@qorpera/contracts";
-import { CLOUD_AGENT_VISION_PATH } from "./cloud-agent-head.ts";
 import type { ThreadTurnRead } from "./cloud-thread-calls.ts";
 
 const AGREEMENT_RULE =
@@ -207,6 +206,23 @@ const LETTERS_OFF_TAKEN_NOTE = `${ONLY_THAT_ONE_CAME} Each one goes to the routi
 
 const LETTERS_OFF_NOTE = `${ONLY_THAT_ONE_CAME} If one may matter here, use \`ask_member\` to hear what it says and who answers it.`;
 
+const VISION_TITLE = "What the company says of itself";
+const VISION_CHARS = 6_000;
+const NO_VISION = `${VISION_TITLE} could not be shown this time.`;
+const VISION_AGAIN = `${VISION_TITLE} can have changed since you read it. \`my_goal\` shows it as it is saved now: \`read: "vision"\`.`;
+
+function vision(turn: ThreadTurnRead): string[] {
+	const text = turn.vision;
+	if (!text) return [NO_VISION];
+	if (text.length <= VISION_CHARS) return [quoted(text)];
+	const most = text.slice(0, VISION_CHARS).replace(/[\uD800-\uDBFF]$/, "");
+	const beginning = most.slice(0, Math.max(most.lastIndexOf("\n"), most.lastIndexOf(" "), VISION_CHARS / 2)).trimEnd();
+	return [
+		quoted(beginning),
+		`This is the beginning, ${beginning.length} of ${text.length} characters. \`my_goal\` reads it whole: \`read: "vision"\`.`,
+	];
+}
+
 const READABLE = [
 	"new",
 	"words",
@@ -220,6 +236,7 @@ const READABLE = [
 	"others",
 	"to prove",
 	"company",
+	"vision",
 ] as const;
 type Readable = (typeof READABLE)[number];
 
@@ -251,6 +268,7 @@ const LEAVES_FIRST: Readonly<Record<Readable, number>> = {
 	wishes: 9,
 	agreements: 10,
 	new: 11,
+	vision: STAYS,
 };
 const NOTE_CHARS = 1_500;
 
@@ -413,7 +431,7 @@ export function threadPrompt(
 		const behind = turn.things.filter((thing) => !thing.path || thing.behindMain > 0 || thing.stillHolds);
 		const quiet = arrived.items.length === 0 && cut.length === 0;
 		return fitted([
-			stays([`What you care about: ${oneLine(turn.thread.goal)}`]),
+			stays([`What you care about: ${oneLine(turn.thread.goal)}`, ...(turn.vision ? [VISION_AGAIN] : [])]),
 			stays(standing(turn), STANDING_TITLE),
 			letterless,
 			stays(cut),
@@ -439,8 +457,9 @@ export function threadPrompt(
 					? `It has moved when, in your own words: ${oneLine(turn.thread.sign)}`
 					: "Once you know how somebody outside can see that it has moved, write it down with `my_goal`.",
 			].join("\n"),
-			`${open.length > 0 ? `The real thing is at ${open.join(" and ")}: look at it wide and on a phone.` : "Nothing of it is open to people outside yet."} What the company says of itself is in /company/${CLOUD_AGENT_VISION_PATH}.`,
+			`${open.length > 0 ? `The real thing is at ${open.join(" and ")}: look at it wide and on a phone.` : "Nothing of it is open to people outside yet."}`,
 		]),
+		stays(vision(turn), turn.vision ? VISION_TITLE : undefined),
 		stays(standing(turn), STANDING_TITLE),
 		letterless,
 		stays(cut),
@@ -499,6 +518,7 @@ export function threadReads(turn: ThreadTurnRead, asked: string): string {
 		others: others(turn),
 		"to prove": turn.toProve ? [quoted(turn.toProve)] : [],
 		company: turn.company ? [quoted(turn.company)] : [],
+		vision: [turn.vision ? quoted(turn.vision) : NO_VISION],
 	};
 	const name = READABLE.find((known) => known === wanted);
 	if (!name) throw new Error(`read is one of: ${READABLE.join(", ")}, or a wish by its number, such as "wish 12"`);
