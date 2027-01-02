@@ -1,7 +1,3 @@
--- A letter of a thread is often sent by somebody else: by the agent whose card held it, or by a member who corrected it. The
--- mail then names their run or nobody's, and only the review behind it knows whose letter it was. A thread that does not hear
--- of it writes to the same person again.
-
 do $$
 begin
 	if to_regprocedure('public.qorpera_letter_review(public.qorpera_company_mail_outbox)') is null then
