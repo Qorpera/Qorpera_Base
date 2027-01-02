@@ -1752,7 +1752,7 @@ export function createCreateSurfaceTool(port: Pick<CloudSurfaceToolsPort, "creat
 					type: "string",
 					maxLength: 256,
 					description:
-						"Studio folder root in Company Files. Omit for non-Identity Studio surfaces to default to an isolated surfaces/<slug> folder instead of colliding with top-level company folders (Identity uses identity/).",
+						"Studio folder root in Company Files. Omit for non-Identity Studio surfaces to default to an isolated surfaces/<slug> folder instead of colliding with top-level company folders (Identity uses identity/). Never a folder in QorperaOS/ or code/.",
 				},
 				previewMode: { type: "string", enum: [...SURFACE_PREVIEW_MODES] },
 				briefSummary: { type: "string", maxLength: 4000 },

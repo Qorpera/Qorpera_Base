@@ -743,9 +743,10 @@ The automatic review (2026-09-25 amendment) is unchanged:
   > summary, and a member, or an agent a member asks in a conversation, saves
   > it. Inside a repository under `code/` such a file is part of its code, and a
   > session changes it in its own copy; `company/desk` is the company's, and
-  > there the rule holds. A page that shows a folder gets such a file by a
-  > staged change, as its other files, which the platform saves. A new folder is
-  > saved as one, so one that holds such a file is refused whole.
+  > there the rule holds. A new folder is saved as one, so one that holds such a
+  > file is refused whole. A change the platform lands by itself, without a
+  > member's yes, follows the same rule: it is refused when it is staged. A
+  > page's folder is never in `QorperaOS/` or `code/`.
   >
   > Still written by coding sessions: `QorperaOS/surfaces/<name>/lessons.md`,
   > which later sessions on that page read; a file that a member's `CLAUDE.md`
