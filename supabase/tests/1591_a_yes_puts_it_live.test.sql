@@ -198,6 +198,87 @@ begin
 end $$;
 rollback to savepoint yl_two;
 
+create function pg_temp.yl_beside() returns text language sql as $$
+	select concat_ws(', ', case when (beyond ->> 'first')::boolean then 'never live' end, case when (beyond ->> 'fromGitHub')::boolean then 'GitHub' end, nullif(beyond ->> 'apps', '[]'), case when (beyond ->> 'other')::boolean then 'other' end, '.')
+	from (select pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_read_goes_live(%L)', pg_temp.cis('shop'))) -> 'beyond' as beyond) as told
+$$;
+create function pg_temp.yl_moves(p_kind text, p_before text, p_after text) returns void language sql as $$
+	select public.qorpera_code_change_append(repository.environment_id, repository.owner, repository.name, jsonb_build_object('kind', p_kind, 'state', 'landed', 'how', 'fast-forward', 'main_before', repeat(p_before, 40), 'main_after', repeat(p_after, 40), 'head_sha', repeat(p_after, 40), 'checks_state', 'not_run', 'title', 'Moved', 'files_changed', 1, 'paths', '[]'::jsonb))
+	from public.qorpera_code_repositories as repository join public.qorpera_surfaces as surface on surface.profile_id = repository.profile_id and lower(surface.repository_key) = lower(repository.owner || '/' || repository.name) where surface.id = pg_temp.cis('shop')::uuid
+$$;
+do $$
+declare v_b public.qorpera_thread_hand_ins := pg_temp.tr_hand_in('shop', 2); v_shop public.qorpera_surfaces; v_other uuid;
+begin
+	perform pg_temp.yl_is('14: a page that was never live goes live whole', pg_temp.yl_beside(), 'never live, .');
+	perform pg_temp.yl_is('14: it goes live', pg_temp.yl_says('shop'), 'ok');
+	perform pg_temp.tr_merged('landed', '1', 'a');
+	perform pg_temp.tr_published('a');
+	perform pg_temp.yl_is('14: nothing has come since', pg_temp.yl_beside(), '.');
+	update public.qorpera_code_repositories as repository set last_main = repeat('a', 40) from public.qorpera_surfaces as surface where surface.id = pg_temp.cis('shop')::uuid and surface.profile_id = repository.profile_id and lower(surface.repository_key) = lower(repository.owner || '/' || repository.name);
+	perform pg_temp.tr_yes(v_b);
+	perform pg_temp.tr_merged('landed', 'a', 'b');
+	perform pg_temp.yl_is('14: the record of main has that landing as well', (select string_agg(move.kind || ' ' || left(move.main_after, 1), ', ') from public.qorpera_code_changes as move where move.profile_id = pg_temp.clp_company()), 'found b');
+	perform pg_temp.yl_is('14: a change of its own is named by itself, and is nothing beside', pg_temp.yl_named() || ' ' || pg_temp.yl_beside(), 'Work 5 .');
+	begin
+		perform pg_temp.yl_moves('pull', 'b', 'c');
+		perform pg_temp.yl_is('14: what was pulled from GitHub', pg_temp.yl_beside(), 'GitHub, .');
+		perform pg_temp.yl_moves('push', 'c', 'd');
+		perform pg_temp.yl_is('14: and what somebody pushed', pg_temp.yl_beside(), 'GitHub, other, .');
+		update public.qorpera_surfaces set published_head_sha = repeat('c', 40), live_head_sha = repeat('d', 40) where id = pg_temp.cis('shop')::uuid;
+		perform pg_temp.yl_is('14: what is out is not said again', pg_temp.yl_beside(), 'other, .');
+		raise exception using errcode = 'YL001';
+	exception when sqlstate 'YL001' then null; end;
+	begin
+		select surface.* into v_shop from public.qorpera_surfaces as surface where surface.id = pg_temp.cis('shop')::uuid;
+		select surface.id into v_other from public.qorpera_surfaces as surface where surface.profile_id = v_shop.profile_id and surface.source_kind = 'code_repo' and surface.id <> v_shop.id limit 1;
+		update public.qorpera_surfaces set repository_key = v_shop.repository_key, title = 'The portal' where id = v_other;
+		perform pg_temp.yl_is('14: an app in the same code that changed nothing is not said', pg_temp.yl_beside(), '.');
+		perform pg_temp.yl_moves('found', 'b', 'c');
+		perform pg_temp.yl_is('14: a move nobody stands for', pg_temp.yl_beside(), 'other, .');
+		update public.qorpera_surface_changes set surface_id = v_other, landed_main_before = repeat('b', 40), landed_main_after = repeat('c', 40) where id = (pg_temp.tr_hand_in('shop')).change_id;
+		perform pg_temp.yl_is('14: and one that another app stands for', pg_temp.yl_beside(), '["The portal"], .');
+		raise exception using errcode = 'YL001';
+	exception when sqlstate 'YL001' then null; end;
+	update public.qorpera_surfaces set live_head_sha = repeat('e', 40) where id = pg_temp.cis('shop')::uuid;
+	perform pg_temp.yl_is('14: a main that is not where its own changes left it, though no record says why', pg_temp.yl_beside(), 'other, .');
+end $$;
+rollback to savepoint yl_two;
+
+create function pg_temp.yl_stands() returns text language sql as $$
+	select (pg_temp.tr_hand_in('shop')).state || ' ' || (pg_temp.tr_hand_in('shop', 2)).state || ' ' || surface.publish_status || ', jobs: '
+		|| coalesce((select string_agg(job.status || ' ' || left(coalesce(job.payload ->> 'pinnedHeadSha', '-'), 1), ', ' order by job.status desc) from public.qorpera_surface_jobs as job where job.surface_id = surface.id and job.kind = 'publish_surface' and job.status in ('queued', 'running')), 'none')
+	from public.qorpera_surfaces as surface where surface.id = pg_temp.cis('shop')::uuid
+$$;
+do $$
+declare v_case text; v_job jsonb; v_out text;
+begin
+	foreach v_case in array array['of a yes', 'of a press', 'that fails'] loop
+		begin
+			if v_case = 'of a press' then
+				perform pg_temp.tr_yes(pg_temp.tr_hand_in('shop'));
+				perform pg_temp.tr_merged('landed', '1', 'a');
+				perform pg_temp.tr_dana(format('select public.qorpera_publish_surface(%L)', pg_temp.cis('shop')));
+			else
+				perform pg_temp.yl_is('15: a yes', pg_temp.yl_says('shop'), 'ok');
+				perform pg_temp.tr_merged('landed', '1', 'a');
+			end if;
+			v_job := pg_temp.tr_job('publishes');
+			perform pg_temp.yl_is('15: a publish ' || v_case || ' is taken, with the head of then', v_job ->> 'liveHeadSha', repeat('a', 40));
+			perform pg_temp.yl_is('15: a second yes meanwhile', pg_temp.yl_says('shop', null, pg_temp.cis_dana(), null, 2), 'ok');
+			perform pg_temp.tr_merged('landed', 'a', 'b');
+			perform pg_temp.yl_is('15: gets a publish of its own behind it: ' || v_case, pg_temp.yl_stands(), 'landed landed publishing, jobs: running ' || case when v_case = 'of a press' then '-' else 'a' end || ', queued b');
+			perform pg_temp.yl_is('15: which waits for the first: ' || v_case, jsonb_array_length(pg_temp.cis_claim('code_repo') -> 'publishes')::text, '0');
+			perform public.qorpera_surface_complete_publish((v_job ->> 'jobId')::uuid, case when v_case = 'that fails' then 'failed' else 'published' end, case when v_case <> 'that fails' then repeat('a', 40) end, case when v_case = 'that fails' then 'No room.' end, (v_job ->> 'leaseToken')::uuid);
+			perform pg_temp.tr_committed();
+			perform pg_temp.yl_is('15: the second is not called live by the first: ' || v_case, pg_temp.yl_stands(), case when v_case = 'that fails' then 'landed' else 'live' end || ' landed publishing, jobs: queued b');
+			perform pg_temp.tr_published('b');
+			perform pg_temp.yl_is('15: but by its own: ' || v_case, pg_temp.yl_stands() || ', left: ' || pg_temp.yl_named(), 'live live idle, jobs: none, left: nothing');
+			raise exception using errcode = 'YL001';
+		exception when sqlstate 'YL001' then null; end;
+	end loop;
+end $$;
+rollback to savepoint yl_two;
+
 do $$
 declare v_job jsonb;
 begin

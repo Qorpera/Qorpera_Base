@@ -25,6 +25,30 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 $$;
 revoke all on function public.qorpera_surface_goes_along(uuid) from public, anon, authenticated, service_role;
 
+-- WHY: main is published whole, and some of it belongs to no change of this page. The record of main names every move, so what has come since the last publish can be said, though not asked about one by one.
+create function public.qorpera_surface_beyond(p_surface public.qorpera_surfaces)
+returns jsonb language sql stable security definer set search_path = '' as $$
+	with recursive own(before, after) as (
+		select change.landed_main_before, change.landed_main_after from public.qorpera_surface_changes as change where change.surface_id = p_surface.id and change.landed_main_after is not null
+		union select job.payload ->> 'undoneFrom', job.payload ->> 'undoneMain' from public.qorpera_surface_jobs as job where job.surface_id = p_surface.id and job.kind = 'undo_change' and job.payload ? 'undoneMain'
+	), back(sha) as (select p_surface.live_head_sha union select own.before from back join own on own.after = back.sha),
+	repo as (select repository.* from public.qorpera_code_repositories as repository where repository.profile_id = p_surface.profile_id and repository.archived_at is null and lower(repository.owner || '/' || repository.name) = lower(p_surface.repository_key) limit 1),
+	moved as (select move.kind, move.main_after from public.qorpera_code_changes as move join repo on repo.environment_id = move.environment_id and repo.owner = move.owner and repo.name = move.name
+		where move.main_after is distinct from move.main_before and move.main_after is not null and not exists (select 1 from own where own.after = move.main_after)
+			and move.n > coalesce((select max(known.n) from public.qorpera_code_changes as known where known.environment_id = repo.environment_id and known.owner = repo.owner and known.name = repo.name and known.main_after = p_surface.published_head_sha), 0)),
+	theirs as (select distinct other.id, other.title, change.landed_main_after as after from public.qorpera_surfaces as other join public.qorpera_surface_changes as change on change.surface_id = other.id
+		where other.profile_id = p_surface.profile_id and other.id <> p_surface.id and lower(other.repository_key) = lower(p_surface.repository_key) and change.landed_main_after in (select moved.main_after from moved)),
+	facts as (select p_surface.published_head_sha is null and not exists (select 1 from public.qorpera_company_sites as site where site.id = p_surface.site_id and (site.current_version_id is not null or site.live_deployment_id is not null)) as first,
+		exists (select 1 from moved where moved.kind = 'pull') as github,
+		(select coalesce(jsonb_agg(distinct public.qorpera_one_line(theirs.title, 200)), '[]') from theirs) as apps,
+		exists (select 1 from moved where moved.kind <> 'pull' and not exists (select 1 from theirs where theirs.after = moved.main_after)) as pushed,
+		p_surface.published_head_sha is not null and (not exists (select 1 from back where back.sha = p_surface.published_head_sha) or exists (select 1 from repo where repo.last_main is not null and not exists (select 1 from back where back.sha = repo.last_main))) as more)
+	select jsonb_build_object('first', facts.first, 'fromGitHub', not facts.first and facts.github, 'apps', case when facts.first then '[]' else facts.apps end,
+		'other', not facts.first and (facts.pushed or facts.more and not facts.github and facts.apps = '[]')) from facts
+$$;
+revoke all on function public.qorpera_surface_beyond(public.qorpera_surfaces) from public, anon, authenticated, service_role;
+comment on function public.qorpera_surface_beyond(public.qorpera_surfaces) is 'What goes live with this page beside its own changes: everything, where it was never live (first), and since the last publish what came from GitHub, from other apps in the same code, or from anywhere else.';
+
 create function public.qorpera_read_goes_live(p_surface_id uuid)
 returns jsonb language plpgsql stable security definer set search_path = '' as $$
 declare v_surface public.qorpera_surfaces%rowtype;
@@ -33,6 +57,7 @@ begin
 	if not found then raise exception 'There is no such page' using errcode = 'P0002'; end if;
 	perform public.qorpera_assert_surface_member(v_surface.profile_id, false);
 	return jsonb_build_object('schema', 'qorpera.goes-live/v1', 'surfaceId', v_surface.id, 'public', coalesce((select site.is_public from public.qorpera_company_sites as site where site.id = v_surface.site_id), false),
+		'beyond', public.qorpera_surface_beyond(v_surface),
 		'goes', (select coalesce(jsonb_agg(jsonb_build_object('changeId', goes.change_id, 'sessionId', goes.session_id, 'title', goes.title, 'headSha', goes.head_sha, 'landed', goes.landed, 'takenBack', goes.taken_back) order by goes.taken_back, goes.at nulls last, goes.change_id), '[]')
 			from public.qorpera_surface_goes(v_surface.id) as goes));
 end $$;

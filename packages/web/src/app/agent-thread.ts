@@ -114,6 +114,21 @@ function othersWords(goes: GoesLive["goes"]): string {
 		.join(" ");
 }
 
+function besideWords({ beyond: { first, fromGitHub, apps, other } }: GoesLive): string {
+	return [
+		first ? t("The page has not been live before, so all of it goes live.") : "",
+		fromGitHub ? t("The page also follows GitHub. What has come from there since last time goes live too.") : "",
+		apps.length
+			? t("It shares its code with {titles}. What has come from there since last time goes live too.", {
+					titles: listed(apps),
+				})
+			: "",
+		other ? t("Something else has come into the code since last time. It goes live too.") : "",
+	]
+		.filter(Boolean)
+		.join(" ");
+}
+
 function headsOf({ goes }: GoesLive): Readonly<Record<string, string | null>> {
 	return Object.fromEntries(goes.map(({ changeId, headSha }) => [changeId, headSha]));
 }
@@ -683,7 +698,7 @@ export class AgentThread implements ThreadSource {
 		const answered = handIn.state !== "waiting";
 		const picture = this.#picture(handIn);
 		const goes = facts.yesPutsLive ? this.#goes.get(handIn.thing.surfaceId)?.view : undefined;
-		const others = goes ? othersWords(goes.goes) : "";
+		const others = goes ? [othersWords(goes.goes), besideWords(goes)].filter(Boolean).join(" ") : "";
 		const along = goesLiveByYes ? [] : (this.#previewOf(handIn)?.along ?? []);
 		const { entries } = this.#room.state;
 		const asked = this.#notIn(handIn);
@@ -928,8 +943,9 @@ export class AgentThread implements ThreadSource {
 	}
 
 	#withOthers({ thing, changeId }: ThreadHandIn, { note }: { readonly note?: string }): { readonly note?: string } {
-		const others = (this.#goes.get(thing.surfaceId)?.view?.goes ?? []).filter((one) => one.changeId !== changeId);
-		const says = [note, othersWords(others)].filter(Boolean).join(" ");
+		const view = this.#goes.get(thing.surfaceId)?.view;
+		const others = view ? [othersWords(view.goes.filter((one) => one.changeId !== changeId)), besideWords(view)] : [];
+		const says = [note, ...others].filter(Boolean).join(" ");
 		return says ? { note: says } : {};
 	}
 
