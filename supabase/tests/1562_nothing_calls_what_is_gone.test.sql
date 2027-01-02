@@ -1,25 +1,26 @@
 begin;
 create temporary table accepted(caller text, name text, reason text not null check (reason <> ''), primary key (caller, name)) on commit drop;
+create temporary table named(caller text, name text) on commit drop;
+
+create function pg_temp.names_in(p_text text) returns setof text[] language sql immutable as $$
+	select regexp_matches(regexp_replace(regexp_replace(p_text, '(^|\s)--[^\n]*', ' ', 'g'), '(^|\s)/\*.*?\*/', ' ', 'g'), '\mpublic\.(qorpera_[a-z0-9_]+)', 'g')
+$$;
 
 create function pg_temp.gone() returns text language plpgsql as $$
-declare v_texts jsonb; v_gone text;
+declare v_missing text[];
 begin
-	select jsonb_agg(jsonb_build_array(proc.oid::regprocedure::text, proc.prosrc)) into v_texts
-	from pg_catalog.pg_proc as proc join pg_catalog.pg_namespace as schema on schema.oid = proc.pronamespace
+	truncate named;
+	insert into named select distinct proc.oid::regprocedure::text, said[1]
+	from pg_catalog.pg_proc as proc join pg_catalog.pg_namespace as schema on schema.oid = proc.pronamespace cross join lateral pg_temp.names_in(proc.prosrc) as said
 	where schema.nspname !~ '^pg_' and schema.nspname not in ('information_schema', 'extensions');
 	if to_regclass('cron.job') is not null then
-		execute $cron$select $1 || coalesce(jsonb_agg(jsonb_build_array('timed job ' || coalesce(jobname, jobid::text), command)), '[]') from cron.job$cron$ into v_texts using v_texts;
+		execute $cron$insert into named select distinct 'timed job ' || coalesce(jobname, jobid::text), said[1] from cron.job cross join lateral pg_temp.names_in(command) as said$cron$;
 	end if;
-	select string_agg(distinct format('%s names %s', named.caller, named.name), ', ' order by format('%s names %s', named.caller, named.name)) into v_gone
-	from (
-		select one ->> 0 as caller, said[1] as name from jsonb_array_elements(v_texts) as one
-			cross join lateral regexp_matches(regexp_replace(regexp_replace(one ->> 1, '(^|\s)--[^\n]*', ' ', 'g'), '(^|\s)/\*.*?\*/', ' ', 'g'), '\mpublic\.(qorpera_[a-z0-9_]+)', 'g') as said
-	) as named
-	where not exists (select 1 from pg_catalog.pg_proc where proname = named.name and pronamespace = 'public'::regnamespace)
-		and not exists (select 1 from pg_catalog.pg_class where relname = named.name and relnamespace = 'public'::regnamespace)
-		and not exists (select 1 from pg_catalog.pg_type where typname = named.name and typnamespace = 'public'::regnamespace)
-		and not exists (select 1 from accepted where accepted.caller = named.caller and accepted.name = named.name);
-	return v_gone;
+	v_missing := array(select name from named except select proname::text from pg_catalog.pg_proc where pronamespace = 'public'::regnamespace
+		except select relname::text from pg_catalog.pg_class where relnamespace = 'public'::regnamespace
+		except select typname::text from pg_catalog.pg_type where typnamespace = 'public'::regnamespace);
+	return (select string_agg(format('%s names %s', named.caller, named.name), ', ' order by format('%s names %s', named.caller, named.name)) from named
+		where named.name = any(v_missing) and not exists (select 1 from accepted where accepted.caller = named.caller and accepted.name = named.name));
 end $$;
 
 do $$
