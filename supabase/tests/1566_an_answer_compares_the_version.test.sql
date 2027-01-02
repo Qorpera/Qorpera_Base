@@ -17,10 +17,7 @@ begin
 	perform pg_temp.yc_writes(v_session, 'It costs 900.', v_offer);
 	foreach v_answer in array array[true, false] loop
 		perform pg_temp.yc_is('1: to a document that was written anew there is no answer from a page that shows the one before: ' || v_answer, pg_temp.av_says(v_session, v_saw, v_answer) || ', ' || pg_temp.yc_status(v_offer), pg_temp.av_changed() || ', staged, 0 on its way');
-		begin
-			perform pg_temp.yc_is('2: an older page names no version, and goes on as it did: ' || v_answer, pg_temp.av_says(v_session, pg_temp.av_commits(v_session), v_answer) || ', ' || pg_temp.yc_status(v_offer), case when v_answer then 'ok, merging, 1 on its way' else 'ok, discarded, 0 on its way' end);
-			raise exception 'undone' using errcode = 'YC000';
-		exception when sqlstate 'YC000' then null; end;
+		perform pg_temp.yc_is('2: nor from one that names its commit, which has stayed the same: ' || v_answer, pg_temp.av_says(v_session, pg_temp.av_commits(v_session), v_answer) || ', ' || pg_temp.yc_status(v_offer), pg_temp.av_changed() || ', staged, 0 on its way');
 		begin
 			perform pg_temp.yc_is('3: looked at again, the answer counts: ' || v_answer, pg_temp.av_says(v_session, pg_temp.yc_sees(v_session), v_answer) || ', ' || pg_temp.yc_status(v_offer), case when v_answer then 'ok, merging, 1 on its way' else 'ok, discarded, 0 on its way' end);
 			raise exception 'undone' using errcode = 'YC000';
@@ -38,6 +35,10 @@ begin
 	perform pg_temp.yc_is('5: for work with commits both are the same', pg_temp.yc_sees(v_session)::text, pg_temp.av_commits(v_session)::text);
 	v_saw := pg_temp.yc_sees(v_session);
 	perform pg_temp.yc_makes(v_session, '4', '2', p_change => v_two);
+	begin
+		perform pg_temp.yc_is('5: so a page that names commits goes on', pg_temp.av_says(v_session, pg_temp.av_commits(v_session)) || ', ' || pg_temp.yc_status(v_one, v_two), 'ok, merging merging, 1 on its way');
+		raise exception 'undone' using errcode = 'YC000';
+	exception when sqlstate 'YC000' then null; end;
 	perform pg_temp.yc_is('5: and an older one is refused as before', pg_temp.av_says(v_session, v_saw), pg_temp.av_changed());
 	perform pg_temp.yc_is('5: and the one that is there goes', pg_temp.av_says(v_session, pg_temp.yc_sees(v_session)) || ', ' || pg_temp.yc_status(v_one, v_two), 'ok, merging merging, 1 on its way');
 	perform pg_temp.yc_is('6: what is on its way in has had its answer', pg_temp.av_says(v_session, pg_temp.av_commits(v_session)) || ', ' || pg_temp.av_says(v_session, '{}') || ', ' || pg_temp.av_says(v_session, null), pg_temp.av_changed() || ', ' || pg_temp.av_changed() || ', ' || pg_temp.av_changed());
