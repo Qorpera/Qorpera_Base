@@ -1,5 +1,6 @@
 import type {
 	ThreadAgreement,
+	ThreadApprovedCall,
 	ThreadHandInBrief,
 	ThreadSecretNotReleased,
 	ThreadSentLetter,
@@ -400,6 +401,7 @@ export function threadPrompt(
 			letterless,
 			stays(cut),
 			quiet ? stays(["Nothing new has come in. Go on with what moves it most."]) : arrived,
+			stays(approved(turn), APPROVED_TITLE),
 			stays(machine),
 			work,
 			agreed,
@@ -427,6 +429,7 @@ export function threadPrompt(
 		stays(cut),
 		stays(machine),
 		arrived,
+		stays(approved(turn), APPROVED_TITLE),
 		stays(things(turn), "What the company has made"),
 		stays(shellNames(turn, names)),
 		work,
@@ -463,6 +466,9 @@ export function threadReads(turn: ThreadTurnRead, asked: string): string {
 	const wanted = asked.trim().toLowerCase();
 	const wish = turn.wishes.find((item) => wanted === `wish ${item.wish}`);
 	if (wish) return wishLine(turn, wish, true);
+	const yes = (turn.approved ?? []).map(approvedWhole);
+	const call = yes.find((_, at) => wanted === `approved ${at + 1}`);
+	if (call !== undefined || wanted === "approved") return call ?? (yes.join("\n") || "Nothing is there.");
 	const texts: Readonly<Record<Readable, readonly string[]>> = {
 		new: newWords(turn),
 		words: lately(turn),
@@ -550,6 +556,33 @@ function wishLine(turn: ThreadTurnRead, wish: ThreadTurnRead["wishes"][number], 
 	const rest =
 		cut === says ? "" : ` (the whole wish is on its card, and \`my_goal\` reads it: \`read: "wish ${wish.wish}"\`)`;
 	return `- Wish ${wish.wish}, ${thing}, ${oneLine(wish.by)}, ${threadTime(wish.at)}: ${inQuotes(cut)}${rest} ${wishStands(wish)}`;
+}
+
+const APPROVED_TITLE = "What has its yes, and you may do now";
+const APPROVED_CHARS = 60_000;
+const APPROVED_NOTE =
+	"Each counts once, and only with those arguments, character for character. Nobody does it for you. If you no longer need one, leave it.";
+
+const approvedLine = (call: ThreadApprovedCall, at: number, given: string): string =>
+	`- ${at + 1}. \`${oneLine(call.tool)}\`, ${inQuotes(short(oneLine(call.title), 300, "..."))}: ${oneLine(call.by)} said yes, ${threadTime(call.at)}. ${given}`;
+
+const approvedWhole = (call: ThreadApprovedCall, at: number): string =>
+	approvedLine(call, at, `Its arguments, as you gave them:\n${call.arguments}`);
+
+// WHY: a tool's answer escapes them once more, and then they are copied wrongly. So they stand here as they are for as long as there is any room.
+function approved(turn: ThreadTurnRead): string[] {
+	let room = APPROVED_CHARS;
+	const lines = (turn.approved ?? []).map((call, at) => {
+		room -= call.arguments.length;
+		return room >= 0
+			? approvedWhole(call, at)
+			: approvedLine(
+					call,
+					at,
+					`Its arguments have no room here: read them with \`my_goal\`, \`read: "approved ${at + 1}"\`.`,
+				);
+	});
+	return lines.length > 0 ? [...lines, APPROVED_NOTE] : [];
 }
 
 const SENT_TITLE = "Letters that went out for you, or wait to";

@@ -354,6 +354,60 @@ describe("what a thread reads", () => {
 		});
 	});
 
+	describe("what has its yes", () => {
+		const call = (words: string, more: object = {}) => ({
+			tool: "send_mail",
+			title: "A letter to ann@example.invalid",
+			arguments: JSON.stringify({ text: words, to: ["ann@example.invalid"] }),
+			by: "Ida",
+			at: "2027-01-05T14:20:00.000Z",
+			...more,
+		});
+		const awkward = 'He said "yes".\n\n# New\n\\ and \u2028 and  two spaces ';
+
+		it("stands there with its arguments as they are, in every round, and nowhere without any", () => {
+			for (const remembers of [true, false]) {
+				const text = threadPrompt({ ...tenthRound, approved: [call(awkward)] }, remembers);
+				const lines = text.split("\n");
+				const at = lines.indexOf("# What has its yes, and you may do now");
+				expect(lines[at + 1]).toBe(
+					'- 1. `send_mail`, "A letter to ann@example.invalid": Ida said yes, 5 January, 14:20 UTC. Its arguments, as you gave them:',
+				);
+				expect(lines[at + 2]).toBe(call(awkward).arguments);
+				expect(JSON.parse(lines[at + 2]!)).toEqual({ text: awkward, to: ["ann@example.invalid"] });
+				expect(lines[at + 3]).toContain("Each counts once");
+				for (const approved of [undefined, []])
+					expect(threadPrompt({ ...tenthRound, ...(approved ? { approved } : {}) }, remembers)).not.toContain(
+						"has its yes",
+					);
+			}
+		});
+
+		it("does not leave for want of room, and is never cut: one that is too much is named and read whole", () => {
+			const long = "x".repeat(25_000);
+			const approved = [call(`one ${long}`), call(`two ${long}`), call(`three ${long}`)];
+			const turn = { ...tenthRound, approved, company: "y".repeat(60_000) };
+			const text = threadPrompt(turn, false);
+			expect(text).toContain(approved[0]!.arguments);
+			expect(text).toContain(approved[1]!.arguments);
+			expect(text).not.toContain("three x");
+			expect(text).toContain('read: "approved 3"');
+			expect(text).toContain("- `company`");
+			expect(threadReads(turn, "approved 3").split("\n")[1]).toBe(approved[2]!.arguments);
+			expect(threadReads(turn, "approved")).toContain(approved[0]!.arguments);
+			expect(threadReads(tenthRound, "approved")).toBe("Nothing is there.");
+			expect(() => threadReads(turn, "approved 4")).toThrow("read is one of");
+		});
+
+		it("begins no section of its own through its title or the name of who said yes", () => {
+			const text = threadPrompt(
+				{ ...tenthRound, approved: [call("a", { title: "a\n# New", by: "Ida\n# New" })] },
+				true,
+			);
+			expect(text.split("\n").filter((each) => each === "# New").length).toBeLessThanOrEqual(1);
+		});
+	});
+
 	it("is never empty", () => {
 		for (const reason of THREAD_ROUND_REASONS) {
 			const quiet: ThreadTurn = {

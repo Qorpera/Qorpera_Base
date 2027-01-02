@@ -230,6 +230,24 @@ export function parseThreadTurn(
 			};
 		}),
 		toProve: maybe(turn.toProve, "turn.toProve"),
+		...(turn.approved === undefined
+			? {}
+			: {
+					approved: list(turn.approved, "turn.approved", 50).map((item, at) => {
+						const label = `turn.approved[${at}]`;
+						const call = parseRecord(item, label);
+						const given = text(call.arguments, `${label}.arguments`, 65_536);
+						// WHY: these words are repeated character for character, so nothing here may trim or join them.
+						if (/[\r\n]/.test(given)) throw new WireValueError(`${label}.arguments`);
+						return {
+							tool: text(call.tool, `${label}.tool`, 200),
+							title: text(call.title, `${label}.title`, 2_000),
+							arguments: given,
+							by: text(call.by, `${label}.by`, 200),
+							at: text(call.at, `${label}.at`, 64),
+						};
+					}),
+				}),
 		sentLetters: list(turn.sentLetters, "turn.sentLetters", 50).map((item, at) => {
 			const label = `turn.sentLetters[${at}]`;
 			const letter = parseRecord(item, label);
