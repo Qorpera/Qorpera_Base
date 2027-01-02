@@ -629,6 +629,7 @@ export class SurfaceSitePanel {
 			workspace?.previewState.primary.status,
 			workspace?.previewState.primary.kept?.leftOut ?? null,
 			workspace?.reconciliations?.map(({ id, status }) => [id, status]) ?? null,
+			store.toCombine(surface.id) ?? null,
 			store.canStartSessions(surface),
 			state.layerPublish[surface.id] ?? null,
 			store.hasPendingWebsiteChanges(surface)
@@ -957,11 +958,17 @@ export class SurfaceSitePanel {
 		const ready = store.layers(surface.id).filter((layer) => layer.ready);
 		if (!ready.length) return null;
 		const building = store.isShownBeingBuilt(surface.id);
-		const says = !ready.some(({ on }) => on)
+		const shown = ready.filter(({ on }) => on).length;
+		const working = store.workspace(surface.id)?.previewState.primary.status === "reconciling";
+		const says = !shown
 			? t("Switch a change on to see it.")
-			: building
-				? t("Being built, it takes a few minutes. Until then you see the page as it is now.")
-				: "";
+			: !building
+				? ""
+				: !working
+					? t("Being built, it takes a few minutes. Until then you see the page as it is now.")
+					: shown > 1
+						? t("An agent is combining them. Until then you see the page as it is now.")
+						: t("An agent is fitting it to the app as it is now. Until then you see the page as it is now.");
 		return h(
 			"p",
 			{ class: "surface-site-waits", role: "status" },
@@ -1196,8 +1203,8 @@ export class SurfaceSitePanel {
 		if (issue === "failed") {
 			const primary = store.workspace(surface.id)?.previewState.primary;
 			const leftOut = leftOutLine(primary?.kept?.leftOut);
-			const combinable =
-				leftOut && primary && store.reconciliationFor(surface.id, primary.toggledChangeIds)?.status === "failed";
+			const held = store.toCombine(surface.id);
+			if (held) return this.#combineView(surface, held, leftOut, review);
 			return h(
 				"div",
 				{ class: "surface-site-publish-idle" },
@@ -1210,7 +1217,7 @@ export class SurfaceSitePanel {
 						"data-key": "retry-preview",
 						onClick: () => void store.retryPreview(surface.id),
 					},
-					combinable ? t("Combine them") : t("Retry preview"),
+					t("Retry preview"),
 				),
 				h(
 					"span",
@@ -1335,7 +1342,7 @@ export class SurfaceSitePanel {
 			...landed,
 		];
 		const count = going.reduce((sum, { changes }) => sum + changes.length, landed.length + unnamed);
-		if (count < 2 || store.state.mode === "live") return { count, says: "" };
+		if (count < 2 || store.state.mode === "live" || store.isShownBeingBuilt(surface.id)) return { count, says: "" };
 		const named = unnamed ? [...titles, t("{count} more", { count: unnamed })] : titles;
 		return {
 			count,
@@ -1344,6 +1351,38 @@ export class SurfaceSitePanel {
 				titles: new Intl.ListFormat(presentationLocale(), { type: "conjunction" }).format(named),
 			}),
 		};
+	}
+
+	#combineView(
+		surface: SurfaceSummary,
+		{ tried, asking }: NonNullable<ReturnType<SurfacesStore["toCombine"]>>,
+		leftOut: string | undefined,
+		review: HTMLElement | null,
+	): HTMLElement {
+		const store = this.#host.store;
+		return h(
+			"div",
+			{ class: "surface-site-publish-idle" },
+			review,
+			h(
+				"span",
+				{ class: "surface-site-note", role: "status" },
+				tried
+					? t("An agent tried to combine them and could not. Switch one of them off, or have it try again.")
+					: `${leftOut ?? t("These changes can't be combined as they are.")} ${t("Switch one of them off, or have an agent combine them. It starts only when you press.")}`,
+			),
+			h(
+				"button",
+				{
+					type: "button",
+					class: "surface-site-publish",
+					"data-key": "combine",
+					disabled: asking || !store.canStartSessions(surface) || this.#host.canWrite?.() === false,
+					onClick: () => void store.combine(surface.id),
+				},
+				asking ? t("Starting…") : t("Combine them"),
+			),
+		);
 	}
 
 	#buildsOn(surface: SurfaceSummary): string {

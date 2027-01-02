@@ -9,6 +9,7 @@ import {
 import { h } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
 import { leftOutLine } from "../surface-clashes.ts";
+import { changesOverlap } from "../surface-claude.ts";
 import { SITE_DOOR_PASS, SITE_DOOR_READY, SITE_DOOR_SHOWN, SITE_DOOR_URL } from "./site-view.ts";
 
 export const IDENTITY_TOKENS_CSS_MESSAGE = "qorpera:identity-tokens-css";
@@ -181,7 +182,9 @@ function previewFailureText(detail: string | null | undefined): string {
 		case "PREVIEW_BUILD_TOO_LARGE":
 			return t("The built preview does not fit within the limits of a site.");
 		default:
-			return t("The preview could not be built.");
+			return changesOverlap(detail)
+				? t("These changes can't be combined as they are.")
+				: t("The preview could not be built.");
 	}
 }
 

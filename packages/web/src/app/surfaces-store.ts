@@ -62,9 +62,11 @@ import { Store } from "./state.ts";
 import {
 	automationClosedByClaude,
 	automationOffForKey,
+	changesOverlap,
 	chatGptCannotStart,
 	claudeCannotStart,
 	closedByClaude,
+	repairReason,
 } from "./surface-claude.ts";
 import {
 	isAppWorkbenchSurface,
@@ -6552,6 +6554,7 @@ export class SurfacesStore {
 				const nextReconciliations = [record, ...prior.filter((item) => item.id !== record.id)];
 				const flipPreview =
 					retry &&
+					record.status !== "failed" &&
 					current.surface.sourceKind === "code_repo" &&
 					(current.previewState.primary.status === "failed" ||
 						current.previewState.primary.status === "conflicted");
@@ -6588,6 +6591,34 @@ export class SurfacesStore {
 		}
 	}
 
+	#sessionsOf(workspace: SurfaceWorkspace, changeIds: readonly string[]): SurfaceSession[] {
+		return workspace.activeSessions.filter((session) =>
+			session.changes.some((change) => changeIds.includes(change.id)),
+		);
+	}
+
+	toCombine(
+		surfaceId: string,
+	): { readonly changeIds: readonly string[]; readonly tried: boolean; readonly asking: boolean } | undefined {
+		const workspace = this.workspace(surfaceId);
+		const primary = workspace?.previewState.primary;
+		if (!workspace || primary?.status !== "failed" || !this.canEnsureReconciliation(surfaceId)) return undefined;
+		const changeIds = primary.toggledChangeIds;
+		const held = findMatchingStudioReconciliation(workspace.reconciliations, changeIds);
+		if (held ? held.status !== "failed" : !changesOverlap(primary.errorDetail)) return undefined;
+		if (this.#sessionsOf(workspace, changeIds).length < 2) return undefined;
+		return {
+			changeIds,
+			tried: Boolean(held) && repairReason(held?.errorDetail) === undefined,
+			asking: this.reconciliationRequestState(surfaceId, changeIds) === "pending",
+		};
+	}
+
+	async combine(surfaceId: string): Promise<void> {
+		const held = this.toCombine(surfaceId);
+		if (held && !held.asking) await this.ensureReconciliation(surfaceId, held.changeIds, [], true);
+	}
+
 	async retryPreview(surfaceId: string, options: { keepExplicitCombine?: boolean } = {}): Promise<void> {
 		const workspace = this.workspace(surfaceId);
 		const primary = workspace?.previewState.primary;
@@ -6596,6 +6627,7 @@ export class SurfacesStore {
 			primary &&
 			primary.status === "failed" &&
 			primary.toggledChangeIds.length > 0 &&
+			this.#sessionsOf(workspace, primary.toggledChangeIds).length < 2 &&
 			findMatchingStudioReconciliation(workspace.reconciliations, primary.toggledChangeIds)?.status === "failed" &&
 			this.#options.client?.ensureSurfaceReconciliation
 		) {

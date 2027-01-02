@@ -1512,4 +1512,14 @@ export const SURFACES: Record<string, string> = {
 	"Another agent looked and did not see the same: {words}": "En anden agent så efter og så ikke det samme: {words}",
 	"What another agent saw: {words}": "Det så en anden agent: {words}",
 	"Another agent looked and did not see the same.": "En anden agent så efter og så ikke det samme.",
+	"These changes can't be combined as they are.": "De her ændringer kan ikke kombineres, som de er.",
+	"Switch one of them off, or have an agent combine them. It starts only when you press.":
+		"Slå en af dem fra, eller få en agent til at kombinere dem. Det går først i gang, når du trykker.",
+	"An agent tried to combine them and could not. Switch one of them off, or have it try again.":
+		"En agent prøvede at kombinere dem og kunne ikke. Slå en af dem fra, eller få den til at prøve igen.",
+	"An agent is combining them. Until then you see the page as it is now.":
+		"En agent er ved at kombinere dem. Indtil da ser du siden, som den er nu.",
+	"An agent is fitting it to the app as it is now. Until then you see the page as it is now.":
+		"En agent er ved at tilpasse den til appen, som den er nu. Indtil da ser du siden, som den er nu.",
+	"These changes overlap. Combine them to go on.": "De her ændringer overlapper. Kombinér dem for at komme videre.",
 };
