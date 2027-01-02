@@ -32,6 +32,9 @@ declare v constant uuid := pg_temp.cis('built')::uuid;
 begin
 	perform pg_temp.ff_builds(v, '2', pg_temp.ff_false(true));
 	perform pg_temp.base_assert((pg_temp.ff_finding(v)).id is not null and pg_temp.gu_reads(v) = 'null', '5: where something else of it does hold, nothing is said');
+	perform pg_temp.gu_looked(v, true, 'Six of 20.');
+	perform pg_temp.ff_again(v);
+	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_to_prove_hand_ins where session_id = v) and pg_temp.gu_reads(v) = 'null', '5: nor when Qorpera sends it back later, for the sentence it dropped is not what it works on');
 end $$;
 rollback to savepoint gu_known;
 
