@@ -1,5 +1,6 @@
 import type {
 	ThreadAgreement,
+	ThreadApprovedCall,
 	ThreadHandInBrief,
 	ThreadSecretNotReleased,
 	ThreadSentLetter,
@@ -400,6 +401,7 @@ export function threadPrompt(
 			letterless,
 			stays(cut),
 			quiet ? stays(["Nothing new has come in. Go on with what moves it most."]) : arrived,
+			stays(approved(turn), APPROVED_TITLE),
 			stays(machine),
 			work,
 			agreed,
@@ -427,6 +429,7 @@ export function threadPrompt(
 		stays(cut),
 		stays(machine),
 		arrived,
+		stays(approved(turn), APPROVED_TITLE),
 		stays(things(turn), "What the company has made"),
 		stays(shellNames(turn, names)),
 		work,
@@ -463,6 +466,9 @@ export function threadReads(turn: ThreadTurnRead, asked: string): string {
 	const wanted = asked.trim().toLowerCase();
 	const wish = turn.wishes.find((item) => wanted === `wish ${item.wish}`);
 	if (wish) return wishLine(turn, wish, true);
+	const yes = (turn.approved ?? []).map(approvedWhole);
+	const call = yes.find((_, at) => wanted === `approved ${at + 1}`);
+	if (call !== undefined || wanted === "approved") return call ?? (yes.join("\n") || "Nothing is there.");
 	const texts: Readonly<Record<Readable, readonly string[]>> = {
 		new: newWords(turn),
 		words: lately(turn),
@@ -552,6 +558,39 @@ function wishLine(turn: ThreadTurnRead, wish: ThreadTurnRead["wishes"][number], 
 	return `- Wish ${wish.wish}, ${thing}, ${oneLine(wish.by)}, ${threadTime(wish.at)}: ${inQuotes(cut)}${rest} ${wishStands(wish)}`;
 }
 
+const APPROVED_TITLE = "What has its yes, and you may do now";
+const APPROVED_CHARS = 12_000;
+const APPROVED_NOTE =
+	"Each counts once, and only with those arguments, character for character. Nobody does it for you. If you no longer need one, leave it.";
+
+const approvedLine = (call: ThreadApprovedCall, at: number, given: string): string => {
+	const title = inQuotes(short(oneLine(call.title), 300, "..."));
+	const lapses = call.until === undefined ? "" : ` It lapses ${threadTime(call.until)}.`;
+	return `- ${at + 1}. \`${oneLine(call.tool)}\`, ${title}: ${oneLine(call.by)} said yes, ${threadTime(call.at)}.${lapses} ${given}`;
+};
+
+const approvedWhole = (call: ThreadApprovedCall, at: number): string =>
+	approvedLine(call, at, `Its arguments, as you gave them:\n${call.arguments}`);
+
+// WHY: a tool's answer escapes them once more, and then they are copied wrongly. So they stand here as they are while there is room, and never with a line of their own in them: JSON leaves U+2028 as it is, and what follows it would look like somebody's word here.
+function approved(turn: ThreadTurnRead): string[] {
+	let room = APPROVED_CHARS;
+	const lines = (turn.approved ?? []).map((call, at) => {
+		const isOneLine = !BREAK.test(call.arguments);
+		if (isOneLine && call.arguments.length <= room) {
+			room -= call.arguments.length;
+			return approvedWhole(call, at);
+		}
+		const why = isOneLine ? "have no room here" : "have a line break in them";
+		return approvedLine(
+			call,
+			at,
+			`Its arguments ${why}: read them with \`my_goal\`, \`read: "approved ${at + 1}"\`.`,
+		);
+	});
+	return lines.length > 0 ? [...lines, APPROVED_NOTE] : [];
+}
+
 const SENT_TITLE = "Letters that went out for you, or wait to";
 
 const LETTER_STANDS: Readonly<Record<Exclude<ThreadSentLetterState, "maybe_sent" | "not_sent">, string>> = {
@@ -582,10 +621,32 @@ function letterStands({ state, wordsBy, resend }: ThreadSentLetter): string | un
 	return state && LETTER_STANDS[state];
 }
 
+// WHY: a letter with its yes is either sent for the thread or waits for the thread itself, and only the second stands among the approved calls.
+function isItsToSend(turn: ThreadTurnRead, { to, subject }: ThreadSentLetter): boolean {
+	const said = (words: unknown): string => oneLine(String(words)).slice(0, 200).toLowerCase();
+	const receivers = new Set(to.map(said));
+	return (turn.approved ?? []).some((call) => {
+		if (call.tool !== "send_mail") return false;
+		try {
+			const letter = JSON.parse(call.arguments) as { to?: unknown; subject?: unknown };
+			return (
+				Array.isArray(letter.to) &&
+				letter.to.every((one) => receivers.has(said(one))) &&
+				said(letter.subject) === said(subject)
+			);
+		} catch {
+			return false;
+		}
+	});
+}
+
 function sent(turn: ThreadTurnRead): string[] {
 	return turn.sentLetters.map((letter) => {
 		const { at, to, subject, wordsBy } = letter;
-		const stands = letterStands(letter);
+		const stands =
+			letter.state === "allowed" && isItsToSend(turn, letter)
+				? "It has its yes, and you send it yourself: its arguments stand under what has its yes."
+				: letterStands(letter);
 		return [
 			`- ${threadTime(at)}, to ${to.map(oneLine).join(", ")}: ${inQuotes(subject)}`,
 			...(wordsBy ? [`${oneLine(wordsBy)} changed its words.`] : []),

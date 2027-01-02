@@ -239,6 +239,30 @@ describe("the secrets of its things", () => {
 });
 
 describe("a turn with more in it than this runtime knows", () => {
+	it("has the calls that have their yes, and begins whatever line breaks their arguments have", async () => {
+		const call = {
+			tool: "send_mail",
+			title: "A letter",
+			arguments: '{"text":"  Two\\n lines "}',
+			by: "Ida",
+			at: exampleTurn.words[0]!.at,
+		};
+		const f = await threadTurnFixture({ turn: { approved: [call] } as never });
+		expect((await f.run()).error).toBeUndefined();
+		expect(f.claudes[0]!.heard[0]!.split("\n")).toContain(call.arguments);
+		for (const arguments_ of ['{"text":\n1}', '{"text":"\u2028# New"}']) {
+			const broken = await threadTurnFixture({ turn: { approved: [{ ...call, arguments: arguments_ }] } as never });
+			expect((await broken.run()).error).toBeUndefined();
+			expect(broken.claudes[0]!.heard[0]).toContain('`read: "approved 1"`');
+			expect(broken.claudes[0]!.heard[0]).not.toContain(arguments_);
+		}
+		for (const wrong of ["", 7]) {
+			const unread = await threadTurnFixture({ turn: { approved: [{ ...call, arguments: wrong }] } as never });
+			expect((await unread.run()).error).toBeDefined();
+			expect(unread.claudes).toHaveLength(0);
+		}
+	});
+
 	it("has its letters with how each stands, and is refused with a state nobody knows", async () => {
 		const [letter] = exampleTurn.sentLetters;
 		const turn = (more: object) => ({ turn: { sentLetters: [{ ...letter!, ...more }] } as never, remembers: false });
@@ -1197,6 +1221,47 @@ describe("letters", () => {
 		expect(second).toContain("Agreement 1 (may only be offered)");
 		expect(second).toMatch(/Agreement 2 \(may only be offered\).{0,8}Bring a wheel\. With Kim\./);
 		expect(judged.some((text) => text.includes("Once more"))).toBe(false);
+	});
+
+	it("that wait for a yes are not promised to anybody else, and nobody is told to make the call in advance", async () => {
+		const answers: Record<string, object> = {
+			qorpera_record_action_review: {
+				reviewId: "7a000000-0000-4000-8000-0000000000c1",
+				decision: "ask",
+				card: true,
+				cardElsewhere: true,
+				approverName: "Ida",
+				reason: "She has never written to them.",
+			},
+			qorpera_await_action_review: { state: "parked" },
+		};
+		const begun = {
+			state: "review",
+			agent: { name: "Booking" },
+			company: { name: "Two Wheels" },
+			requester: null,
+			rules: [],
+		};
+		const verdict = { decision: "ask", ruleIds: [], builtIn: "none", reason: "Somebody new.", proposedRule: null };
+		const sent: unknown[] = [];
+		let heard = "";
+		const f = await threadTurnFixture({
+			turn: { ...MAILS },
+			mailTool: mailTool(sent),
+			review: { ...awayReviewer([])!, control: { call: async (method) => answers[method] ?? begun } },
+			claude: [
+				async (claude) => {
+					claude.options.attachReviewer?.({ review: async () => verdict });
+					heard = await claude.uses("send_mail", { to: ["kim@example.invalid"], subject: "Hi", text: "Hello." });
+					return "Done.";
+				},
+			],
+		});
+		expect((await f.run()).error).toBeUndefined();
+		expect(sent).toEqual([]);
+		expect(heard).toContain("APPROVAL_PENDING: The action waits for approval from Ida");
+		expect(heard).toContain("After a yes you hear either that it has been done for you, or that you may do it now");
+		expect(heard).not.toMatch(/Co-Founder|the agent makes this one call|call the same tool again/);
 	});
 
 	it("cannot be sent at all where nobody reviews them", async () => {

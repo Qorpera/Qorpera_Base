@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- `approved` on `ThreadTurn` (`ThreadApprovedCall`, `threads.ts`): the calls of a thread that have a member's yes and have not been made yet, each with its arguments as they were reviewed.
 - `state` and `wordsBy` on `ThreadSentLetter` (`threads.ts`, `THREAD_SENT_LETTER_STATES`): how each letter of a thread stands, and which member changed its words before it went out. `resend` says of one that failed or may have whether a member still has it in hand.
 - `previewWithoutDatabase` on `ThreadHandInBrief` (`threads.ts`): the linked company database the preview of an open hand-in does not read, because nobody has named it for agents.
 - `previewWithout` on `ThreadHandInBrief` (`threads.ts`): the names of the secrets the preview of an open hand-in runs without. It says nothing about the thread's shell, which is `notReleased`.

@@ -455,6 +455,15 @@ export interface ThreadLetter {
 export const THREAD_SENT_LETTER_STATES = ["waits", "allowed", "on_its_way", "sent", "maybe_sent", "not_sent"] as const;
 export type ThreadSentLetterState = (typeof THREAD_SENT_LETTER_STATES)[number];
 
+export interface ThreadApprovedCall {
+	readonly tool: string;
+	readonly title: string;
+	readonly arguments: string;
+	readonly by: string;
+	readonly at: string;
+	readonly until?: string;
+}
+
 export const THREAD_LETTER_RESENDS = ["waits", "left"] as const;
 export type ThreadLetterResend = (typeof THREAD_LETTER_RESENDS)[number];
 
@@ -504,6 +513,7 @@ export interface ThreadTurn {
 	readonly toProve: string | null;
 	readonly letters: readonly ThreadLetter[];
 	readonly sentLetters: readonly ThreadSentLetter[];
+	readonly approved?: readonly ThreadApprovedCall[];
 	readonly mailboxes: readonly string[];
 	readonly wishes: readonly (ThreadWish & { readonly thing: string })[];
 	readonly wishesBehind: readonly { readonly thing: string; readonly more: number }[];

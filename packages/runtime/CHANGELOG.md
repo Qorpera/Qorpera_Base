@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+- The briefs of a stranger who tries something, or looks at what somebody found, keep the words of others on one line also behind U+0085, U+2028 and U+2029 (`quotedOnOneLine`; `cloud-found-false.ts`, `cloud-to-prove.ts`).
+- A thread reads which of its calls have a member's yes, with the exact arguments (`approved`; `cloud-thread-words.ts`), and hears when it asks that the answer comes back to it.
 - A thread reads how each of its letters stands (`cloud-thread-words.ts`): waiting for a yes, allowed, on its way, out, perhaps out, or not out, and who changed its words. One that waits or may be out it is told not to write again.
 - A thread reads beside an open hand-in which company database its preview does not read, because nobody has named it for agents (`previewWithoutDatabase`; `cloud-thread-calls.ts`, `cloud-thread-words.ts`).
 - A thread reads beside each open hand-in which secrets its preview runs without, because nobody has released them for agents (`previewWithout`; `cloud-thread-calls.ts`, `cloud-thread-words.ts`).

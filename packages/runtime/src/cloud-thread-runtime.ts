@@ -993,6 +993,9 @@ function streamFailure(stream: ClaudeWorkerStream, context: CloudThreadTurnConte
 	return stream.result ? failed("THREAD_CLAUDE_FAILED", "provider_failed") : null;
 }
 
+const AFTER_A_YES =
+	"The answer comes back to you here. After a yes you hear either that it has been done for you, or that you may do it now, and then you get the exact arguments for it.";
+
 const LETTERS_CLOSED =
 	"Not sent. Nobody here is told of an agreement by mail at the moment, so no letter goes out. Write the whole letter out here, and ask with `ask_member` whether somebody sends it.";
 
@@ -1051,7 +1054,7 @@ function threadReview(
 				if (!now.mails || now.agreements === null) return { run: false, text: LETTERS_CLOSED };
 				agreements = now.agreements;
 			}
-			return await gate().check(call, signal);
+			return await gate().check({ ...call, repeat: AFTER_A_YES, repeatElsewhere: AFTER_A_YES }, signal);
 		},
 	};
 }

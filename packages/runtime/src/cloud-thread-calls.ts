@@ -230,6 +230,22 @@ export function parseThreadTurn(
 			};
 		}),
 		toProve: maybe(turn.toProve, "turn.toProve"),
+		...(turn.approved === undefined
+			? {}
+			: {
+					approved: list(turn.approved, "turn.approved", 50).map((item, at) => {
+						const label = `turn.approved[${at}]`;
+						const call = parseRecord(item, label);
+						return {
+							tool: text(call.tool, `${label}.tool`, 200),
+							title: text(call.title, `${label}.title`, 2_000),
+							arguments: text(call.arguments, `${label}.arguments`, 65_536),
+							by: text(call.by, `${label}.by`, 200),
+							at: text(call.at, `${label}.at`, 64),
+							...(call.until === undefined ? {} : { until: text(call.until, `${label}.until`, 64) }),
+						};
+					}),
+				}),
 		sentLetters: list(turn.sentLetters, "turn.sentLetters", 50).map((item, at) => {
 			const label = `turn.sentLetters[${at}]`;
 			const letter = parseRecord(item, label);
