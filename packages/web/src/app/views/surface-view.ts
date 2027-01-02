@@ -658,6 +658,7 @@ export class SurfaceView {
 			...(host.canWrite ? { canWrite: host.canWrite } : {}),
 			...(host.cloudflare ? { cloudflare: host.cloudflare } : {}),
 			moreSettings: (anchor) => this.#address.open(false, anchor),
+			...(host.ownInstructions ? { ownInstructions: host.ownInstructions } : {}),
 			changed: () => {
 				const surface = this.surface;
 				if (!surface || this.#deactivated || this.#parked) return;

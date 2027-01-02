@@ -210,6 +210,7 @@ a.surface-address-row:hover { text-decoration: none; }
 .surface-address-switch.is-on::after { transform: translateX(14px); }
 .own-instructions { display: grid; gap: 3px; min-width: 0; }
 .own-instructions[hidden] { display: none; }
+.surface-address-page > .own-instructions { padding: 0 5px 5px; }
 .own-instructions > button:disabled { color: var(--text-muted); cursor: default; }
 .own-instructions > button:disabled:hover { background: none; }
 .own-instructions-note { margin: 0; padding: 0 10px 4px; color: var(--text-muted); font-size: 12.5px; line-height: 17px; overflow-wrap: anywhere; }

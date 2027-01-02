@@ -41,6 +41,7 @@ import {
 	type SurfacesStore,
 	unpublishedChanges,
 } from "../surfaces-store.ts";
+import { type OwnInstructionsHost, OwnInstructionsRow } from "./own-instructions.ts";
 import { toClipboard } from "./site-shared.ts";
 import type { SurfaceSiteHosting } from "./surface-address-sheet.ts";
 import { LayerProposalPicker } from "./surface-layer-proposals.ts";
@@ -61,6 +62,7 @@ export interface SurfaceSitePanelHost {
 	readonly canWrite?: () => boolean;
 	readonly cloudflare?: () => SurfaceCloudflareAccess | undefined;
 	readonly moreSettings?: (anchor: HTMLElement) => void;
+	readonly ownInstructions?: OwnInstructionsHost;
 	readonly changed: () => void;
 	readonly signal: AbortSignal;
 }
@@ -196,6 +198,7 @@ function domainProblemText(problem: string): string {
 export class SurfaceSitePanel {
 	readonly el = h("aside", { class: "surface-site-panel", "aria-label": t("Site") });
 	readonly #host: SurfaceSitePanelHost;
+	readonly #own: OwnInstructionsRow | undefined;
 	readonly #picker: LayerProposalPicker;
 	readonly #top = h("div", { class: "surface-site-top" });
 	readonly #count = h("span", { class: "surface-site-count" });
@@ -319,6 +322,7 @@ export class SurfaceSitePanel {
 
 	constructor(host: SurfaceSitePanelHost) {
 		this.#host = host;
+		this.#own = host.ownInstructions && new OwnInstructionsRow(host.ownInstructions, host.signal);
 		this.#picker = new LayerProposalPicker({
 			store: host.store,
 			canWrite: host.canWrite,
@@ -1428,7 +1432,14 @@ export class SurfaceSitePanel {
 						t("More site settings"),
 					)
 				: null,
+			this.#served() ? this.#ownInstructions(surface) : null,
 		);
+	}
+
+	// WHY: a page on a host of the company's own has no "More site settings", which is where this stands for every other page.
+	#ownInstructions(surface: SurfaceSummary): HTMLElement | null {
+		this.#own?.show(surface);
+		return this.#own?.el ?? null;
 	}
 
 	#servedNote(surface: SurfaceSummary): HTMLElement {

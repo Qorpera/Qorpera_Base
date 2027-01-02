@@ -140,6 +140,7 @@ interface Setup {
 	readonly repo?: Partial<CompanyCodeRepositorySummary>;
 	readonly world?: Partial<HostingWorld>;
 	readonly cloudflare?: { connected: () => Promise<boolean>; connect: (token: string) => Promise<void> };
+	readonly ownInstructions?: SurfaceViewHost["ownInstructions"];
 	readonly setAccess?: (siteId: string, change: SiteAccessChange) => Promise<unknown>;
 }
 
@@ -306,6 +307,7 @@ async function sitePanel(setup: Setup = {}) {
 			canWrite: setup.canWrite ?? (() => true),
 			sitePanel: true,
 			...(setup.cloudflare ? { cloudflare: () => setup.cloudflare } : {}),
+			...(setup.ownInstructions ? { ownInstructions: setup.ownInstructions } : {}),
 		},
 		"website",
 	);
@@ -1355,6 +1357,49 @@ describe("the website site panel", () => {
 		} finally {
 			vi.unstubAllGlobals();
 		}
+	});
+
+	it("says what agents follow of its own code in the panel of a page on a host of its own, and in the settings of every other", async () => {
+		const host = {
+			read: vi.fn(async (surfaceId: string) => ({
+				surfaceId,
+				rule: "follows" as const,
+				files: ["CLAUDE.md"],
+				fromGitHub: true,
+				sharedWith: [],
+				changedAt: null,
+				changedBy: null,
+			})),
+			follow: vi.fn(),
+			mayWrite: () => true,
+			mayManage: () => true,
+			own: () => false,
+		};
+		const stands = () =>
+			[...document.querySelectorAll(".own-instructions button")].map((item) => [
+				item.closest(".surface-site-panel") !== null,
+				item.textContent,
+			]);
+		const own = await sitePanel({
+			shown: { ...externalWebsite, sourceKind: "code_repo" },
+			website: websitePreview,
+			ownInstructions: host,
+		});
+		expect(stands()).toEqual([]);
+		own.view.el.querySelector<HTMLElement>(".surface-site-address")!.click();
+		await own.settle();
+		expect(own.panel().querySelector('[data-key="more-settings"]')).toBeNull();
+		expect(stands()).toEqual([[true, "Agents also follow what stands in CLAUDE.md"]]);
+		own.done();
+		own.view.el.remove();
+		const ours = await sitePanel({ shown: { sourceKind: "code_repo" }, ownInstructions: host });
+		ours.view.el.querySelector<HTMLElement>(".surface-site-address")!.click();
+		await ours.settle();
+		expect(stands()).toEqual([]);
+		await ours.press("more-settings");
+		await ours.settle();
+		expect(stands()).toEqual([[false, "Agents also follow what stands in CLAUDE.md"]]);
+		ours.done();
 	});
 
 	it("replaces the notch's address, Live / Preview and Publish with a capsule of layers", async () => {
