@@ -506,6 +506,7 @@ export const threadExample = {
 			on: true,
 			mayStart: true,
 			agreementsNeedYou: 1,
+			secretsNotReleased: [{ name: "NEWSLETTER_KEY", changed: false }],
 			places: { places: 3, atWork: 2, waiting: 0 },
 			threads: [summary],
 		},

@@ -68,7 +68,9 @@ MemoryMax=4G
 TasksMax=1024
 CPUQuota=400%
 LimitNOFILE=16384
-LimitCORE=0
+# WHY: a crash keeps nothing on the disk. 1 is meant, not 0.
+LimitCORE=1
+CoredumpFilter=0x0
 
 [Install]
 WantedBy=multi-user.target

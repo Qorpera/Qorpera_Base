@@ -1472,6 +1472,21 @@ describe("the collect's rules on the machine, as the tree's", { timeout: 180_000
 		expect(cleanRun.output).toMatch(/\nfiles 4\n/);
 	});
 
+	it("refuses a file for the value of a name it was given, and not for another value its commands have", async () => {
+		const [own, another] = ["shop-key-0123456789", "portal-key-0123456789"];
+		const environment = { QORPERA_SITE_SECRET_NAMES: "SHOP_KEY", SHOP_KEY: own, PORTAL_KEY: another };
+		const [held, free] = await Promise.all(
+			[own, another].map((value) =>
+				pool.run(async (m, name) => {
+					await m.site(name, { ...index, "js/app.js": `const key = "${value}";\n` });
+					return m.collected(name, environment);
+				}),
+			),
+		);
+		expect(held).toEqual({ code: 3, signal: null, output: "SITE_HOLDS_SECRET SHOP_KEY js/app.js\n" });
+		expect(free).toMatchObject({ code: 0, output: expect.stringMatching(/\nfiles 2\n/) });
+	});
+
 	it("never names a path that holds a secret value, whatever rule it met: only the variable (release review, F1)", async () => {
 		const environment = {
 			QORPERA_SITE_SECRET_NAMES: "FIRST_KEY BACKSLASH_KEY UNICODE_KEY PLAIN_KEY",

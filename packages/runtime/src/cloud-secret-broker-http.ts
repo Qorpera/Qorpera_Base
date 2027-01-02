@@ -260,13 +260,15 @@ function parseRepositoryCredentialRequest(value: unknown): CodingRepositoryCrede
 
 function parseCodingEnvironmentHttpRequest(value: unknown): CodingEnvironmentRequest {
 	const input = plainRecord(value, "Coding environment request");
-	exact(input, ["schema", "workerId", "leaseToken", "executorOwner"], "Coding environment request");
+	const keys = ["schema", "workerId", "leaseToken", "executorOwner"];
+	exact(input, Object.hasOwn(input, "repository") ? [...keys, "repository"] : keys, "Coding environment request");
 	if (input.schema !== "qorpera.coding-environment-request/v1")
 		throw new Error("Coding environment request is invalid");
 	return parseCodingEnvironmentRequest({
 		workerId: input.workerId,
 		leaseToken: input.leaseToken,
 		executorOwner: input.executorOwner,
+		...(Object.hasOwn(input, "repository") ? { repository: input.repository ?? "" } : {}),
 	});
 }
 
@@ -1181,10 +1183,13 @@ export class HttpCloudSecretBrokerService {
 				deadlineMs: 10_000,
 				handle: async (raw, signal) => {
 					const environment = await scope.broker.codingEnvironment(parseCodingEnvironmentHttpRequest(raw), signal);
+					if (environment.schema === "qorpera.coding-environment-refused/v1") return { ...environment };
 					return {
 						schema: environment.schema,
 						environment: { ...environment.environment },
 						mask: [...environment.mask],
+						...(environment.secretIds ? { secretIds: { ...environment.secretIds } } : {}),
+						...(environment.notReleased ? { notReleased: { ...environment.notReleased } } : {}),
 					};
 				},
 			},

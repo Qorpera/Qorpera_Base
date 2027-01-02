@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	CloudSecretBroker,
@@ -39,6 +40,9 @@ type Answer = Record<string, unknown> & {
 };
 
 const signal = () => new AbortController().signal;
+const sources = ["20260928549440_coding_environment_secrets.sql", "20261001526000_thread_secrets.sql"].map((name) =>
+	readFileSync(new URL(`../../../supabase/migrations/${name}`, import.meta.url), "utf8"),
+);
 
 /** The custody methods these tests never reach. */
 function unusedAuthority(): CloudSecretBrokerAuthority {
@@ -131,9 +135,118 @@ describe("a coding session's environment through the company's secret broker", (
 			environment: { API_KEY, DATABASE_URL },
 			mask: [],
 		});
-		expect(Object.keys(answer.environment)).toEqual(["API_KEY", "DATABASE_URL"]);
+		expect("environment" in answer && Object.keys(answer.environment)).toEqual(["API_KEY", "DATABASE_URL"]);
 		// The kernel is asked for exactly the request's worker, lease and executor, lower-cased.
 		expect(f.authorizeCodingEnvironment).toHaveBeenCalledExactlyOnceWith(f.request, expect.any(AbortSignal));
+	});
+
+	it("says so when the kernel refuses that repository, and is silent about every other failure", async () => {
+		const says = (message: string, code: string) => () => {
+			throw Object.assign(new Error(message), { code });
+		};
+		const taken = "coding repository is unavailable to this session";
+		const ask = (edit: () => unknown, named = true) => {
+			const f = fixture([], edit);
+			return f.broker.codingEnvironment(
+				{ ...f.request, ...(named ? { repository: "surfaces/shop" } : {}) },
+				signal(),
+			);
+		};
+		const refused = { schema: "qorpera.coding-environment-refused/v1", repository: "surfaces/shop" };
+		const session = { ...refused, repository: null, why: "session" };
+		await expect(ask(says(taken, "42501"))).resolves.toEqual({ ...refused, why: "taken_off" });
+		await expect(ask(says("coding repository grant is unavailable", "42501"))).resolves.toEqual({
+			...refused,
+			why: "not_granted",
+		});
+		for (const words of [
+			"coding session is unavailable to this broker",
+			"coding session lease is unavailable",
+			"coding session member is unavailable",
+			"coding executor is unavailable",
+			"cloud secret broker authority is unavailable",
+		]) {
+			await expect(ask(says(words, "42501"))).resolves.toEqual({ ...refused, why: "session" });
+			await expect(ask(says(words, "42501"), false)).resolves.toEqual(session);
+			await expectRefusal(ask(says(words, "08006")));
+			const kernel = sources.filter((text) => text.includes(`raise exception '${words}' using errcode = '42501'`));
+			expect(kernel).not.toEqual([]);
+		}
+		await expect(ask(says("coding repository grant is unavailable", "42501"), false)).resolves.toEqual(session);
+		await expectRefusal(ask(says("coding repository grant is unavailable", "57014"), false));
+		await expectRefusal(ask(says(taken, "57014")));
+		await expectRefusal(ask(says("permission denied for function qorpera_authorize_coding_environment", "42501")));
+		await expectRefusal(ask(says("the database is away", "08006")));
+	});
+
+	it("asks for one repository of a thread, and takes only the answer for that one", async () => {
+		const served = (owner: string, name: string) => (answer: Answer) => ({
+			...answer,
+			repository: { host: "qorpera", owner, name, baseBranch: "main" },
+		});
+		const entries: Entry[] = [{ name: "API_KEY", fields: { value: API_KEY } }];
+		const f = fixture(entries, served("surfaces", "shop"));
+		const request = { ...f.request, repository: "surfaces/shop" };
+		const authorized = (await f.authorizeCodingEnvironment(f.request)) as { secrets: { secretId: string }[] };
+		f.authorizeCodingEnvironment.mockClear();
+		await expect(f.broker.codingEnvironment(request, signal())).resolves.toEqual({
+			schema: "qorpera.coding-environment/v1",
+			environment: { API_KEY },
+			mask: [],
+			secretIds: { API_KEY: authorized.secrets[0]?.secretId },
+		});
+		expect(f.authorizeCodingEnvironment).toHaveBeenCalledExactlyOnceWith(request, expect.any(AbortSignal));
+		const other = fixture(entries, served("surfaces", "portal"));
+		await expectRefusal(other.broker.codingEnvironment({ ...other.request, repository: "surfaces/shop" }, signal()));
+		const none = fixture(entries, (answer) => ({ ...answer, repository: null }));
+		await expectRefusal(none.broker.codingEnvironment({ ...none.request, repository: "surfaces/shop" }, signal()));
+		for (const repository of [
+			"",
+			"shop",
+			"Surfaces/shop",
+			"surfaces/shop/",
+			"surfaces/shop ",
+			"../shop",
+			"surfaces/%",
+		]) {
+			const g = fixture(entries, served("surfaces", "shop"));
+			await expectRefusal(g.broker.codingEnvironment({ ...g.request, repository }, signal()));
+			expect(g.authorizeCodingEnvironment).not.toHaveBeenCalled();
+		}
+	});
+
+	it("names a secret that is not released by its id, and takes no answer that says both of one name", async () => {
+		const secretId = randomUUID();
+		const served = (notReleased: unknown) => (answer: Answer) => ({
+			...answer,
+			repository: { host: "qorpera", owner: "surfaces", name: "shop", baseBranch: "main" },
+			notReleased,
+		});
+		const ask = (notReleased: unknown, named = true) => {
+			const f = fixture([{ name: "API_KEY", fields: { value: API_KEY } }], served(notReleased));
+			return f.broker.codingEnvironment(
+				{ ...f.request, ...(named ? { repository: "surfaces/shop" } : {}) },
+				signal(),
+			);
+		};
+		const waits = { name: "DATABASE_URL", secretId };
+		await expect(ask([waits])).resolves.toMatchObject({
+			environment: { API_KEY },
+			notReleased: { DATABASE_URL: secretId },
+		});
+		expect(await ask([])).not.toHaveProperty("notReleased");
+		expect(await ask([waits], false)).not.toHaveProperty("notReleased");
+		for (const wrong of [
+			{ DATABASE_URL: secretId },
+			[waits, waits],
+			[{ ...waits, name: "API_KEY" }],
+			[{ ...waits, name: "database_url" }],
+			[{ ...waits, secretId: "the shop's" }],
+			[{ ...waits, value: DATABASE_URL }],
+			[{ name: "DATABASE_URL" }],
+			null,
+		])
+			await expectRefusal(ask(wrong));
 	});
 
 	it("gives an empty environment to a session with no environment secrets", async () => {

@@ -26,6 +26,7 @@ import { createInterface } from "node:readline";
 import { setTimeout } from "node:timers/promises";
 import { LxdCodeHosts } from "../../../packages/runner-orchestrator/src/code-host.ts";
 import { inspectCodeArea } from "../../../packages/runner-orchestrator/src/code-host-jobs.ts";
+import { approveAndSyncSurfaceChanges } from "../../../packages/runner-orchestrator/src/surface-change-dispatcher.ts";
 import { CodeHostRepositories } from "../../../packages/runner-orchestrator/src/code-host-repositories.ts";
 import { CodeHostJobs } from "../../../packages/runner-orchestrator/src/code-host-views.ts";
 import { CodingMachineCommandSecrets } from "../../../packages/runner-orchestrator/src/coding-command-secrets.ts";
@@ -43,7 +44,7 @@ import { authorizeCodingCommand, proveNativeBinding } from "../command-authority
 import { CodingCommandRouter } from "../command-routing.ts";
 import { CodingExecutorHttpControl } from "../control.ts";
 import { readCodingServiceCredential } from "../credentials.ts";
-import { errorCode, logCodeHost, parseCodingExecutorConfiguration } from "../executor.ts";
+import { errorCode, logCodeHost, logCodeRecord, parseCodingExecutorConfiguration } from "../executor.ts";
 import { REPOSITORY_TOKEN } from "../repository-credentials.ts";
 
 const log = (value: Record<string, unknown>) => process.stderr.write(`${JSON.stringify(value)}\n`);
@@ -159,6 +160,105 @@ class DriverBroker {
 	}
 }
 
+// WHY: a session's shell is Claude Code's, over this channel. The proof speaks the channel's protocol itself.
+async function channelShell(
+	host: LxdCodingExecutorHost,
+	scope: Parameters<LxdCodingExecutorHost["openCodingChannel"]>[0],
+	command: string,
+	cwd: string,
+): Promise<{ code: number | null; out: string }> {
+	const channel = await host.openCodingChannel(scope, "exec", AbortSignal.timeout(300_000));
+	const say = (message: Record<string, unknown>) => channel.write(JSON.stringify(message));
+	const out: Buffer[] = [];
+	let code: number | null = null;
+	try {
+		say({ id: 1, method: "initialize", params: { clientName: "p3-threads" } });
+		for await (const line of channel.lines) {
+			const message = JSON.parse(line) as { id?: number; method?: string; error?: unknown; params?: Record<string, unknown> };
+			if (message.error) throw new Error(`P3_CHANNEL_REFUSED ${JSON.stringify(message.error).slice(0, 500)}`);
+			if (message.id === 1) {
+				say({ method: "initialized", params: {} });
+				say({ id: 2, method: "process/start", params: { processId: "p3", argv: ["/bin/bash", "-c", command], cwd: `file://${encodeURI(cwd)}`,
+					env: {}, tty: false, pipeStdin: false, arg0: null } });
+			} else if (message.method === "process/output") out.push(Buffer.from(String(message.params?.chunk ?? ""), "base64"));
+			else if (message.method === "process/exited") code = Number(message.params?.exitCode);
+			else if (message.method === "process/closed") break;
+		}
+	} finally {
+		await channel.close();
+	}
+	return { code, out: Buffer.concat(out).toString("utf8") };
+}
+
+type ChannelScope = Parameters<LxdCodingExecutorHost["openCodingChannel"]>[0];
+type Said = { code: number | null; out: string };
+
+// WHY: Claude's box keeps one line open for every command of a round, so a thread's rounds do here too. A line for each
+// command would ask for the secrets each time, and hide what an open line goes on holding.
+class RoundLines {
+	readonly #host: LxdCodingExecutorHost;
+	readonly #open = new Map<string, Promise<(command: string, cwd: string) => Promise<Said>>>();
+	#count = 0;
+	constructor(host: LxdCodingExecutorHost) {
+		this.#host = host;
+	}
+	async run(scope: ChannelScope, command: string, cwd: string): Promise<Said & { line: number }> {
+		const key = JSON.stringify(scope);
+		let line = this.#open.get(key);
+		if (!line) {
+			this.#count += 1;
+			line = this.#opens(scope, () => this.#open.delete(key));
+			this.#open.set(key, line);
+			line.catch(() => this.#open.delete(key));
+		}
+		return { ...(await (await line)(command, cwd)), line: this.#count };
+	}
+	async #opens(scope: ChannelScope, ended: () => void): Promise<(command: string, cwd: string) => Promise<Said>> {
+		const channel = await this.#host.openCodingChannel(scope, "exec", new AbortController().signal);
+		const say = (message: Record<string, unknown>) => channel.write(JSON.stringify(message));
+		const waiting = new Map<number, { out: Buffer[]; code: number | null; settle: (said: Said) => void; fail: (error: unknown) => void }>();
+		const ready = Promise.withResolvers<void>();
+		const reads = async (): Promise<void> => {
+			for await (const line of channel.lines) {
+				const message = JSON.parse(line) as { id?: number; method?: string; error?: unknown; params?: Record<string, unknown> };
+				const refused = message.error ? new Error(`P3_CHANNEL_REFUSED ${JSON.stringify(message.error).slice(0, 500)}`) : undefined;
+				if (message.id === 0) {
+					if (refused) throw refused;
+					say({ method: "initialized", params: {} });
+					ready.resolve();
+					continue;
+				}
+				const id = message.id ?? Number(String(message.params?.processId).slice(3));
+				const command = waiting.get(id);
+				if (!command) continue;
+				if (refused) command.fail(refused);
+				else if (message.method === "process/output") command.out.push(Buffer.from(String(message.params?.chunk ?? ""), "base64"));
+				else if (message.method === "process/exited") command.code = Number(message.params?.exitCode);
+				else if (message.method === "process/closed") command.settle({ code: command.code, out: Buffer.concat(command.out).toString("utf8") });
+				if (refused || message.method === "process/closed") waiting.delete(id);
+			}
+			throw new Error("P3_CHANNEL_CLOSED");
+		};
+		void reads().catch(async (error) => {
+			ended();
+			ready.reject(error);
+			for (const command of waiting.values()) command.fail(error);
+			waiting.clear();
+			await channel.close();
+		});
+		say({ id: 0, method: "initialize", params: { clientName: "p3-threads" } });
+		await ready.promise;
+		let last = 0;
+		return (command, cwd) =>
+			new Promise<Said>((settle, fail) => {
+				const id = ++last;
+				waiting.set(id, { out: [], code: null, settle, fail });
+				say({ id, method: "process/start", params: { processId: `p3-${id}`, argv: ["/bin/bash", "-c", command], cwd: `file://${encodeURI(cwd)}`,
+					env: {}, tty: false, pipeStdin: false, arg0: null } });
+			});
+	}
+}
+
 async function main(): Promise<void> {
 	if (process.platform !== "linux" || !process.getuid?.() || !process.geteuid?.()) throw new Error("UNPRIVILEGED_LINUX_REQUIRED");
 	const directory = process.env.CREDENTIALS_DIRECTORY;
@@ -223,7 +323,8 @@ async function main(): Promise<void> {
 		};
 		folder = {
 			views: new CodingFolderViews({ control, folder: boundaries, client: lxd, agent, program, records }), control: boundaries, client: lxd,
-			...(codeHostJobs ? { repositories: new CodeHostRepositories(codeHostJobs) } : {}),
+			report: logCodeRecord,
+			...(codeHostJobs ? { repositories: new CodeHostRepositories(codeHostJobs, { report: logCodeRecord }) } : {}),
 			onMount: (mount) => console.log(JSON.stringify({ event: "coding-folder-mount", ...mount })),
 		};
 		console.log(JSON.stringify({ event: "coding-executor-folder", agentSha256: config.folder.agent.sha256, programSha256: config.folder.program.sha256,
@@ -270,6 +371,7 @@ async function main(): Promise<void> {
 		authorize: (request, signal) => authorizeCodingCommand(control, request, signal),
 		execute: (request, signal) => router.execute(request, signal),
 	});
+	const roundLines = new RoundLines(host);
 	lines.on("line", (line) => {
 		let message: Record<string, unknown>;
 		try {
@@ -292,6 +394,26 @@ async function main(): Promise<void> {
 					send({ t: "inspect", id: message.id, ok: false, error: causes(error) });
 				}
 			})();
+		else if (message.t === "lands")
+			void (async () => {
+				try {
+					if (!codeHostJobs) throw new Error("P3_NO_CODE_HOST");
+					const request = message.request as Parameters<typeof approveAndSyncSurfaceChanges>[1];
+					const state = await codeHostJobs.run(String(message.companyId), String(message.environmentId), stop.signal,
+						(job) => approveAndSyncSurfaceChanges(job, request));
+					send({ t: "lands", id: message.id, ok: true, state });
+				} catch (error) {
+					send({ t: "lands", id: message.id, ok: false, error: causes(error) });
+				}
+			})();
+		else if (message.t === "shell")
+			void (message.round
+				? roundLines.run(message.scope as ChannelScope, String(message.command), String(message.cwd))
+				: channelShell(host, message.scope as ChannelScope, String(message.command), String(message.cwd))
+			).then(
+				(said) => send({ t: "shell", id: message.id, ok: true, ...said }),
+				(error) => send({ t: "shell", id: message.id, ok: false, error: causes(error) }),
+			);
 		else if (message.t === "http")
 			void (async () => {
 				try {

@@ -85,7 +85,7 @@ begin
 	perform pg_temp.base_assert(v -> 'waited' = 'true' and v #> '{first,askId}' is not null and v -> 'second' = v -> 'first', '1: and a question asked again has the first answer: ' || v::text);
 end $$;
 do $$
-declare v jsonb := pg_temp.tl_race('member', format('public.qorpera_approve_session_all(%L)', pg_temp.tl('shop')), 'run', format('public.qorpera_thread_hands_in(%L, %L)', pg_temp.tl('run'),
+declare v jsonb := pg_temp.tl_race('member', format('public.qorpera_answer_shown_work(%L, %L, true)', pg_temp.tl('shop'), pg_temp.tr_shown(pg_temp.tr_hand_in('shop'))), 'run', format('public.qorpera_thread_hands_in(%L, %L)', pg_temp.tl('run'),
 	jsonb_build_object('key', 'r1', 'thing', 'shop', 'headSha', repeat('5', 40), 'title', 'Work 5', 'summary', 'Newer.', 'says', 'The website shows another thing.', 'shownWhen', 'Open it.')));
 begin
 	perform pg_temp.base_assert(v -> 'waited' = 'true' and v #>> '{second,refused}' = 'landing_now' and (pg_temp.tr_hand_in('shop')).state = 'landing' and (pg_temp.tr_hand_in('shop')).head_sha = repeat('2', 40),
@@ -104,7 +104,7 @@ begin
 		'1: nor is anything handed in twice: ' || v::text);
 end $$;
 do $$
-declare v jsonb := pg_temp.tl_race('member', format('public.qorpera_approve_session_all(%L)', pg_temp.tl('portal')), 'other', format('public.qorpera_change_thread(%L, ''{"state":"ended"}'')', (pg_temp.tr_thread()).id));
+declare v jsonb := pg_temp.tl_race('member', format('public.qorpera_answer_shown_work(%L, %L, true)', pg_temp.tl('portal'), pg_temp.tr_shown(pg_temp.tr_hand_in('portal'))), 'other', format('public.qorpera_change_thread(%L, ''{"state":"ended"}'')', (pg_temp.tr_thread()).id));
 begin
 	perform pg_temp.base_assert(v -> 'waited' = 'true' and v -> 'error' = 'null' and v #>> '{second,state}' = 'ended' and (pg_temp.tr_hand_in('portal')).state = 'landing' and (pg_temp.tr_hand_in('shop')).state = 'dropped',
 		'3: who ends a thread while another says yes waits for the yes, and the two do not block each other: ' || v::text);
@@ -139,6 +139,16 @@ begin
 		from public.qorpera_surface_sessions as own where own.id = %L', v_envelope), 'run', pg_temp.tl_hands(2, 'portal', 'a'));
 	perform pg_temp.base_assert(v -> 'waited' = 'false' and v -> 'error' = 'null' and (pg_temp.tr_hand_in('shop', 3)).state = 'sent_back' and (pg_temp.tr_hand_in('portal', 2)).head_sha = repeat('a', 40),
 		'4: a build of the other that fails holds no thread until its commit: ' || v::text);
+end $$;
+create temporary table tl_shown as select preview.id from public.qorpera_thread_hand_ins as held join public.qorpera_surfaces as surface on surface.id = held.surface_id
+	cross join lateral public.qorpera_surface_upsert_preview(surface, repeat('1', 40), array[held.change_id], null) as preview where held.id = (pg_temp.tr_hand_in('portal', 2)).id;
+update public.qorpera_surface_previews set status = 'building' where id = (select id from pg_temp.tl_shown);
+do $$
+declare v jsonb;
+begin
+	v := pg_temp.tl_race('again', format('public.qorpera_surface_complete_preview(p_preview_id => %L, p_status => ''failed'', p_error_detail => %L)', (select id from pg_temp.tl_shown), E'APP_HOST_DEPLOY_FAILED_422 APP_START_FAILED\nNo answer.'), 'run', pg_temp.tl_hands(3, 'shop', 'b'));
+	perform pg_temp.base_assert(v #>> '{first,status}' = 'failed' and v -> 'waited' = 'false' and v -> 'error' = 'null' and (select preview.does_not_open = 'does_not_start' from public.qorpera_surface_previews as preview where preview.id = (select id from pg_temp.tl_shown)),
+		'4: nor does a preview that does not start: ' || v::text);
 end $$;
 do $$
 declare v jsonb := pg_temp.tl_race('member', format('public.qorpera_change_thread(%L, ''{"state":"ended"}'')', (pg_temp.tr_thread(2)).id), 'again', pg_temp.tl_hands(3, 'shop', 'd'));

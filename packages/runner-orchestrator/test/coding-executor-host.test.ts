@@ -30,6 +30,7 @@ import {
 	parseCloudCodingNasPolicy,
 	parseCodingGuestAnswer,
 	parseCodingGuestRequest,
+	type ThreadHandInToCheck,
 } from "@qorpera/contracts";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { type CodeCheck, type CodeSiteRecipe, codeChecksTail } from "../src/code-checks.ts";
@@ -44,8 +45,12 @@ import {
 } from "../src/code-site.ts";
 import {
 	type CodingCommandSecrets,
+	type CodingEnvironmentAnswer,
 	type CodingEnvironmentSource,
 	CodingMachineCommandSecrets,
+	CodingRepositoryRefused,
+	THREAD_SECRETS_FRESH_MS,
+	THREAD_SECRETS_KEPT_MS,
 } from "../src/coding-command-secrets.ts";
 import {
 	CodingControlRefused,
@@ -99,6 +104,7 @@ import {
 import type { CodingSecretMask } from "../src/coding-secret-mask.ts";
 import { type ParsedCodingSetup, parseCodingSetup } from "../src/coding-setup.ts";
 import { CodingSetupLifecycle } from "../src/coding-setup-lifecycle.ts";
+import type { CodingThreadRepositories } from "../src/coding-thread-repositories.ts";
 import { type LxdCodingVmBinding, lxdCodingVmPlan } from "../src/coding-vm.ts";
 import {
 	type LxdExecPipeRequest,
@@ -5024,6 +5030,76 @@ describe("a coding session on the folder model", () => {
 			expect(recorded.at(-1)).toBeInstanceOf(Error);
 		}
 	});
+	it("checks a thread's things out before its view is mounted, and only once the last turn's writes are saved", async () => {
+		const f = await folderFixture();
+		f.claim.repository = { host: "qorpera", owner: "acme", name: "desk", baseBranch: "main" };
+		const surfaceId = randomUUID();
+		f.claim.thread = {
+			threadId: randomUUID(),
+			number: 1,
+			round: 1,
+			things: [
+				{
+					surfaceId,
+					slug: "site",
+					title: "Site",
+					repository: { host: "qorpera", owner: "acme", name: "site", baseBranch: "main" },
+					subpath: null,
+					started: true,
+					recorded: false,
+					settled: [],
+				},
+			],
+		};
+		const saved: boolean[] = [];
+		const out = [{ surfaceId, says: "Not today." }];
+		const checkOutThings = vi.fn<CodingThreadRepositories["checkOutThings"]>(async (_session, _things, ask) => {
+			saved.push(await ask(), await ask());
+			return out;
+		});
+		const start = vi.fn<NonNullable<CodingFolderRepositories["start"]>>(async () => ({ baseSha: f.baseSha }));
+		Object.assign(f.repositories, { start, checkOutThings });
+		const viewOf = vi.fn(async (): Promise<string | undefined> => f.viewId);
+		Object.assign(f.views, { viewOf });
+
+		const workspace = await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		expect(workspace).toEqual({ vmId: f.machine.machineId, baseSha: f.baseSha, checkouts: out });
+		const [session, things] = checkOutThings.mock.calls[0] as Parameters<CodingThreadRepositories["checkOutThings"]>;
+		expect([session.claim.workerId, session.machine.machineId]).toEqual([f.claim.workerId, f.machine.machineId]);
+		expect(things).toBe(f.claim.thread.things);
+		const order = (mock: { mock: { invocationCallOrder: number[] } }) => mock.mock.invocationCallOrder[0] as number;
+		expect(order(f.repositories.prepare)).toBeLessThan(order(checkOutThings));
+		expect(order(checkOutThings)).toBeLessThan(order(f.views.attach));
+		expect(f.boundary).not.toHaveBeenCalled();
+		f.host.endTurn(f.claim);
+
+		const views = (unsaved: number) => ({
+			machine: f.machine.machineId,
+			reads: "released" as const,
+			views: [
+				{ viewId: randomUUID(), unsaved: 3 },
+				{ viewId: f.viewId, unsaved },
+			],
+		});
+		f.boundary.mockResolvedValueOnce(views(0));
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		f.host.endTurn(f.claim);
+		f.boundary.mockResolvedValueOnce(views(1));
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		f.host.endTurn(f.claim);
+		f.boundary.mockRejectedValueOnce(new Error("the folder service is away"));
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		expect(saved).toEqual([true, true, true, true, false, false, false, false]);
+		expect(f.boundary).toHaveBeenCalledTimes(3);
+
+		delete f.claim.thread;
+		f.host.endTurn(f.claim);
+		expect(await f.host.prepareWorkspace(f.claim, f.turn(), f.signal)).toEqual({
+			vmId: f.machine.machineId,
+			baseSha: f.baseSha,
+		});
+		expect(checkOutThings).toHaveBeenCalledTimes(4);
+	});
 	it("returns noChange for a Qorpera repository when headSha equals baseSha without landing or pushing", async () => {
 		const f = await folderFixture();
 		f.claim.repository = { host: "qorpera", owner: "acme", name: "shop", baseBranch: "main" };
@@ -5477,6 +5553,34 @@ describe("a coding machine's secret values for the folder service's save check (
 			expect(f.secrets.mock.invocationCallOrder[0]).toBeLessThan(f.views.attach.mock.invocationCallOrder[0]!);
 		},
 	);
+
+	it("asks for a thread's home and each of its things before every turn's view attaches", async () => {
+		const f = await secretsFixture({ environment: {} });
+		f.environment.mockImplementation(async ({ repository }): Promise<CodingEnvironmentAnswer> => {
+			if (repository === undefined) return { environment: { API_KEY }, mask: [] };
+			return { environment: { THING_KEY: `key-of-${repository}` }, mask: [], secretIds: { THING_KEY: repository } };
+		});
+		const thing = (name: string) => ({
+			surfaceId: randomUUID(),
+			slug: name,
+			title: name,
+			repository: { host: "qorpera" as const, owner: "acme", name, baseBranch: "main" },
+			subpath: null,
+			started: true,
+			recorded: false,
+			settled: [],
+		});
+		f.claim.thread = { threadId: randomUUID(), number: 1, round: 1, things: [thing("site"), thing("app")] };
+		for (const turn of [1, 2]) {
+			f.environment.mockClear();
+			if (turn === 2) f.renew(f.claim);
+			await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+			const asked = f.environment.mock.calls.map(([scope]) => [scope.leaseToken, scope.repository]);
+			expect(asked).toEqual([undefined, "acme/app", "acme/site"].map((of) => [f.claim.leaseToken, of]));
+			expect(f.given.at(-1)).toEqual([API_KEY, "key-of-acme/app", "key-of-acme/site"].sort());
+			f.host.endTurn(f.claim);
+		}
+	});
 
 	it("attaches no view when the values do not reach the service", async () => {
 		const f = await secretsFixture({ environment: { API_KEY } });
@@ -6110,6 +6214,131 @@ describe("a run of a repository's checks in the session's machine (own code stor
 	/** The check a command of a run is, by its environment: undefined for the copy. */
 	const checkOf = (run: { environment: Readonly<Record<string, string>> }) => run.environment.QORPERA_CHECK_RUN;
 
+	it("checks each hand-in of a thread in its own repository, by its own switch, in a folder of its own", async () => {
+		const f = await checksFixture();
+		const handIn = (name: string, checks: boolean): ThreadHandInToCheck => ({
+			handInId: randomUUID(),
+			surfaceId: randomUUID(),
+			repository: { host: "qorpera", owner: "acme", name, baseBranch: "main" },
+			headSha: COMMIT,
+			checks,
+			settled: [],
+		});
+		const seen: unknown[] = [];
+		const checkHandIn = vi.fn<CodingThreadRepositories["checkHandIn"]>(async (session, { headSha }, signal) => {
+			seen.push([
+				session.claim.repository.name,
+				session.claim.workerId,
+				(await session.checksSwitch?.(signal))?.checks,
+			]);
+			for (const attempt of [1, 2] as const)
+				await session.runChecks?.({ commit: headSha, checks: CHECKS.slice(0, 1), attempt, site: null }, signal);
+			return { outcome: "unchanged" };
+		});
+		Object.assign(f.repositories, { checkHandIn });
+		await f.host.handInsSaved(f.claim, f.signal);
+		expect(f.boundary).toHaveBeenCalledTimes(1);
+		for (const [place, one] of [handIn("site", true), handIn("app", false)].entries())
+			expect(await f.host.checkHandIn(f.claim, one, place, f.signal)).toEqual({ outcome: "unchanged" });
+		expect(seen).toEqual([
+			["site", f.claim.workerId, true],
+			["app", f.claim.workerId, false],
+		]);
+		expect(f.calls("qorpera_code_checks_switch")).toEqual([]);
+		const attempts = f.logged.filter((event) => event.event === "code-checks" && event.step === "run");
+		expect(attempts.map((event) => [event.attempt, event.state])).toEqual([1, 2, 3, 4].map((at) => [at, "passed"]));
+		const copies = f
+			.ran()
+			.filter((run) => checkOf(run) === undefined)
+			.map((run) => JSON.stringify(run));
+		expect(copies.filter((run) => run.includes("/company/code/acme/site/repo.git")).length).toBeGreaterThan(0);
+		expect(copies.filter((run) => run.includes("/company/code/acme/app/repo.git")).length).toBeGreaterThan(0);
+		expect(copies.filter((run) => run.includes("/company/code/acme/shop/"))).toEqual([]);
+	});
+	it("runs a hand-in's checks with its own repository's secrets, and the thread's turn with those of all its things", async () => {
+		const values: Record<string, Record<string, string>> = {
+			home: { NOTES_KEY: "notes-key-CANARY-1" },
+			"acme/site": { DATABASE_URL: "database-of-the-site-CANARY", PAY_KEY: "pay-key-of-both-CANARY" },
+			"acme/app": { DATABASE_URL: "database-of-the-app-CANARY", PAY_KEY: "pay-key-of-both-CANARY" },
+			"acme/shop": { SHOP_KEY: "shop-key-CANARY-1" },
+		};
+		const f = await checksFixture({ secrets: {} });
+		let taken = "";
+		f.vault.mockImplementation(async ({ repository }) => {
+			if (repository !== undefined && repository === taken)
+				throw new CodingRepositoryRefused(repository, "taken_off");
+			const environment = values[repository ?? "home"] ?? {};
+			const secretIds = Object.fromEntries(
+				Object.entries(environment).map(([name, value]) => [name, `id of ${value}`]),
+			);
+			return { environment, mask: [], ...(repository === undefined ? {} : { secretIds }) };
+		});
+		const thing = (name: string) => ({
+			surfaceId: randomUUID(),
+			slug: name,
+			title: name,
+			repository: { host: "qorpera" as const, owner: "acme", name, baseBranch: "main" },
+			subpath: null,
+			started: true,
+			recorded: false,
+			settled: [],
+		});
+		f.claim.thread = {
+			threadId: randomUUID(),
+			number: 1,
+			round: 1,
+			things: [thing("site"), thing("app"), thing("shop")],
+		};
+		expect(f.claim.repository).toEqual(f.claim.thread.things.at(-1)?.repository);
+		f.ending((run) => (checkOf(run) ? { printed: Object.values(run.environment).join(" ") } : {}));
+		const checkHandIn = vi.fn<CodingThreadRepositories["checkHandIn"]>(async (session, { headSha }, signal) => {
+			const input = { commit: headSha, checks: CHECKS.slice(0, 1), attempt: 1, site: null };
+			expect(await session.runChecks?.(input, signal)).toMatchObject({ state: "passed" });
+			return { outcome: "unchanged" };
+		});
+		Object.assign(f.repositories, { checkHandIn });
+		const secrets = ({ environment }: CodingGuestRunRequest) =>
+			Object.fromEntries(Object.entries(environment).filter(([, value]) => value.includes("CANARY")));
+		for (const [place, one] of f.claim.thread.things.entries()) {
+			const from = f.ran().length;
+			const handIn = { handInId: randomUUID(), headSha: COMMIT, checks: true, ...one };
+			await f.host.checkHandIn(f.claim, handIn, place, f.signal);
+			const check = f
+				.ran()
+				.slice(from)
+				.find((run) => checkOf(run) !== undefined) as CodingGuestRunRequest;
+			expect(secrets(check)).toEqual(values[`acme/${one.slug}`]);
+		}
+		await f.host.commandTransport(f.scope(), async () => undefined, f.signal);
+		const turn = mocked.folderTransports.at(-1) as unknown as LxdCodingFolderCommandTransportOptions;
+		const { profileId: companyId, workerId } = f.claim;
+		const resolved = await turn.secrets?.resolve(
+			{ companyId, workerId, machineId: f.machine.machineId, commandId: randomUUID(), kind: "command" },
+			f.signal,
+		);
+		expect(resolved?.environment).toEqual({
+			...values.home,
+			...values["acme/shop"],
+			PAY_KEY: "pay-key-of-both-CANARY",
+		});
+		taken = "acme/shop";
+		const clock = performance.now.bind(performance);
+		onTestFinished(() => void vi.mocked(performance.now).mockRestore());
+		vi.spyOn(performance, "now").mockImplementation(() => clock() + THREAD_SECRETS_FRESH_MS);
+		const command = { companyId, workerId, machineId: f.machine.machineId, kind: "command" as const };
+		const without = await turn.secrets?.resolve({ ...command, commandId: randomUUID() }, f.signal);
+		expect(without?.environment).toEqual({ ...values.home, PAY_KEY: "pay-key-of-both-CANARY" });
+		const refusals = () => f.logged.filter((event) => event.event === "coding-secrets-refused");
+		expect(refusals()).toEqual([]);
+		expect(without?.refused?.tell()).toHaveLength(1);
+		expect((await turn.secrets?.resolve({ ...command, commandId: randomUUID() }, f.signal))?.refused).toBeUndefined();
+		expect(refusals()).toEqual([
+			{ event: "coding-secrets-refused", workerId, repository: "acme/shop", why: "taken_off", hadSecrets: true },
+		]);
+		const logged = JSON.stringify(f.logged);
+		for (const value of Object.values(values).flatMap((one) => Object.values(one)))
+			expect(logged).not.toContain(value);
+	});
 	it("lands through a session that runs the checks: the switch under the turn's lease, then a run that passes", async () => {
 		const f = await checksFixture();
 		expect(CODING_HOST_RPCS).toContain("qorpera_code_checks_switch");
@@ -6666,51 +6895,63 @@ describe("a run of a repository's checks in the session's machine (own code stor
 		expect(f.ran()).toHaveLength(2);
 	});
 
+	const BUDGET_UNTIL_OUTPUT_IS_READ_MS = 301;
+	const STOP_UNTIL_FOURTH_CANCEL_MS = 303;
+	// WHY: a limit in real milliseconds is over at once on a busy machine. These two end at what the run does: once the output
+	// of its stuck command is read, and at the fourth time it is asked to stop.
+	const limitsByEvents = () => {
+		const real = AbortSignal.timeout.bind(AbortSignal);
+		let over = false;
+		let stopPassedAt = Number.NEGATIVE_INFINITY;
+		let runsOn = (_commandId: string): boolean => false;
+		const passesOnce = (seen: () => boolean, passed = (): void => {}): AbortSignal => {
+			const bound = new AbortController();
+			void (async () => {
+				while (!over && !seen()) await new Promise((resolve) => setTimeout(resolve, 1));
+				passed();
+				bound.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+			})();
+			return bound.signal;
+		};
+		const timeouts = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+			const reads = mocked.guestOutput.mock.calls.length;
+			const cancelled = mocked.guestCancel.mock.calls.length;
+			if (ms === BUDGET_UNTIL_OUTPUT_IS_READ_MS)
+				return passesOnce(() =>
+					mocked.guestOutput.mock.calls
+						.slice(reads)
+						.some(([request]) => runsOn((request as { commandId: string }).commandId)),
+				);
+			if (ms === STOP_UNTIL_FOURTH_CANCEL_MS)
+				return passesOnce(
+					() => mocked.guestCancel.mock.calls.length - cancelled >= 4,
+					() => {
+						stopPassedAt = performance.now();
+					},
+				);
+			return real(ms);
+		});
+		onTestFinished(() => {
+			over = true;
+			timeouts.mockRestore();
+		});
+		return {
+			stuckIs: (given: typeof runsOn) => {
+				runsOn = given;
+			},
+			sinceStopPassed: () => performance.now() - stopPassedAt,
+		};
+	};
+
 	describe("a run whose command does not stop (release review r1, F1)", () => {
-		const BUDGET_UNTIL_OUTPUT_IS_READ_MS = 301;
-		const STOP_UNTIL_FOURTH_CANCEL_MS = 303;
 		const boundedFixture = async (options: { budgetMs?: number } = {}) => {
-			const real = AbortSignal.timeout.bind(AbortSignal);
-			let over = false;
-			let stopPassedAt = Number.NEGATIVE_INFINITY;
-			let runsOn = (_commandId: string): boolean => false;
-			const passesOnce = (seen: () => boolean, passed = (): void => {}): AbortSignal => {
-				const bound = new AbortController();
-				void (async () => {
-					while (!over && !seen()) await new Promise((resolve) => setTimeout(resolve, 1));
-					passed();
-					bound.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
-				})();
-				return bound.signal;
-			};
-			const timeouts = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
-				const reads = mocked.guestOutput.mock.calls.length;
-				const cancelled = mocked.guestCancel.mock.calls.length;
-				if (ms === BUDGET_UNTIL_OUTPUT_IS_READ_MS)
-					return passesOnce(() =>
-						mocked.guestOutput.mock.calls
-							.slice(reads)
-							.some(([request]) => runsOn((request as { commandId: string }).commandId)),
-					);
-				if (ms === STOP_UNTIL_FOURTH_CANCEL_MS)
-					return passesOnce(
-						() => mocked.guestCancel.mock.calls.length - cancelled >= 4,
-						() => {
-							stopPassedAt = performance.now();
-						},
-					);
-				return real(ms);
-			});
-			onTestFinished(() => {
-				over = true;
-				timeouts.mockRestore();
-			});
+			const limits = limitsByEvents();
 			const f = await checksFixture({ ...options, stopMs: STOP_UNTIL_FOURTH_CANCEL_MS });
-			runsOn = (commandId) => {
+			limits.stuckIs((commandId) => {
 				const command = f.commands.get(commandId);
 				return command !== undefined && checkOf(command.run) !== undefined && command.ending.state === "running";
-			};
-			return { ...f, sinceStopPassed: () => performance.now() - stopPassedAt };
+			});
+			return { ...f, sinceStopPassed: limits.sinceStopPassed };
 		};
 		const stuck = async () => {
 			const f = await boundedFixture({ budgetMs: BUDGET_UNTIL_OUTPUT_IS_READ_MS });
@@ -7346,6 +7587,54 @@ describe("a run of a repository's checks in the session's machine (own code stor
 					),
 			};
 		}
+
+		it("would collect a site for a thread's hand-in, which staging asks for none, with its own repository's secrets only", async () => {
+			const values: Record<string, Record<string, string>> = {
+				home: { NOTES_KEY: "notes-key-CANARY-1" },
+				"acme/shop": { SHOP_KEY: "shop-key-CANARY-1", PAY_KEY: "pay-key-of-both-CANARY" },
+				"acme/portal": { PORTAL_KEY: "portal-key-CANARY-1", PAY_KEY: "pay-key-of-both-CANARY" },
+			};
+			const f = await siteFixture({ secrets: {} });
+			f.vault.mockImplementation(async ({ repository }) => {
+				const environment = values[repository ?? "home"] ?? {};
+				const secretIds = Object.fromEntries(
+					Object.entries(environment).map(([name, value]) => [name, `id of ${value}`]),
+				);
+				return { environment, mask: [], ...(repository === undefined ? {} : { secretIds }) };
+			});
+			const things = ["shop", "portal"].map((name) => ({
+				surfaceId: randomUUID(),
+				slug: name,
+				title: name,
+				repository: { host: "qorpera" as const, owner: "acme", name, baseBranch: "main" },
+				subpath: null,
+				started: true,
+				recorded: false,
+				settled: [],
+			}));
+			f.claim.thread = { threadId: randomUUID(), number: 1, round: 1, things };
+			const checkHandIn = vi.fn<CodingThreadRepositories["checkHandIn"]>(async (session, { headSha }, signal) => {
+				const input = { commit: headSha, checks: CHECKS.slice(0, 1), attempt: 1, site: RECIPE };
+				expect(await session.runChecks?.(input, signal)).toMatchObject({ state: "passed", site: MADE });
+				return { outcome: "unchanged" };
+			});
+			Object.assign(f.repositories, { checkHandIn });
+			for (const [place, one] of things.entries()) {
+				await f.host.checkHandIn(
+					f.claim,
+					{ handInId: randomUUID(), headSha: COMMIT, checks: true, ...one },
+					place,
+					f.signal,
+				);
+				const { environment } = f.command("collect");
+				const own = values[`acme/${one.slug}`] as Record<string, string>;
+				expect(environment.QORPERA_SITE_SECRET_NAMES).toBe(Object.keys(own).sort().join(" "));
+				expect(
+					Object.fromEntries(Object.entries(environment).filter(([, value]) => value.includes("CANARY"))),
+				).toEqual(own);
+			}
+			expect(f.kinds().filter((kind) => kind === "collect")).toHaveLength(2);
+		});
 
 		it("takes nothing without a recipe: no command after the checks, no boundary of its own, and no site", async () => {
 			const f = await siteFixture();
@@ -8408,12 +8697,17 @@ describe("a run of a repository's checks in the session's machine (own code stor
 			/** ...and when its start was never answered. */
 			const unanswered = lost("UNCLASSIFIED");
 			/** A fixture whose `kind` never ends by itself, past a budget: its stop is what the test says. */
-			const stuck = async () =>
-				siteFixture({
-					budgetMs: 800,
+			const stuck = async () => {
+				const limits = limitsByEvents();
+				const f = await siteFixture({
+					budgetMs: BUDGET_UNTIL_OUTPUT_IS_READ_MS,
+					stopMs: STOP_UNTIL_FOURTH_CANCEL_MS,
 					boundaries: [CARRIES],
 					...(kind === "collect" ? { collect: { state: "running" } } : { drop: { state: "running" } }),
 				});
+				limits.stuckIs((commandId) => f.commands.get(commandId)?.ending.state === "running");
+				return f;
+			};
 			const cancels = () =>
 				mocked.guestCancel.mock.calls.map(([request]) => (request as { commandId: string }).commandId);
 			/** The guest takes every cancel of `commandId`, and it runs on. */
@@ -11445,6 +11739,198 @@ describe("coding machine load reporting and horizontal overflow (step 5k)", () =
 				"utf8",
 			);
 		});
+	});
+
+	it("keeps one line open for a thread's commands, and gives each the secrets that count when it starts", async () => {
+		const f = await folderFixture();
+		const values: Record<string, Record<string, string>> = {
+			home: {},
+			"acme/shop": { SHOP_KEY: "shop-key-CANARY-1" },
+			"acme/portal": { PORTAL_KEY: "portal-key-CANARY-1" },
+		};
+		let taken = "";
+		let away = false;
+		const environment = vi.fn<CodingEnvironmentSource["environment"]>(async ({ repository }) => {
+			if (away) throw new Error("CODING_ENVIRONMENT_UNAVAILABLE");
+			if (repository !== undefined && repository === taken)
+				throw new CodingRepositoryRefused(repository, "taken_off");
+			const own = values[repository ?? "home"] ?? {};
+			const secretIds = Object.fromEntries(Object.keys(own).map((name) => [name, `id of ${name}`]));
+			return { environment: own, mask: [], ...(repository === undefined ? {} : { secretIds }) };
+		});
+		const logged: Record<string, unknown>[] = [];
+		const host = new LxdCodingExecutorHost({
+			...f.options,
+			folder: { ...f.folder, report: (event: Record<string, unknown>) => void logged.push(event) },
+			commandEnvironment: { environment },
+		});
+		const written: string[] = [];
+		const lines = () => written.join("").split("\n").filter(Boolean);
+		let output: ((chunk: Buffer) => void) | undefined;
+		Object.assign(f.client, {
+			execInstancePipe: vi.fn(async (_p: string, _n: string, request: LxdExecPipeRequest, signal: AbortSignal) => {
+				if (request.command.includes(CODING_MACHINE_CHANNEL.codex) && !request.command.includes("exec-server"))
+					return {
+						exitCode: 0,
+						stdout: Buffer.from(`${CODING_MACHINE_CHANNEL.codexSha256}  ${CODING_MACHINE_CHANNEL.codex}\n`),
+						stderrTail: Buffer.alloc(0),
+					};
+				output = request.stdout as typeof output;
+				const ended = new Promise<void>((resolve) =>
+					signal.addEventListener("abort", () => resolve(), { once: true }),
+				);
+				if (request.stdin && !(request.stdin instanceof Uint8Array))
+					for await (const chunk of request.stdin) written.push(Buffer.from(chunk).toString("utf8"));
+				await ended;
+				return { exitCode: 0, stdout: Buffer.alloc(0), stderrTail: Buffer.alloc(0) };
+			}),
+		});
+		const prepared = await host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		const thing = (name: string) => ({
+			surfaceId: randomUUID(),
+			slug: name,
+			title: name,
+			repository: { host: "qorpera" as const, owner: "acme", name, baseBranch: "main" },
+			subpath: null,
+			started: true,
+			recorded: false,
+			settled: [],
+		});
+		f.claim.thread = { threadId: randomUUID(), number: 1, round: 1, things: [thing("shop"), thing("portal")] };
+		const clock = performance.now.bind(performance);
+		let ahead = 0;
+		onTestFinished(() => void vi.mocked(performance.now).mockRestore());
+		vi.spyOn(performance, "now").mockImplementation(() => clock() + ahead);
+		environment.mockClear();
+
+		const line = await host.openCodingChannel(
+			{
+				workerId: f.claim.workerId,
+				vmId: prepared.vmId,
+				requestId: codingHostId("turn", `${f.claim.workerId}:${f.claim.sequence}`),
+				turn: f.claim.sequence,
+			},
+			"exec",
+			f.signal,
+		);
+		expect(environment).not.toHaveBeenCalled();
+		const received: string[] = [];
+		const reading = (async () => {
+			for await (const one of line.lines) received.push(one);
+		})();
+		const start = (processId: string) =>
+			line.write(
+				JSON.stringify({
+					id: processId,
+					method: "process/start",
+					params: { processId, argv: ["/bin/bash", "-c", "env"], env: {}, tty: false, arg0: null },
+				}),
+			);
+		const sent = async (processId: string) => {
+			await vi.waitFor(() => expect(lines().some((one) => one.includes(`"${processId}"`))).toBe(true));
+			const { params } = JSON.parse(lines().find((one) => one.includes(`"${processId}"`)) as string) as {
+				params: { argv: string[]; env: Record<string, string> };
+			};
+			const secrets = Object.entries(params.env).filter(([name]) => name.endsWith("_KEY"));
+			return { argv: params.argv, secrets: Object.fromEntries(secrets), home: params.env.HOME };
+		};
+		const says = (processId: string, text: string) =>
+			output?.(
+				Buffer.from(
+					`${JSON.stringify({ method: "process/output", params: { processId, stream: "stdout", chunk: Buffer.from(text).toString("base64") } })}\n${JSON.stringify({ method: "process/exited", params: { processId, exitCode: 0 } })}\n`,
+				),
+			);
+		const heard = (processId: string) =>
+			received
+				.map((one) => JSON.parse(one) as { method: string; params: { processId: string; chunk: string } })
+				.filter((one) => one.method === "process/output" && one.params.processId === processId)
+				.map((one) => Buffer.from(one.params.chunk, "base64").toString("utf8"))
+				.join("");
+
+		start("c1");
+		start("c2");
+		line.write(JSON.stringify({ id: 9, method: "process/terminate", params: { processId: "c2" } }));
+		expect((await sent("c1")).secrets).toEqual({ ...values["acme/shop"], ...values["acme/portal"] });
+		await vi.waitFor(() => expect(lines()).toHaveLength(3));
+		expect(lines().map((one) => (JSON.parse(one) as { method: string }).method)).toEqual([
+			"process/start",
+			"process/start",
+			"process/terminate",
+		]);
+		expect(environment).toHaveBeenCalledTimes(3);
+
+		taken = "acme/portal";
+		ahead += THREAD_SECRETS_FRESH_MS;
+		start("c3");
+		expect(await sent("c3")).toMatchObject({ secrets: values["acme/shop"], home: expect.stringContaining("/home/") });
+		start("c4");
+		await sent("c4");
+		says("c3", "shop-key-CANARY-1 portal-key-CANARY-1 ");
+		await vi.waitFor(() => expect(heard("c3")).toContain("*** *** "));
+		says("c4", "done");
+		await vi.waitFor(() => expect(heard("c4")).toBe("done"));
+		expect(heard("c3")).toContain("the secrets of acme/portal are gone, because it was taken off the company");
+		const refusals = () => logged.filter((event) => event.event === "coding-secrets-refused");
+		expect(refusals()).toHaveLength(1);
+
+		away = true;
+		ahead += THREAD_SECRETS_KEPT_MS;
+		start("c5");
+		const stopped = await sent("c5");
+		expect(stopped.secrets).toEqual({});
+		expect(stopped.argv.join(" ")).toContain("no earlier one counts any more");
+		expect(stopped.argv).not.toContain("env");
+		away = false;
+		ahead += THREAD_SECRETS_FRESH_MS;
+		start("c6");
+		expect((await sent("c6")).secrets).toEqual(values["acme/shop"]);
+		expect(refusals()).toHaveLength(1);
+
+		taken = "";
+		ahead += THREAD_SECRETS_FRESH_MS;
+		const sends = vi.spyOn(f.folder.control, "secrets").mockClear();
+		let letGo: () => void = () => {};
+		sends.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					letGo = () => resolve(null);
+				}),
+		);
+		start("c7");
+		await vi.waitFor(() => expect(sends).toHaveBeenCalledOnce());
+		line.write(JSON.stringify({ id: 10, method: "process/terminate", params: { processId: "c1" } }));
+		line.write(JSON.stringify({ id: 11, method: "process/terminate", params: { processId: "c7" } }));
+		await vi.waitFor(() => expect(lines().at(-1)).toContain('"c1"'));
+		taken = "acme/portal";
+		ahead += THREAD_SECRETS_FRESH_MS;
+		start("c8");
+		expect((await sent("c8")).secrets).toEqual(values["acme/shop"]);
+		expect(lines().some((one) => one.includes('"c7"'))).toBe(false);
+		letGo();
+		expect((await sent("c7")).secrets).toEqual(values["acme/shop"]);
+		await vi.waitFor(() => expect(JSON.parse(lines().at(-1) as string)).toMatchObject({ id: 11 }));
+
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			sends.mockImplementationOnce(
+				(_machine, checked) =>
+					new Promise((_resolve, reject) =>
+						checked.addEventListener("abort", () => reject(checked.reason), { once: true }),
+					),
+			);
+			start("c9");
+			await vi.advanceTimersByTimeAsync(24_900);
+			expect(lines().some((one) => one.includes('"c9"'))).toBe(false);
+			await vi.advanceTimersByTimeAsync(200);
+			const late = lines().find((one) => one.includes('"c9"')) as string;
+			expect(late).toContain("the secrets of this turn could not be set");
+			expect(late).not.toContain("CANARY");
+		} finally {
+			vi.useRealTimers();
+		}
+
+		await line.close();
+		await reading;
 	});
 
 	it("opens pinned exec and sftp coding channels with vault secret masking, folder release gating, and endTurn cleanup", async () => {

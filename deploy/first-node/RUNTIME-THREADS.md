@@ -41,6 +41,29 @@ database (section 4).
 The first migration holds `qorpera_surface_sessions` while it runs, 66 ms on the test database, and gives up after waiting 3 s for it. Then
 nothing has changed, and it can be run again.
 
+Each repository's own secrets need `20261001526000_thread_secrets.sql` (test 1523) and the company's secret broker of the same release.
+Those two may go out in either order while no thread runs. Without one of them a thread's shell and the checks of its hand-ins do not
+start where the company has a broker. The turn's context then carries `threadSecrets`. Only the runtime of #2706 (from
+8295dc26a) can read it, so that one goes live before the first thread. A turn without a thread never carries it.
+
+A secret that is taken away, released or changed counts for commands that start at most 30 seconds later, in a round that runs too.
+While the broker does not answer, its last answer counts for two minutes at most.
+
+
+### On a real coding machine
+
+Two things, their hand-ins and their secrets on a throwaway node inside a test machine, as root. It needs 40 GB of disk, about 9 GB
+of memory and an hour, and must end in `THREADS PROVEN`. `P3_PIECES` keeps the built images for the next run of the same tree.
+`P3_THREADS=short` plays an ordinary turn and one round only: a command each through the channel and the folder transport, a thing
+taken off in between, and a hand-in with its check.
+`P3_INTERFACE=1` in the place of `P3_THREADS=1` plays an Interface session's turns, `P3_INTERFACE=moved` a session whose branch is moved
+because another change landed; both end in `INTERFACE PROVEN`.
+
+```sh
+QORPERA_CODING_CODEX=<the pinned Codex> P3_CODE_HOST=1 P3_THREADS=1 P3_PIECES=/var/tmp/<folder> \
+  bash deploy/coding-worker/test/prove-coding-session-vm.sh
+```
+
 ## 2. Is the company ready?
 
 ```sql
@@ -254,6 +277,10 @@ from public.qorpera_thread_hand_ins as hand_in where hand_in.thread_id = '<threa
 | `needs_you` | It asks something, or its work waits for a yes; `why` names it. A member answers in the app, and it goes on by itself |
 | `rests` | The last round moved nothing. It goes on at `rests_until` |
 | `stopped` | `why` says what: the plan, its share, a sign-in, no hours, paused, no machine, or how the last round broke |
+| `coding-secrets-refused` in the executor's log | `repository` was taken off the company (`taken_off`) or from the agent (`not_granted`). The round goes on without its secrets and was told so in its shell. `hadSecrets` true: it happened while the round ran. False: it was so before, and every round says it until the agent gets the repository back or the thing is archived |
+| A command of a thread ends with 126 and says that the vault gives no answer | The company's secret broker has given no usable answer, and no earlier one of the last two minutes is there. Look at the broker, not at the thread: nothing was refused, and commands start again by themselves once it answers |
+| A name stays unset in a round although one thing has it | Another thing has a secret of that name too: a different one, or one that is not released |
+| `coding-turn-error` with the stage `claim` in the executor's log | A claim could not be read. The turn has ended with a word; the cause is in the line, and it is a fault to mend |
 | `back` | Three rounds moved nothing, or five broke off. A person changes its goal or starts it again in the app |
 | `paused`, `stopping`, `ended` | A person did that |
 

@@ -108,6 +108,7 @@ export interface CodingHostAttached {
 }
 
 export interface CodingHostPrepared extends CodingHostAttached {
+	readonly turnOf?: CodingHostPrepared;
 	scope: CloudCodingCommandScope;
 	bootId: string;
 	guestConfigSha256: string;

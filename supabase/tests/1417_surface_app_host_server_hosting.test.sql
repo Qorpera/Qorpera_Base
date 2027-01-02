@@ -71,7 +71,7 @@ declare
 	v_function text;
 begin
 	foreach v_function in array array[
-		'public.qorpera_surface_site_deployment_register(uuid,text,text,jsonb,integer,bigint,boolean,boolean,text,text,text,text,integer,text,integer,integer,numeric,text,jsonb,boolean)',
+		'public.qorpera_surface_site_deployment_register(uuid,text,text,jsonb,integer,bigint,boolean,boolean,text,text,text,text,integer,text,integer,integer,numeric,text,jsonb,boolean,boolean)',
 		'public.qorpera_surface_site_deployment_set_upstream(uuid,text)',
 		'public.qorpera_surface_stale_app_deployments_due(integer)',
 		'public.qorpera_surface_app_deployment_mark_stopped(uuid,text,boolean,boolean,boolean)',

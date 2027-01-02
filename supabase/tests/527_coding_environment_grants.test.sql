@@ -357,7 +357,7 @@ declare
 	v_revoke text := pg_get_functiondef('public.qorpera_revoke_cloud_secret(uuid,uuid)'::regprocedure);
 	v_enter text := pg_get_functiondef('public.qorpera_folder_member_change_enter(uuid,uuid,text)'::regprocedure);
 	v_broker text := pg_get_functiondef(
-		'public.qorpera_authorize_coding_environment(uuid,text,uuid,uuid,text)'::regprocedure);
+		'public.qorpera_authorize_coding_environment(uuid,text,uuid,uuid,text,text)'::regprocedure);
 	v_names integer := position('qorpera_coding_environment_name_allowed' in v_begin);
 	v_lock integer;
 begin

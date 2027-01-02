@@ -10,10 +10,21 @@ import {
 	SURFACE_MAX_CHANGE_PATH_CHARS,
 	SURFACE_MAX_CHANGE_PATHS,
 	surfaceChangePaths,
+	type ThreadCheckout,
+	type ThreadCheckoutFailed,
+	type ThreadClaim,
+	type ThreadHandInChecked,
+	type ThreadHandInToCheck,
 	UUID_PATTERN,
 } from "@qorpera/contracts";
 import { withAbortScope, withAbortScopes, withTimeoutScope } from "./abort-scope.ts";
 import { type AppAutoRedeployHooks, parseAppDeployConfig, runPostLandAppAutoRedeploy } from "./app-auto-redeploy.ts";
+import {
+	holdHandedIn,
+	parseThreadClaim,
+	parseThreadHandInsToCheck,
+	thingsNotCheckedOut,
+} from "./coding-thread-repositories.ts";
 import type { CompanyMachineSecretsManager } from "./company-machine-secrets.ts";
 import type {
 	SurfacePreviewBuildOutcome,
@@ -51,6 +62,9 @@ export const CODING_EXECUTOR_RPCS = [
 	"qorpera_check_surface_preview_build",
 	"qorpera_begin_surface_preview_build",
 	"qorpera_complete_surface_preview_build",
+	"qorpera_thread_checked_out",
+	"qorpera_thread_hand_ins_to_check",
+	"qorpera_thread_hand_in_checked",
 ] as const;
 /** The turn cannot have its member's machine yet (a full node, a machine being
  * removed, the session still on another machine): it waits in the queue. */
@@ -192,6 +206,17 @@ const SAVE_UNCHECKED = `The save was refused: a file this session wrote in the c
 /** The kernel takes a turn's summary of at most this many UTF-8 bytes (qorpera_complete_coding_turn), and refuses a
  * longer one: the report then never lands, and the turn's lease lapses. */
 const SUMMARY_BYTES = 4000;
+const NO_RESULTS = {
+	p_needs: null,
+	p_pull_request: null,
+	p_checks: null,
+	p_artifacts: null,
+	p_harness_session_ref: null,
+	p_files_changed: null,
+	p_options: null,
+} as const;
+const CLAIM_UNREAD =
+	"Nothing of this turn was started: what Qorpera sent for it could not be read by the coding machine's service. The work is kept as it was. This is a fault of Qorpera's, and its operators have a line about it in their log.";
 /** `text` cut to at most `bytes` UTF-8 bytes, whole characters only. */
 export function withinBytes(text: string, bytes: number): string {
 	if (Buffer.byteLength(text) <= bytes) return text;
@@ -326,6 +351,21 @@ export function landRefusal(
 			return undefined;
 	}
 }
+export function handInRefusal(baseBranch: string, error: unknown): string {
+	if (error instanceof CodingLandRefused) return error.summary;
+	if (error instanceof CodingLandConflict) return landConflict(baseBranch, error.paths, error.messages);
+	if (error instanceof CodingSaveRefused) return error.unchecked ? SAVE_UNCHECKED : SAVE_REFUSAL;
+	return folderRefused(error) ? PUBLICATION_FOLDER_REFUSED : publicationUnfinished(error);
+}
+
+function folderRefused(error: unknown): boolean {
+	return (
+		error instanceof Error &&
+		(error.message === "CODING_FOLDER_BOUNDARY_HELD:UNSAVED_REFUSED" ||
+			error.message === "CODING_FOLDER_BOUNDARY_HELD:UNSAVED_DENIED")
+	);
+}
+
 /** A publication that failed for another reason than a refusal (the step's own code is in the executor's log). */
 export const PUBLICATION_UNFINISHED =
 	"Handing in the work did not finish, so it may not have reached the repository yet. The work is kept on the session's branch; finishing again hands it in. [code=CODING_PUBLICATION_UNFINISHED]";
@@ -411,6 +451,7 @@ export interface CodingSessionClaim {
 	followUp: string | null;
 	surfaceSession?: CodingSurfaceSessionClaim;
 	previewBuilder?: true;
+	thread?: ThreadClaim;
 }
 
 export interface CodingPreviewBuild {
@@ -509,6 +550,7 @@ export interface CodingTurnState {
 export interface CodingWorkspace {
 	vmId: string;
 	baseSha: string | null;
+	checkouts?: readonly (ThreadCheckout | ThreadCheckoutFailed)[];
 }
 export interface CodingExecutorPublication {
 	readonly pullRequest: CloudCodingPullRequest | null;
@@ -567,6 +609,13 @@ export interface CodingExecutorHost {
 		submission: Extract<CodingSubmission, { kind: "finish" }>,
 		signal: AbortSignal,
 	): Promise<CodingExecutorPublication>;
+	handInsSaved?(claim: CodingSessionClaim, signal: AbortSignal): Promise<void>;
+	checkHandIn?(
+		claim: CodingSessionClaim,
+		handIn: ThreadHandInToCheck,
+		place: number,
+		signal: AbortSignal,
+	): Promise<ThreadHandInChecked>;
 	/** A turn that failed, or must wait for its machine, before recording its
 	 * session's attachment unplugs what it hot-plugged, with or without the
 	 * lease. An attached session is the keeper's. */
@@ -602,6 +651,8 @@ function optionalText(value: unknown, maximum = 8192): string | null {
 	return value === null || value === undefined ? null : text(value, maximum);
 }
 
+class CodingClaimLapsed extends Error {}
+
 export function parseCodingSessionClaim(value: unknown): CodingSessionClaim {
 	const item = codingRecord(value, "Invalid coding claim");
 	const dispatch = codingRecord(item.dispatch, "Invalid coding claim");
@@ -612,7 +663,6 @@ export function parseCodingSessionClaim(value: unknown): CodingSessionClaim {
 		) ||
 		typeof item.leaseUntil !== "string" ||
 		!Number.isFinite(Date.parse(item.leaseUntil)) ||
-		Date.parse(item.leaseUntil) <= Date.now() ||
 		!Number.isSafeInteger(item.sequence) ||
 		Number(item.sequence) < 1 ||
 		!isCloudCodingHarness(item.harness) ||
@@ -623,6 +673,7 @@ export function parseCodingSessionClaim(value: unknown): CodingSessionClaim {
 		!dispatch.goal.trim()
 	)
 		throw new Error("Invalid coding claim");
+	if (Date.parse(item.leaseUntil) <= Date.now()) throw new CodingClaimLapsed("Invalid coding claim");
 	const workspaceKind: CodingWorkspaceKind =
 		item.workspaceKind === undefined
 			? "git_repo"
@@ -686,6 +737,7 @@ export function parseCodingSessionClaim(value: unknown): CodingSessionClaim {
 		followUp: optionalText(item.followUp, 8192),
 		...(surfaceSession ? { surfaceSession } : {}),
 		...(dispatch.kind === PREVIEW_BUILDER_KIND ? { previewBuilder: true as const } : {}),
+		...(item.thread === undefined || item.thread === null ? {} : { thread: parseThreadClaim(item.thread) }),
 	};
 }
 
@@ -812,7 +864,7 @@ function answerBefore<T>(call: () => Promise<T>, signal: AbortSignal): Promise<T
  * lease is another's): the kernel wrote what happened, and nothing is left for the executor to report. */
 export type CodingTurnOutcome = "completed" | "blocked" | "failed" | "deferred" | "released" | "recovery-required";
 /** Where a reported error happened. `watch`: a read of the running turn that stayed lost, which the turn outlives. */
-export type CodingReportStage = "turn" | "stop" | "defer" | "publish" | "watch" | "redeploy" | "complete";
+export type CodingReportStage = "claim" | "turn" | "stop" | "defer" | "publish" | "watch" | "redeploy" | "complete";
 
 /** Claims coding session turns and runs each to its end, many at once: every
  * member's sessions share that member's machine, and the node's capacity is
@@ -874,11 +926,46 @@ export class CloudCodingExecutor {
 			),
 		);
 		if (value === null) return { state: "idle" };
-		const claim = parseCodingSessionClaim(value);
+		let claim: CodingSessionClaim;
+		try {
+			claim = parseCodingSessionClaim(value);
+		} catch (error) {
+			// WHY: a lease that is over by this clock says nothing about the claim. And one release that reads claims wrongly
+			// must not fail the waiting turns of every company: only a thread's turn ends here, the others wait for the repair.
+			if (error instanceof CodingClaimLapsed || !isRecord(value) || !value.thread) throw error;
+			this.#reported("claim", error);
+			if (!(await this.#endsUnread(value, signal))) throw error;
+			return { state: "claimed", turn: Promise.resolve("failed") };
+		}
 		const turn = withAbortScope(signal, (scoped) => this.#turn(claim, sent, scoped));
 		this.#turns.add(turn);
 		void turn.finally(() => this.#turns.delete(turn)).catch(() => undefined);
 		return { state: "claimed", turn };
+	}
+	// WHY: the session is leased already. Left alone it would be claimed again when the lease lapses, and fail again the
+	// same way, and nobody would be told.
+	async #endsUnread(value: unknown, signal: AbortSignal): Promise<boolean> {
+		const { workerId, leaseToken } = (value ?? {}) as { workerId?: unknown; leaseToken?: unknown };
+		if (![workerId, leaseToken].every((id) => typeof id === "string" && UUID_PATTERN.test(id))) return false;
+		try {
+			await withTimeoutScope(signal, 10000, (asking) =>
+				this.#control.call(
+					"qorpera_complete_coding_turn",
+					{
+						p_worker_id: workerId,
+						p_lease_token: leaseToken,
+						p_outcome: "failed",
+						p_summary: CLAIM_UNREAD,
+						...NO_RESULTS,
+					},
+					asking,
+				),
+			);
+			return true;
+		} catch (error) {
+			this.#reported("complete", error);
+			return false;
+		}
 	}
 	/** Every running turn has ended (after a shutdown, each has ended its turn;
 	 * attached sessions stay for the next process to keep, within their deadline). */
@@ -1047,13 +1134,7 @@ export class CloudCodingExecutor {
 						p_outcome: outcome,
 						// By bytes, as the kernel counts them: a longer summary is refused, and the report would never land.
 						p_summary: withinBytes(words, SUMMARY_BYTES),
-						p_needs: null,
-						p_pull_request: null,
-						p_checks: null,
-						p_artifacts: null,
-						p_harness_session_ref: null,
-						p_files_changed: null,
-						p_options: null,
+						...NO_RESULTS,
 						...extra,
 					};
 					for (let attempt = 1; ; attempt++) {
@@ -1080,6 +1161,57 @@ export class CloudCodingExecutor {
 						const view = codingRecord(answer, "Coding completion unconfirmed");
 						if (view.workerId !== claimed.workerId) throw new Error("Coding completion unconfirmed");
 						return true;
+					}
+				};
+				let handInsChecked = 0;
+				const handInsToCheck = async (): Promise<readonly ThreadHandInToCheck[] | null> => {
+					try {
+						return parseThreadHandInsToCheck(await again("qorpera_thread_hand_ins_to_check", args, undefined, 2));
+					} catch (error) {
+						if (active.aborted) throw error;
+						this.#reported("publish", error);
+						return null;
+					}
+				};
+				const answerHandIns = async (phase: { p_phase?: "publishing" }): Promise<void> => {
+					const handIns = await handInsToCheck();
+					if (!handIns?.length) return;
+					try {
+						await progress({ ...phase, p_last_step: CODING_STAGING_STEP });
+					} catch (error) {
+						if (active.aborted) throw error;
+						this.#reported("publish", error);
+					}
+					let unsaved: { error: unknown } | undefined;
+					try {
+						if (!this.#host.handInsSaved) throw new Error("CODING_REPOSITORY_NOT_HERE");
+						await this.#host.handInsSaved(claimed, active);
+					} catch (error) {
+						unsaved = { error };
+					}
+					for (const handIn of handIns) {
+						let checked: ThreadHandInChecked;
+						try {
+							active.throwIfAborted();
+							if (unsaved) throw unsaved.error;
+							if (!this.#host.checkHandIn) throw new Error("CODING_REPOSITORY_NOT_HERE");
+							checked = await this.#host.checkHandIn(claimed, handIn, handInsChecked++, active);
+						} catch (error) {
+							if (active.aborted) throw error;
+							this.#reported("publish", error);
+							checked = { outcome: "refused", says: handInRefusal(handIn.repository.baseBranch, error) };
+						}
+						try {
+							await again(
+								"qorpera_thread_hand_in_checked",
+								{ ...args, p_hand_in_id: handIn.handInId, p_checked: checked },
+								undefined,
+								2,
+							);
+						} catch (error) {
+							if (active.aborted) throw error;
+							this.#reported("publish", error);
+						}
 					}
 				};
 				// The end of every turn: nothing more starts or publishes for it. The
@@ -1134,6 +1266,14 @@ export class CloudCodingExecutor {
 						await finishBuild(null, "none");
 						return "completed";
 					}
+				}
+				let leftOpen = false;
+				if (claimed.thread) {
+					// WHY: a hand-in left open is checked on the branch it was made on, so its repository is moved only in a later
+					// round, once it has been answered.
+					const open = await handInsToCheck();
+					leftOpen = open === null || open.length > 0;
+					claimed.thread = holdHandedIn(claimed.thread, open);
 				}
 				let workspace: CodingWorkspace;
 				try {
@@ -1231,6 +1371,7 @@ export class CloudCodingExecutor {
 					await finishBuild(build.buildId, "failed", { errorDetail: result.errorDetail });
 					return "failed";
 				}
+				if (leftOpen) await answerHandIns({});
 				// 2. The model turn: admitted through the wake bus under the owner's sponsor.
 				// Wake admission never waits for its company's row, and every agent tool
 				// call holds that row for its whole transaction, so begin is refused as
@@ -1261,6 +1402,10 @@ export class CloudCodingExecutor {
 							},
 						],
 					});
+					if (claimed.thread) {
+						const checkouts = workspace.checkouts ?? thingsNotCheckedOut(claimed.thread);
+						await again("qorpera_thread_checked_out", { ...args, p_checkouts: checkouts }, admitBy, 2);
+					}
 					begun = codingRecord(
 						await again("qorpera_begin_coding_turn", admission, admitBy),
 						"Coding turn admission unconfirmed",
@@ -1342,6 +1487,7 @@ export class CloudCodingExecutor {
 				} finally {
 					unsubscribeTurnWake?.();
 				}
+				if (claimed.thread) await answerHandIns({ p_phase: "publishing" });
 				// 3. What the harness left behind decides the outcome; prose never does.
 				const submission = turn.submission;
 				if (submission?.kind === "finish" && turn.jobStatus === "completed") {
@@ -1437,11 +1583,7 @@ export class CloudCodingExecutor {
 						// as "the executor stopped responding". The work stays on the session's branch, and every publication
 						// step checks what an earlier one did, so a later finish hands the same commit in again.
 						this.#reported("publish", error);
-						if (
-							error instanceof Error &&
-							(error.message === "CODING_FOLDER_BOUNDARY_HELD:UNSAVED_REFUSED" ||
-								error.message === "CODING_FOLDER_BOUNDARY_HELD:UNSAVED_DENIED")
-						) {
+						if (folderRefused(error)) {
 							await complete("failed", PUBLICATION_FOLDER_REFUSED);
 							return "failed";
 						}
