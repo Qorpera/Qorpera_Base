@@ -36,11 +36,15 @@ comment on function public.qorpera_folder_coding_protected(text) is
 -- WHY: the platform saves what a page's change holds, and it may write where no session may. So a page's folder lies where a company keeps its own work. A page that is only named like another place gets a folder of its own.
 create function public.qorpera_surface_folder_kept_out()
 returns trigger language plpgsql security definer set search_path = '' as $$
-declare v_key constant text := public.qorpera_folder_key(btrim(new.folder_root, '/ '));
+declare v_key constant text := public.qorpera_folder_key(btrim(new.folder_root, '/ ')); v_n integer := 1;
 begin
-	if split_part(v_key, '/', 1) not in ('qorperaos', 'code', 'members', 'bank', 'hooks', 'digital-post') and not coalesce(public.qorpera_folder_path_reserved(v_key), false) then return new; end if;
+	if split_part(v_key, '/', 1) not in ('qorperaos', 'code', 'members', 'bank', 'hooks', 'digital-post') and v_key <> 'surfaces' and not coalesce(public.qorpera_folder_path_reserved(v_key), false) then return new; end if;
 	if tg_op = 'INSERT' and v_key = public.qorpera_folder_key(new.slug) then
 		new.folder_root := 'surfaces/' || new.slug;
+		while exists (select 1 from public.qorpera_surfaces as page where page.profile_id = new.profile_id and public.qorpera_folder_key(btrim(page.folder_root, '/ ')) = public.qorpera_folder_key(new.folder_root)) loop
+			v_n := v_n + 1;
+			new.folder_root := format('surfaces/%s-%s', new.slug, v_n);
+		end loop;
 		return new;
 	end if;
 	raise exception 'A page cannot show the folder %. Choose another one, such as surfaces/%', left(btrim(new.folder_root), 100), new.slug using errcode = '22023';

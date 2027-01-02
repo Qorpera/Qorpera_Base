@@ -123,8 +123,14 @@ begin
 		id, profile_id, slug, title, surface_group, archetype, status, icon, source_kind, folder_root, created_by_user_id
 	) values
 		(v_surface_id, v_profile, 'product-preview-test', 'Product Preview Test', 'products', 'studio', 'active', 'box', 'folder', 'surfaces/product-preview-test', v_user1),
-		(v_locked_surface_id, v_profile, 'locked-preview-test', 'Locked Preview Test', 'products', 'studio', 'active', 'box', 'folder', 'locked', v_user1),
-		(v_secret_surface_id, v_profile, 'secret-preview-test', 'Secret Preview Test', 'products', 'studio', 'active', 'box', 'folder', 'secrets', v_user1);
+		(v_locked_surface_id, v_profile, 'locked-preview-test', 'Locked Preview Test', 'products', 'studio', 'active', 'box', 'folder', 'locked', v_user1);
+	-- WHY: no page is made on such a folder since 20261001551000. One from before is held all the same.
+	set local session_replication_role = replica;
+	insert into public.qorpera_surfaces (
+		id, profile_id, slug, title, surface_group, archetype, status, icon, source_kind, folder_root, created_by_user_id, applies_directly
+	) values
+		(v_secret_surface_id, v_profile, 'secret-preview-test', 'Secret Preview Test', 'products', 'studio', 'active', 'box', 'folder', 'secrets', v_user1, true);
+	set local session_replication_role = origin;
 
 	insert into public.qorpera_surface_sessions (
 		id, profile_id, surface_id, title, prompt, created_by_user_id

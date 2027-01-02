@@ -748,8 +748,8 @@ The automatic review (2026-09-25 amendment) is unchanged:
   > member's yes, follows the same rule: it is refused when it is staged. The
   > file's name alone counts. A page's folder is never in `QorperaOS/`, `code/`,
   > `members/`, `bank/`, `hooks/` or `digital-post/`, nor in a place the folder
-  > keeps for itself; a page that is only named like one gets
-  > `surfaces/<name>/`.
+  > keeps for itself, nor `surfaces/` as a whole; a page that is only named like
+  > one gets a folder of its own, `surfaces/<name>/`.
   >
   > Still written by coding sessions: `QorperaOS/surfaces/<name>/lessons.md`,
   > which later sessions on that page read; a file that a member's `CLAUDE.md`

@@ -35,7 +35,7 @@ create function pg_temp.pf_write(p_path text) returns jsonb language sql as $$ s
 do $$
 declare v_page uuid; v_session uuid; v_mission uuid; v_case text; v_no constant text := ' is for members to decide, and a change of this page goes live without their yes. Leave it out and put the whole new text in your summary';
 begin
-	foreach v_case in array array['QorperaOS', 'QorperaOS/vision', 'qorperaos/Skills', '/QorperaOS/vision/', 'code', 'code/acme/app/main', 'members', 'Members/somebody/private', 'bank', 'hooks/orders', 'digital-post', 'inbox', 'sales/.git'] loop
+	foreach v_case in array array['QorperaOS', 'QorperaOS/vision', 'qorperaos/Skills', '/QorperaOS/vision/', 'code', 'code/acme/app/main', 'members', 'Members/somebody/private', 'bank', 'hooks/orders', 'digital-post', 'inbox', 'sales/.git', 'surfaces', 'Surfaces/'] loop
 		perform pg_temp.pf_is('1: no page is made on ' || v_case, pg_temp.pf_root(v_case), format('A page cannot show the folder %s. Choose another one, such as surfaces/page-%s', v_case, left(md5(v_case), 8)));
 	end loop;
 	foreach v_case in array array['surfaces/brand', 'brand', 'codebook', 'sales/QorperaOS', 'sales/members'] loop
@@ -44,6 +44,9 @@ begin
 	foreach v_case in array array['members', 'bank', 'hooks', 'code', 'inbox', 'team'] loop
 		perform pg_temp.pf_is('1: a page named ' || v_case, pg_temp.pf_lies(pg_temp.pf_page(v_case, v_case)), case when v_case = 'team' then 'team' else 'surfaces/' || v_case end);
 	end loop;
+	perform pg_temp.pf_page('two-shows', 'surfaces/trail');
+	perform pg_temp.pf_page('three-shows', 'surfaces/trail-2');
+	perform pg_temp.pf_is('1: one that another page shows is left to it', pg_temp.pf_lies(pg_temp.pf_page('trail', 'trail')) || ' ' || pg_temp.pf_lies(pg_temp.pf_page('surfaces', 'surfaces')), 'surfaces/trail-3 surfaces/surfaces');
 	perform set_config('request.jwt.claims', '{"role":"authenticated","sub":"85600000-0000-4000-8000-000000000001"}', true);
 	perform pg_temp.pf_is('1: also when a member makes it', pg_temp.pf_lies((public.qorpera_create_surface(p_company_id => pg_temp.pf_company(), p_title => 'Digital post', p_archetype => 'studio') ->> 'id')::uuid), 'surfaces/digital-post');
 	v_page := pg_temp.pf_page('strategy-two', 'surfaces/two');
