@@ -148,7 +148,8 @@ with E3; a node that already runs the exit takes E3 as in "Adding E3 to a node t
 1. `apt-get install --no-install-recommends dnsmasq-base conntrack python3` (and `nfs-common`, already on the nodes
    for their other NAS mounts).
 2. `groupadd --system qorpera-agent-plug` (before the first `up`, which gives the client map directories to it).
-3. The NAS, for nodes that send their logs there: the share and its marker (once, for both nodes), this node's mount and its `QORPERA_AGENT_EXIT_NAS_DIR`
+3. The logs' second place: `QORPERA_AGENT_EXIT_NAS_DIR=none` in `/etc/default/qorpera-agent-exit` on a node that keeps
+   them itself ("The logs on the NAS", below), or the NAS: the share and its marker (once, for both nodes), this node's mount and its `QORPERA_AGENT_EXIT_NAS_DIR`
    line ("The logs on the NAS", below). `findmnt /srv/qorpera/agent-exit-logs` shows `192.168.1.40`, and the marker
    is there.
 4. From a checkout at the merged head, with its dependencies installed (`npm ci --ignore-scripts`):
@@ -286,10 +287,12 @@ is there.
 
 ## The logs on the NAS (E3)
 
-The share is optional. A node without a `QORPERA_AGENT_EXIT_NAS_DIR` line keeps its logs itself, under the cap and the 90
-days above. `ship.json` (`"logs"`) and `X status` then say "on this host only", the exit is healthy, and a lookup says that
-the other nodes were not searched. A folder that is set and cannot be used is a fault: at once when it is not an absolute
-path, and once a file has waited more than 24 hours when the share does not answer. The shipper's timer runs either way.
+The share is optional, and a node says so itself: with `QORPERA_AGENT_EXIT_NAS_DIR=none` in
+`/etc/default/qorpera-agent-exit` it keeps its logs, under the cap and the 90 days above. `ship.json` (`"logs"`) and
+`X status` then say "on this host only", the exit is healthy, and a lookup says that the other nodes were not searched.
+Under its cap such a node may delete the only copy before its 90 days; `logs.json` (`deletedEarly`) and `X status` count
+those files. Without the line, or with a value that is neither `none` nor an absolute path, the exit is not healthy at
+once; a share that does not answer makes it so once a file has waited more than 24 hours. The shipper's timer always runs.
 
 Every 5 minutes the shipper (`X ship`, the ship timer) copies to the NAS what the tender sealed: the connection log's
 and the client history's parts, the DNS record's parts, the counts and the deletion records, oldest day first. Each copy
@@ -364,8 +367,8 @@ read-back and tried again next pass.
 minute while it runs. Errors do not make the exit unhealthy by themselves: the NAS not mounted (no mount point there, or
 no marker in it), a file on
 the NAS with other content, a copy that read back wrong, the NAS not answering, a pass that did not finish. Problems
-do: a NAS folder that is set but is not an absolute path, or a file that has waited more than 24 hours (with the last
-error).
+do: no setting, a setting that is neither an absolute path nor `none`, or a file that has waited more than 24 hours (with
+the last error).
 
 ### Who used this address
 

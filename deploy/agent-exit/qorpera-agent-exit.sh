@@ -487,7 +487,8 @@ status() {
 	in_exit nft list set $EXIT_TABLE dropped
 	[[ ! -e $run_dir/brake.json ]] || cat "$run_dir/brake.json"
 	in_exit nft list map $EXIT_TABLE dns_port
-	echo "logs: on this host $([[ -n $nas_dir ]] && echo "and the NAS ($nas_dir)" || echo "only"), at most $log_cap bytes and 90 days"
+	echo "logs: $(sed -n 's/.*"logs":"\([^"]*\)".*/\1/p' "$run_dir/ship.json" 2>/dev/null), at most $log_cap bytes and 90 days;" \
+		"$(sed -n 's/.*"deletedEarly":\([0-9]*\).*/\1/p' "$run_dir/logs.json" 2>/dev/null) files deleted before their 90 days"
 }
 
 login_tmp=

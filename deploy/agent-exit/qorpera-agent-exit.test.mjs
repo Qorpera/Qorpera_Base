@@ -2830,7 +2830,7 @@ describe("the logs on the NAS", { skip: pythonUsable ? false : "needs Python 3.1
 		assert.deepEqual([fixed.status, fixed.result.shipped, fixed.result.problems], [0, 1, []]);
 	});
 
-	test("a NAS folder that is not a mount point, or has no marker, is never written to; without one the logs stay here, and one written wrong is a problem at once", () => {
+	test("a NAS folder that is not a mount point, or has no marker, is never written to; with none the logs stay here, and without a setting, or with one written wrong, it is a problem at once", () => {
 		const a = node("unmounted");
 		writeFileSync(join(a.log, `flows-${day}.jsonl`), lines([opened("10.210.1.1", t0 + 150)]));
 		assert.equal(tend(a, t0 + DAY + 3 * 3600).status, 0);
@@ -2849,29 +2849,42 @@ describe("the logs on the NAS", { skip: pythonUsable ? false : "needs Python 3.1
 		assert.match(r.result.errors[0], /^the last pass did not finish/);
 		assert.match(r.result.errors[1], /has no \.qorpera-agent-exit-logs: the NAS is not mounted there$/);
 		assert.deepEqual(readdirSync(a.nas), []);
-		const none = ship(a, t0 + DAY + 4 * 3600, "node-a", "");
+		const none = ship(a, t0 + DAY + 4 * 3600, "node-a", "none");
 		assert.deepEqual([none.status, none.result.problems, none.result.waiting, none.result.logs], [0, [], 0, "on this host only"]);
 		assert.deepEqual(JSON.parse(readFileSync(join(a.root, "ship.json"), "utf8")), none.result);
 		assert.equal(r.result.logs, "on this host and the NAS");
-		for (const bad of ["srv/logs", '"/srv/logs"', "/srv/the logs"]) {
-			const typo = ship(a, t0 + DAY + 4 * 3600, "node-a", bad);
-			assert.deepEqual([typo.status, typo.result.problems], [1, ["the NAS folder that is set is not an absolute path (QORPERA_AGENT_EXIT_NAS_DIR)"]], bad);
+		const noNas = "no NAS folder is set (QORPERA_AGENT_EXIT_NAS_DIR in /etc/default/qorpera-agent-exit: a folder, or none)";
+		const noPath = "the NAS folder that is set is neither an absolute path nor none (QORPERA_AGENT_EXIT_NAS_DIR)";
+		for (const [bad, problem] of [["", noNas], ["srv/logs", noPath], ['"/srv/logs"', noPath], ["/srv/the logs", noPath], ["None", noPath], ["none ", noPath]]) {
+			const wrong = ship(a, t0 + DAY + 4 * 3600, "node-a", bad);
+			assert.deepEqual([wrong.status, wrong.result.problems, wrong.result.waiting, wrong.result.logs], [1, [problem], 2, "on this host, its setting is wrong"], bad);
 		}
 	});
 
-	test("the exit's tool ships by the node's settings: no folder is well, a folder written wrong is a problem", () => {
+	test("the exit's tool ships by the node's settings: only the word none means no share; a line it cannot read, or no file, is a problem", () => {
 		const a = node("settings");
 		const settings = join(a.root, "settings");
 		const by = (text) => {
-			writeFileSync(settings, text);
+			rmSync(settings, { force: true });
+			if (text !== null) writeFileSync(settings, text);
 			const env = { PATH: process.env.PATH, QORPERA_AGENT_EXIT_SETTINGS: settings, QORPERA_AGENT_EXIT_LOG_DIR: a.log, QORPERA_AGENT_EXIT_RUN_DIR: join(a.root, "run") };
 			const r = spawnSync("bash", [join(here, "qorpera-agent-exit.sh"), "ship"], { encoding: "utf8", env });
 			return [r.status, JSON.parse(readFileSync(join(a.root, "run", "ship.json"), "utf8")).logs];
 		};
-		assert.deepEqual(by(""), [0, "on this host only"]);
-		assert.deepEqual(by("QORPERA_AGENT_EXIT_LOG_CAP_BYTES=1000000\n"), [0, "on this host only"]);
-		assert.deepEqual(by("QORPERA_AGENT_EXIT_NAS_DIR=srv/logs\n"), [1, "on this host and the NAS"]);
-		assert.deepEqual(by("QORPERA_AGENT_EXIT_NAS_DIR='/srv/logs'\n"), [1, "on this host and the NAS"]);
+		assert.deepEqual(by("QORPERA_AGENT_EXIT_LOG_CAP_BYTES=1000000\nQORPERA_AGENT_EXIT_NAS_DIR=none\n"), [0, "on this host only"]);
+		for (const text of [
+			null,
+			"",
+			"QORPERA_AGENT_EXIT_LOG_CAP_BYTES=1000000\n",
+			"QORPERA_AGENT_EXIT_NAS_DIR=\n",
+			"QORPERA_AGENT_EXIT_NAS_DIR=srv/logs\n",
+			"QORPERA_AGENT_EXIT_NAS_DIR='/srv/logs'\n",
+			"QORPERA_AGENT_EXIT_NAS_DIR = none\n",
+			" QORPERA_AGENT_EXIT_NAS_DIR=none\n",
+			"export QORPERA_AGENT_EXIT_NAS_DIR=/srv/logs\n",
+			"QORPERA_AGENT_EXIT_NAS_DlR=/srv/logs\n",
+		])
+			assert.deepEqual(by(text), [1, "on this host, its setting is wrong"], String(text));
 	});
 
 	test("a copy that reads back wrong from the NAS is removed, not recorded, and goes again next pass", () => {

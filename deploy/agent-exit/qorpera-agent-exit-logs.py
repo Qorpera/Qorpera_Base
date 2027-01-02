@@ -48,8 +48,10 @@ SHIPPED = "shipped"
 LOCAL_DAYS = 7
 WAIT_LIMIT = DAY
 STATUS_EVERY = 60
-NO_NAS = "no NAS folder is set (QORPERA_AGENT_EXIT_NAS_DIR in /etc/default/qorpera-agent-exit)"
-NO_PATH = "the NAS folder that is set is not an absolute path (QORPERA_AGENT_EXIT_NAS_DIR)"
+NO_SHARE = "none"
+NO_NAS = "no NAS folder is set (QORPERA_AGENT_EXIT_NAS_DIR in /etc/default/qorpera-agent-exit: a folder, or none)"
+NO_PATH = "the NAS folder that is set is neither an absolute path nor none (QORPERA_AGENT_EXIT_NAS_DIR)"
+ALONE = "this node keeps its logs itself (QORPERA_AGENT_EXIT_NAS_DIR=none)"
 SILENCE = 180
 
 
@@ -795,6 +797,7 @@ def tend_locked(log_dir, status, cap, floor, now, part_bytes, settle, free):
         problems.append(f"tidy: {error}"[:300])
         print(f"qorpera-agent-exit-logs: tidy: {error}", file=sys.stderr, flush=True)
     try:
+        result["deletedEarly"] = sum(deleted_early(log_dir).values())
         result["bytes"] = kept_bytes(log_dir)
         result["freePercent"] = round(free(log_dir), 1)
     except OSError as error:
@@ -946,8 +949,9 @@ def overdue(waiting, now, errors):
 def ship_locked(log_dir, nas_dir, status, host, now, mount_check=True):
     now = time.time() if now is None else now
     result = {"schema": "qorpera.agent-exit-ship/v1", "ranAt": iso(time.time()), "host": host, "nasDir": nas_dir,
-              "logs": "on this host and the NAS" if nas_dir else "on this host only", "shipped": 0}
-    usable = bool(NAS_PATH.match(nas_dir))
+              "shipped": 0}
+    alone, usable = nas_dir == NO_SHARE, bool(NAS_PATH.match(nas_dir))
+    result["logs"] = "on this host only" if alone else "on this host and the NAS" if usable else "on this host, its setting is wrong"
     errors = []
     try:
         with open(status, encoding="utf-8") as f:
@@ -960,9 +964,9 @@ def ship_locked(log_dir, nas_dir, status, host, now, mount_check=True):
         for name in regular_files(folder):
             if TEMPORARY.match(name):
                 os.unlink(os.path.join(folder, name))
-    waiting = waiting_files(log_dir, now) if nas_dir else []
+    waiting = [] if alone else waiting_files(log_dir, now)
     pending = not_shipped(log_dir, now, waiting=False)
-    problems = [NO_PATH] if nas_dir and not usable else overdue(waiting, now, errors)
+    problems = overdue(waiting, now, errors) if alone or usable else [NO_PATH if nas_dir else NO_NAS]
     last_status = time.monotonic()
 
     def interim():
@@ -1389,10 +1393,12 @@ def lookup(log_dir, nas_dir, host, at, window, margin, remote, port, agent, now,
             unknown.append({"node": node, "from": start_iso, "to": end_iso, "what": what, "why": why_text})
 
     hosts = [(host, True)]
-    mounted = bool(nas_dir) and (not mount_check or is_mount(nas_dir))
+    usable = bool(NAS_PATH.match(nas_dir))
+    mounted = usable and (not mount_check or is_mount(nas_dir))
     nas_ok = mounted and os.path.isfile(os.path.join(nas_dir, NAS_MARKER))
-    if not nas_dir:
-        not_known("*", low, high, "connections", f"{NO_NAS}: the other nodes were not searched")
+    if not usable:
+        why = ALONE if nas_dir == NO_SHARE else NO_PATH if nas_dir else NO_NAS
+        not_known("*", low, high, "connections", f"{why}: the other nodes were not searched")
     elif not mounted:
         not_known("*", low, high, "connections", f"{nas_dir} is not a mount point: the NAS is not mounted, so the "
                                                  "other nodes and what this one shipped were not searched")
@@ -1656,8 +1662,6 @@ def main():
     args = parser.parse_args()
     if not HOST_NAME.match(args.host):
         parser.error(f"--host {args.host!r} is not a host name")
-    if args.command != "ship" and args.nas_dir and not os.path.isabs(args.nas_dir):
-        parser.error("--nas-dir must be an absolute path")
     if args.command == "ship":
         if not args.status:
             parser.error("ship needs --status")

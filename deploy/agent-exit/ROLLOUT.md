@@ -41,7 +41,7 @@ step, its brake off (step 4c), the rules reader, off until its login is placed (
 E8b-2 and E8c-1, which gives each company with rules its own resolver once the reader runs and holds a company in
 "only listed" mode to its list (step 10 says when that company's resolver restarts).
 
-First the NAS for the logs (E3), or nothing of this block where the logs stay on the node (`README.md`, "The logs on the NAS"): the mount unit of `README.md`, "The mount", written to
+First the NAS for the logs (E3). Where the logs stay on the node, only this instead of the whole block: `echo 'QORPERA_AGENT_EXIT_NAS_DIR=none' >>/etc/default/qorpera-agent-exit` (`README.md`, "The logs on the NAS"). Else the mount unit of `README.md`, "The mount", written to
 `/etc/systemd/system/srv-qorpera-agent\x2dexit\x2dlogs.mount`, then:
 
 ```bash
