@@ -28,6 +28,11 @@ begin
 		jsonb_build_object('op', 'mkdir', 'path', 'code/nobody/knows/worktrees/' || v_own), pg_temp.iff_writes('code/nobody/knows/worktrees/' || v_own || '/CLAUDE.md'))), 'refused denied refused saved saved');
 	perform pg_temp.iff_is('4: what a git checkout in company/desk brings is saved but for such a file', pg_temp.iff_saves(v_session, 'desk', jsonb_build_array(
 		pg_temp.iff_writes('code/company/desk/worktrees/' || v_own || '/NOTES.md'), pg_temp.iff_writes('code/company/desk/worktrees/' || v_own || '/CLAUDE.md'), pg_temp.iff_writes('code/company/desk/worktrees/' || v_own || '/plan.md'))), 'saved denied saved');
-	perform pg_temp.iff_is('5: an app in a folder keeps its own', pg_temp.iff_saves(v_session, 'folders', jsonb_build_array(
-		pg_temp.iff_writes('apps/shop/AGENTS.md'), pg_temp.iff_writes('surfaces/strategy/CLAUDE.md'), pg_temp.iff_writes('apps/AGENTS.md'), pg_temp.iff_writes('surfaces/CLAUDE.md'))), 'saved saved denied denied');
+	perform pg_temp.iff_is('5: no session saves one into the folder of a page or an app, its other files as before', pg_temp.iff_saves(v_session, 'folders', jsonb_build_array(
+		pg_temp.iff_writes('apps/shop/AGENTS.md'), pg_temp.iff_writes('surfaces/strategy/CLAUDE.md'), pg_temp.iff_writes('apps/AGENTS.md'), pg_temp.iff_writes('apps/shop/index.html'), pg_temp.iff_writes('surfaces/strategy/plan.md'))), 'denied denied denied saved saved');
+	r := pg_temp.commit('{"kind":"platform"}', 'iff-staged-change', jsonb_build_array(pg_temp.iff_writes('surfaces/strategy/CLAUDE.md')));
+	perform pg_temp.expect(r, 1, 'saved');
+	perform pg_temp.iff_is('6: a new folder is saved as one, so with such a file in it nothing of it is', pg_temp.iff_saves(v_session, 'new-folders', jsonb_build_array(
+		jsonb_build_object('op', 'new_folder', 'path', 'spring', 'contents', jsonb_build_array(jsonb_build_object('path', 'plan.md', 'kind', 'file', 'file', pg_temp.stage('git-alpha')), jsonb_build_object('path', 'CLAUDE.md', 'kind', 'file', 'file', pg_temp.stage('git-alpha')))),
+		jsonb_build_object('op', 'new_folder', 'path', 'summer', 'contents', jsonb_build_array(jsonb_build_object('path', 'plan.md', 'kind', 'file', 'file', pg_temp.stage('git-alpha')))))), 'denied saved');
 end $$;

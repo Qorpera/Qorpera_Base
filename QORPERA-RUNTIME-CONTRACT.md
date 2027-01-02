@@ -741,9 +741,11 @@ The automatic review (2026-09-25 amendment) is unchanged:
   > `AGENTS.md`, `AGENTS.override.md`, `.mcp.json` and `.claude/`. Members
   > decide over them. A session puts the whole new text in its question or its
   > summary, and a member, or an agent a member asks in a conversation, saves
-  > it. Inside an app such a file is the app's own and changes with it. An app
-  > is a repository under `code/` (the session's own copy of it), or a folder in
-  > `apps/` or `surfaces/`; `company/desk` is a repository and no app.
+  > it. Inside a repository under `code/` such a file is part of its code, and a
+  > session changes it in its own copy; `company/desk` is the company's, and
+  > there the rule holds. A page that shows a folder gets such a file by a
+  > staged change, as its other files, which the platform saves. A new folder is
+  > saved as one, so one that holds such a file is refused whole.
   >
   > Still written by coding sessions: `QorperaOS/surfaces/<name>/lessons.md`,
   > which later sessions on that page read; a file that a member's `CLAUDE.md`
