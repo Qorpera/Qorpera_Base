@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { parseAgentExitHealth, RuntimeNodeAgentExitPublisher } from "../src/runtime-node-agent-exit.ts";
+import {
+	parseAgentExitHealth,
+	parseAgentExitRulesApplied,
+	RuntimeNodeAgentExitPublisher,
+} from "../src/runtime-node-agent-exit.ts";
 import type { RuntimeNodeObserverMethod } from "../src/runtime-node-observer.ts";
 
 const nodeId = "00000000-0000-4000-8000-000000000010";
@@ -59,6 +63,43 @@ describe("the agent exit's health file", () => {
 	});
 });
 
+describe("which rules the exit applied", () => {
+	const now = Date.parse("2026-10-04T02:00:10.000Z");
+	const company = "00000000-0000-4000-8000-0000000000c1";
+	const open = "00000000-0000-4000-8000-0000000000c2";
+	const version = "00000000-0000-4000-8000-0000000000a1";
+	const file = (value: Record<string, unknown>) =>
+		health({ schema: "qorpera.agent-exit-rules-applied/v1", at: "2026-10-04T02:00:08Z", companies: {}, ...value });
+	it("is read as the exit wrote it", () => {
+		const companies = { [company]: version, [open]: null };
+		expect(parseAgentExitRulesApplied(file({ companies }), now)).toEqual(companies);
+		expect(parseAgentExitRulesApplied(file({}), now)).toEqual({});
+	});
+	it("is left out when the exit writes no such file, or has stopped writing it", () => {
+		expect(parseAgentExitRulesApplied(null, now)).toBeUndefined();
+		expect(parseAgentExitRulesApplied(file({ at: "2026-10-04T01:59:08Z" }), now)).toBeUndefined();
+		expect(parseAgentExitRulesApplied(file({ at: "never" }), now)).toBeUndefined();
+	});
+	it("is null when the exit cannot say it, or says something else", () => {
+		const many = Object.fromEntries(
+			Array.from({ length: 501 }, (_, i) => [`00000000-0000-4000-8000-${String(i).padStart(12, "0")}`, null]),
+		);
+		for (const bytes of [
+			Buffer.from("not json"),
+			health(null),
+			file({ schema: "qorpera.agent-exit-rules-applied/v2" }),
+			file({ at: 1 }),
+			file({ companies: null }),
+			file({ companies: [] }),
+			file({ companies: { c1: version } }),
+			file({ companies: { [company.toUpperCase()]: version } }),
+			file({ companies: { [company]: "newest" } }),
+			file({ companies: many }),
+		])
+			expect(parseAgentExitRulesApplied(bytes, now)).toBeNull();
+	});
+});
+
 describe("the agent exit publisher", () => {
 	function registry(answer: unknown = { nodeId, healthy: true }) {
 		const calls: { method: RuntimeNodeObserverMethod; args: Record<string, unknown> }[] = [];
@@ -112,6 +153,25 @@ describe("the agent exit publisher", () => {
 		});
 		expect(JSON.stringify(posted)).not.toContain("10.210.1.1");
 		expect(posted.observedAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+	});
+	it("says which rules the exit applied, and reports as before when the exit does not say it", async () => {
+		const well = async () =>
+			health({ schema: "qorpera.agent-exit-health/v1", healthy: true, checkedAt, problems: [] });
+		const posted = async (readApplied: () => Promise<Buffer | null>) => {
+			const r = registry();
+			await new RuntimeNodeAgentExitPublisher(nodeId, "a".repeat(64), "b".repeat(64), r, well, readApplied).observe(
+				new AbortController().signal,
+			);
+			return r.calls[0].args.p_observation as Record<string, unknown>;
+		};
+		const companies = { "00000000-0000-4000-8000-0000000000c1": "00000000-0000-4000-8000-0000000000a1" };
+		const file = (value: unknown) => async () =>
+			health({ schema: "qorpera.agent-exit-rules-applied/v1", at: new Date().toISOString(), companies: value });
+		expect(await posted(file(companies))).toMatchObject({ healthy: true, rulesApplied: companies });
+		expect(await posted(file(null))).toMatchObject({ healthy: true, rulesApplied: null });
+		const without = await posted(async () => null);
+		expect(without).toMatchObject({ healthy: true });
+		expect(without).not.toHaveProperty("rulesApplied");
 	});
 	it("posts an unreadable answer as unhealthy, and refuses an answer from the database that is not its node's", async () => {
 		const r = registry();
@@ -196,7 +256,7 @@ describe("the agent exit publisher", () => {
 		);
 		const first = publisher.observe(new AbortController().signal);
 		await expect(publisher.observe(new AbortController().signal)).rejects.toThrow("NODE_AGENT_EXIT_REPORT_PENDING");
-		await new Promise((resolve) => setImmediate(resolve));
+		await vi.waitFor(() => expect(slow.call).toHaveBeenCalledOnce());
 		release();
 		await first;
 	});

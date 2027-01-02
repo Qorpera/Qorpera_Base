@@ -1730,6 +1730,83 @@ def step(label, advance=2):
 	};
 	const main = { "10.210.1.1": 53, "10.210.1.2": 53 };
 
+	test("the exit says per company which version of its rules is in force: the old one until the new one is, and one's failure holds back nobody else", () => {
+		const s = scenario(String.raw`
+def look(label, advance=2):
+    step(label, advance)
+    with open(os.path.join(run, "rules-applied.json")) as f:
+        said = json.load(f)
+    steps[label] = {"problems": len(steps[label]["problems"]), "companies": said["companies"],
+                    "rest": [said["schema"], said["at"] == plug.now_iso(clock[0]), sorted(said)]}
+for address, company in (("10.210.1.1", "c1"), ("10.210.1.2", "c2"), ("10.210.1.3", "c3"), ("10.210.1.4", "c1")):
+    machine(address, company)
+look("no rules file")
+rules(c1=None, c2=None)
+look("c3 is not known yet")
+a, b = ruled("only-listed", allow=["a.test", "b.test"]), ruled(block=["x.test"])
+rules(c1=a, c2=b, c3=None)
+look("two read, their resolvers start")
+world["listening"].add(10002)
+look("one answers")
+world["listening"].add(10001)
+look("both answer")
+a2 = ruled("only-listed", allow=["a.test"])
+rules(c1=a2, c2=b, c3=None)
+world["fail"].add("conntrack")
+look("a shorter list, its resolver starts again")
+world["listening"].add(10001)
+look("it answers, its old connections cannot be ended")
+world["fail"].clear()
+look("they are ended")
+b2 = ruled(block=["x.test", "y.test"])
+world["fail"].add("reload")
+rules(c1=a2, c2=b2, c3=None)
+look("the other's reload fails")
+world["fail"].clear()
+look("it goes through")
+same = ruled(block=["x.test", "y.test"])
+rules(c1=a2, c2=same, c3=None)
+look("saved again with the same content")
+reader["ok"], reader["problem"] = False, "TIMEOUT"
+look("the database is away", 300)
+reader["ok"], reader["problem"] = True, None
+world["listening"].discard(10002)
+reconciler[0] = None
+look("the reconciler started again while one resolver does not answer")
+world["listening"].add(10002)
+look("it answers again")
+rules(c1=None, c2=same, c3=None)
+look("the list is taken away")
+unverify("10.210.1.2")
+look("the other's last machine is gone")
+names.APPLIED_MAX = 1
+look("more companies than fit")
+steps["v"] = [x["version"] for x in (a, b, a2, b2, same)]
+steps["mode"] = oct(os.stat(os.path.join(run, "rules-applied.json")).st_mode & 0o777)
+`);
+		const [a, b, a2, b2, same] = s.v;
+		const said = (label, c1, c2, c3 = null, well = true) => assert.deepEqual([s[label].companies, s[label].problems === 0], [{ c1, c2, c3 }, well], label);
+		said("no rules file", null, null, null, false);
+		said("c3 is not known yet", null, null);
+		said("two read, their resolvers start", null, null);
+		said("one answers", null, b);
+		said("both answer", a, b);
+		said("a shorter list, its resolver starts again", a, b, null, false);
+		said("it answers, its old connections cannot be ended", a, b, null, false);
+		said("they are ended", a2, b);
+		said("the other's reload fails", a2, b, null, false);
+		said("it goes through", a2, b2);
+		said("saved again with the same content", a2, same);
+		said("the database is away", a2, same);
+		said("the reconciler started again while one resolver does not answer", a2, null);
+		said("it answers again", a2, same);
+		said("the list is taken away", null, same);
+		assert.deepEqual(s["the other's last machine is gone"].companies, { c1: null, c3: null });
+		assert.equal(s["more companies than fit"].companies, null);
+		assert.deepEqual(s["both answer"].rest, ["qorpera.agent-exit-rules-applied/v1", true, ["at", "companies", "schema"]]);
+		assert.equal(s.mode, "0o644");
+	});
+
 	test("a company with rules gets a resolver of its own, its blocked names in a servers file, and its machines once it answers", () => {
 		const s = scenario(String.raw`
 machine("10.210.1.1", "c1")

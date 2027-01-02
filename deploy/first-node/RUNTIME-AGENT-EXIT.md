@@ -365,6 +365,9 @@ server name check.
     once in each exit table it has not seen (one the exit's reload made again); on start it reloads every resolver
     that runs. All resolvers log to the exit's one `dns.log`. `verify` fails when the reconciler's
     status is stale or names a problem: no usable rules, a resolver not answering, a map it cannot read or set.
+- **Which rules are in force.** The names reconciler writes per company the version it applied (`rules-applied.json`), and the
+  node observer adds it to the exit's report as `rulesApplied`. A version that was saved and is not named there is not in
+  force on this node yet. An exit without the reconciler writes no such file, and its node claims nothing.
 - **Block list:** the exit's DNS refuses a blocked name for that company's machines. No address is blocked, so other
   sites behind the same CDN are untouched. A machine that reaches a site by address, or through its own encrypted
   DNS, gets past a block list.

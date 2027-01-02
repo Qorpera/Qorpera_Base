@@ -27,6 +27,8 @@ plug = load_plug()
 
 RULES_SCHEMA = "qorpera.agent-exit-rules/v1"
 STATUS_SCHEMA = "qorpera.agent-exit-names/v1"
+APPLIED_SCHEMA = "qorpera.agent-exit-rules-applied/v1"
+APPLIED_MAX = 500
 GATEWAY = "10.210.0.1"
 MAIN_PORT = 53
 PORTS = range(10001, 20000)
@@ -353,6 +355,8 @@ class Names:
         self.names_dir = os.path.join(args.run_dir, "names")
         self.ports_path = os.path.join(args.state_dir, "names", "ports.json")
         self.status_path = os.path.join(args.run_dir, "names.json")
+        self.applied_path = os.path.join(args.run_dir, "rules-applied.json")
+        self.applied = {}
         self.started_at = _monotonic()
         self.rules_key = None
         self.rules = None
@@ -778,6 +782,7 @@ class Names:
         rules = self.read_rules()
         clients = verified_clients(self.args.state_dir, self.clients_cache)
         self.machines = set(clients)
+        self.applied = {c: self.applied.get(c) if rules and rules.get(c) is not None else None for c in clients.values()}
         if rules is None:
             return self.write_status(at, {}, self.sync_map({}))
         for company in sorted({c for c in clients.values() if rules.get(c) is False}):
@@ -827,10 +832,29 @@ class Names:
         self.cut_owed(clients, ports)
         still_running = self.stop_unwanted(ports, units)
         self.drop_objects(extra - still_running)
+        unsettled = waiting | set(self.owed) | self.cut | self.reload_pending | (set(ports.values()) - (answering or set()))
+        for company, port in ports.items():
+            if port not in unsettled and self.in_force(company, port, rules[company], clients, mapped):
+                self.applied[company] = rules[company]["version"]
         return self.write_status(at, ports, mapped)
+
+    def in_force(self, company, port, rule, clients, mapped):
+        """Whether each machine of the company asks its resolver and goes through its chain, with nothing of before left."""
+        machines = {address for address, owner in clients.items() if owner == company}
+        chain = f"only_{port}" if rule["mode"] == "only-listed" else "open"
+        return self.reach_right and not machines & (self.unflushed | self.uncut) and all(
+            mapped.get(address) == port and self.reach_now.get(address) == chain for address in machines)
+
+    def write_applied(self, at):
+        """Each company with a machine here and the version of its rules that is in force, for the node observer. A company
+        whose newer rules are not applied yet, or cannot be, keeps the version before; null: open, or none applied yet."""
+        companies = self.applied if len(self.applied) <= APPLIED_MAX else None
+        plug.write_replace(self.applied_path, json.dumps(
+            {"schema": APPLIED_SCHEMA, "at": plug.now_iso(at), "companies": companies}, sort_keys=True) + "\n", 0o644)
 
     def write_status(self, at, ports, mapped):
         self._heartbeat_at = _monotonic()
+        self.write_applied(at)
         status = {"schema": STATUS_SCHEMA, "at": plug.now_iso(at), "resolvers": ports, "mapped": mapped,
                   "reach": self.reach_now, "problems": self.problems}
         plug.write_replace(self.status_path, json.dumps(status, sort_keys=True) + "\n")
