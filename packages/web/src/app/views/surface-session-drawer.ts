@@ -15,6 +15,8 @@ import { claudeFailure, claudeSessionText, closedByClaude } from "../surface-cla
 import type { SurfaceLook } from "../surface-kinds.ts";
 import { waitLine, waitsOnUsage, waitsToRun } from "../surface-usage.ts";
 import {
+	approvalBlockOf,
+	approvalBlockWords,
 	changeDeliverables,
 	formatConflictPaths,
 	groupSessionChanges,
@@ -1907,6 +1909,13 @@ export class SurfaceSessionDrawer {
 			session.openChangeCount > 0
 		)
 			parts.push(h("a", { href: `#/c/${store.companyId}`, class: "btn btn-small" }, t("Open Co-Founder chat")));
+		const block = approvalBlockOf(session);
+		if (
+			(block === "own_page" || block === "cannot_open") &&
+			session.openChangeCount > 0 &&
+			!isRunningSession(session)
+		)
+			parts.push(h("p", { class: "surface-drawer-working", role: "status" }, approvalBlockWords(block)));
 		if (isVerifyingSession(session))
 			parts.push(h("p", { class: "surface-drawer-working", role: "status" }, t("Verifying")));
 		if (layered && !actionSession && !sessionHeld(session)) {
@@ -1923,11 +1932,11 @@ export class SurfaceSessionDrawer {
 						look,
 						openActions.length <= 1,
 						Boolean(store.state.busy[`change:${change.id}`]),
-						isRunningSession(session) || Boolean(session.approvalBlock) || !this.#canWrite(),
+						isRunningSession(session) || Boolean(approvalBlockOf(session)) || !this.#canWrite(),
 						this.#armedApprove === `approve:${session.id}:${change.id}`,
 					),
 				);
-			if (openActions.length > 1 && !isRunningSession(session) && !session.approvalBlock && this.#canWrite())
+			if (openActions.length > 1 && !isRunningSession(session) && !approvalBlockOf(session) && this.#canWrite())
 				parts.push(
 					h(
 						"div",
@@ -2078,7 +2087,7 @@ export class SurfaceSessionDrawer {
 				waiting &&
 				!running &&
 				!hasOpenOptionGroup &&
-				!session.approvalBlock &&
+				!approvalBlockOf(session) &&
 				this.#canWrite()
 			) {
 				const busy = Boolean(

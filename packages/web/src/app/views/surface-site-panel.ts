@@ -31,6 +31,7 @@ import { claudeCannotStart } from "../surface-claude.ts";
 import { isExternallyHostedWebsite } from "../surface-kinds.ts";
 import { waitLine, waitsToRun } from "../surface-usage.ts";
 import {
+	approvalBlockWords,
 	hasConflictedChange,
 	isRunningSession,
 	type LayerPublishRun,
@@ -1083,7 +1084,7 @@ export class SurfaceSitePanel {
 			return this.#runView(surface, run);
 		if (run?.step === "done") return this.#doneView(surface, run);
 		const block = store.layerApprovalBlock(surface.id);
-		if (block)
+		if (block && !(block === "own_page" && store.layerPreviewIssue(surface.id) === "failed"))
 			return h(
 				"div",
 				{ class: "surface-site-publish-idle" },
@@ -1103,7 +1104,7 @@ export class SurfaceSitePanel {
 					{ class: "surface-site-note", role: "status" },
 					block === "mission"
 						? t("Related changes are reviewed together in the Co-Founder chat.")
-						: t("These changes must pass checks before approval."),
+						: approvalBlockWords(block),
 				),
 			);
 		const on = store.layers(surface.id).filter((layer) => layer.on).length;

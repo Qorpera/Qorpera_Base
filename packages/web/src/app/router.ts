@@ -129,6 +129,11 @@ export function threadHash(profileId: string, id: string): string {
 	return `#/c/${profileId}/thread/${id}`;
 }
 
+export function threadItem(hash: string, threadId: string): string | undefined {
+	const [, , section, thread, item] = hash.replace(/^#\/?/, "").split(/[/?]/);
+	return section === "thread" && thread?.toLowerCase() === threadId && item ? item.toLowerCase() : undefined;
+}
+
 export function sessionHash(profileId: string, id: string): string {
 	return `#/c/${profileId}/session/${id}`;
 }

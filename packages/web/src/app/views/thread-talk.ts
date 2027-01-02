@@ -153,6 +153,15 @@ export class ThreadTalk {
 		this.#to(this.#question.firstElementChild ?? this.cards.querySelector("[data-card]"));
 	}
 
+	landAt: string | undefined;
+
+	toItem(item: string): void {
+		const card = [...this.cards.querySelectorAll<HTMLElement>("[data-card]")].some(
+			(one) => one.dataset.card === item,
+		);
+		this.toWhatWaits(card ? item : undefined);
+	}
+
 	toWhatWaits(key?: string): void {
 		this.el.dispatchEvent(new CustomEvent("thread-show", { bubbles: true }));
 		const card = key
@@ -228,7 +237,8 @@ export class ThreadTalk {
 		if (!this.#opened && this.el.isConnected) {
 			this.#fit();
 			requestAnimationFrame(() => {
-				this.#toWhatWaits();
+				if (this.landAt) this.toItem(this.landAt);
+				else this.#toWhatWaits();
 				this.#opened = true;
 			});
 		}
