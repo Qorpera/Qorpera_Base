@@ -233,6 +233,33 @@ function internalHttpOrigin(value: unknown): string {
 		throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 	return url.origin;
 }
+export function codingStorageClearing(
+	config: Pick<Config, "owner" | "storageClearing" | "storagePolicy">, control: Pick<CodingExecutorHttpControl, "call">, machineIdSha256: string,
+): CodingStorageClearing {
+	// WHY: a storage object runs one check at a time and refuses a second. So each of its users has its own.
+	const clearingStorage = createCodingNasStorage(config.storagePolicy);
+	return new CodingStorageClearing({
+		rootPath: config.storagePolicy.rootPath, owner: config.owner, machineIdSha256, mode: config.storageClearing,
+		call: (name, args, signal) => control.call(name, args, signal),
+		assert: (signal) => clearingStorage.assertControl(signal),
+	});
+}
+export async function clearsCodingStorage(
+	clearing: Pick<CodingStorageClearing, "pass">, mode: CodingStorageClearingMode, signal: AbortSignal,
+	waits = { first: 300_000, count: 86_400_000, remove: 3_600_000 },
+): Promise<void> {
+	for (let wait = waits.first; !signal.aborted; wait = waits[mode]) {
+		await setTimeout(wait, undefined, { signal }).catch(() => undefined);
+		if (signal.aborted) return;
+		try {
+			const passed = await clearing.pass(signal);
+			if (signal.aborted) return;
+			console[passed.mark === "different" ? "error" : "log"](JSON.stringify({ event: "coding-storage-settled", ...passed }));
+		} catch (error) {
+			if (!signal.aborted) console.error(JSON.stringify({ event: "coding-storage-settled-error", ...loggedError(error) }));
+		}
+	}
+}
 function storageClearingConfig(value: unknown): CodingStorageClearingMode {
 	if (value === undefined) return "count";
 	if (value !== "count" && value !== "remove") throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
@@ -583,13 +610,6 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 		bundles: codeBundles,
 		report: logCodeCare,
 	}) : undefined;
-	// WHY: a storage object runs one check at a time and refuses a second. So each of its users has its own.
-	const clearingStorage = createCodingNasStorage(config.storagePolicy);
-	const storageClearing = new CodingStorageClearing({
-		rootPath: config.storagePolicy.rootPath, owner: config.owner, machineIdSha256, mode: config.storageClearing,
-		call: (name, args, signal) => control.call(name, args, signal),
-		assert: (signal) => clearingStorage.assertControl(signal),
-	});
 	const codeRecords = codeHostJobs ? new CodeChangeRecords({
 		control, hosts: codeHostJobs, write: writeCodeChangeRecords, owner: config.owner,
 		machineIdSha256, report: logCodeRecord,
@@ -1175,17 +1195,7 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				await setTimeout(300_000, undefined, { signal: stop.signal }).catch(() => undefined);
 			}
 		})();
-		const clearing = (async () => {
-			while (!stop.signal.aborted) {
-				await setTimeout(config.storageClearing === "remove" ? 3_600_000 : 86_400_000, undefined, { signal: stop.signal }).catch(() => undefined);
-				if (stop.signal.aborted) return;
-				try {
-					console.log(JSON.stringify({ event: "coding-storage-settled", ...(await storageClearing.pass(stop.signal)) }));
-				} catch (error) {
-					if (!stop.signal.aborted) console.error(JSON.stringify({ event: "coding-storage-settled-error", ...loggedError(error) }));
-				}
-			}
-		})();
+		const clearing = clearsCodingStorage(codingStorageClearing(config, control, machineIdSha256), config.storageClearing, stop.signal);
 		const requesting = (async () => {
 			if (!codeRequests) return;
 			while (!stop.signal.aborted) {

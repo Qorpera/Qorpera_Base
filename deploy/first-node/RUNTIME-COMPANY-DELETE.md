@@ -239,11 +239,27 @@ records what it waits for.
   environment and the session are all gone. Of a living company's sessions it names those archived 30 days
   ago, and of these only the commands go (`guest-state/host-commands`). Everything it does not name stays.
   - **Count first.** Without `storageClearing` in its configuration, or with `"count"`, the executor
-    removes nothing. Once a day it logs `coding-storage-settled` with `mode: "count"`, how many folders
-    it `listed`, and for `company` and `session` how many sessions, files and bytes a removal would take.
-    `complete: false` means that it stopped at two minutes, and the figures are a lower bound.
+    writes and removes nothing. Five minutes after its start and then once a day it logs
+    `coding-storage-settled` with `mode: "count"`, how many folders it `listed`, and for `company` and
+    `session` how many sessions, files and bytes a removal would take. `complete: false` means that it
+    stopped at two minutes, and the figures are a lower bound.
   - **Then remove.** `"storageClearing": "remove"` is a step of its own, decided with those figures in hand.
-    The executor then clears at most 50 folders an hour, and logs how many it `removed`.
+    The executor then makes a pass every hour, clears at most 50 folders in it, and logs how many it `removed`.
+  - **The mark.** A copy of the database, or one put back to an earlier time, doesn't know the companies made
+    since and would call them gone. So the storage (`control/storage-clearing-mark`) and the database
+    (`qorpera_coding_storage_marks`) carry the same random mark, and every removing pass changes it on both,
+    the database first. A pass removes only if the two are the `same`. Otherwise it only counts, and its line
+    says why in `mark`:
+    - `first`: neither had a mark. Both have one now, and the next pass removes.
+    - `busy`: another pass changed it less than 15 minutes ago.
+    - `behind`: a pass ended after the database had the new mark and before the storage had it. This pass
+      mends that, and the next one removes.
+    - `different`: the database doesn't know this mark. It is a copy, or was put back, or the storage lost its
+      mark. The line comes every hour, as an error, until an operator has settled it: make sure that this is the
+      database in use, compare the counted companies with those really deleted, then remove the file and this
+      storage's row. The next pass is a `first` one.
+    - A copy made since the last removing pass, so at most an hour old, still knows the mark. Never point an
+      executor at a copy of the database on a storage in use.
   - **What stays:** files of sessions from before the company folder belong to the session's own user, whom
     the executor is not. It counts such a folder as `notOurs` and goes on. An operator removes
     `workers/<company>/` as root, after the same question to the database.

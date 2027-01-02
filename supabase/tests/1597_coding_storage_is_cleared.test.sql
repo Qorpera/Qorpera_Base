@@ -31,6 +31,10 @@ create function pg_temp.settled(p_sessions jsonb, p_owner text default 'exec-159
 returns text language sql as $$
 	select coalesce(string_agg(right(item.value ->> 'workerId', 3) || ' ' || (item.value ->> 'settled'), ', ' order by item.place), 'none')
 	from jsonb_array_elements(public.qorpera_coding_storage_settled(p_owner, p_machine, p_root, p_sessions)) with ordinality as item(value, place) $$;
+create function pg_temp.mark(p_current integer, p_next integer, p_owner text default 'exec-1597', p_root text default '/nas/coding') returns text language sql as $$
+	select public.qorpera_coding_storage_mark(p_owner, repeat('a', 64), p_root, ('15970000-0000-4000-8000-00000000a00' || p_current)::uuid, ('15970000-0000-4000-8000-00000000a00' || p_next)::uuid) $$;
+create function pg_temp.an_hour_later() returns void language sql as $$
+	update public.qorpera_coding_storage_marks set marked_at = marked_at - interval '1 hour' $$;
 create function pg_temp.refused(p_call text) returns text language plpgsql as $$
 begin
 	execute p_call;
@@ -73,6 +77,29 @@ begin
 		and pg_temp.refused(format('select pg_temp.settled(%L, p_owner => %L)', v_all, 'exec-other')) = '42501'
 		and pg_temp.refused(format('select pg_temp.settled(%L, p_machine => %L)', v_all, repeat('b', 64))) = '42501',
 		'a database whose executor does not work on this storage says nothing of it');
+	perform pg_temp.ok(pg_temp.mark(null, null) = 'none' and not exists (select 1 from public.qorpera_coding_storage_marks), 'a count writes no mark');
+	perform pg_temp.ok(pg_temp.mark(7, 8) = 'different' and not exists (select 1 from public.qorpera_coding_storage_marks), 'a storage that carries a mark is not taken by a database that knows none');
+	perform pg_temp.ok(pg_temp.mark(null, 1) = 'first', 'the first pass gives both the mark');
+	perform pg_temp.ok(pg_temp.mark(null, 2) = 'busy', 'while it may still be writing it, another waits');
+	perform pg_temp.an_hour_later();
+	perform pg_temp.ok(pg_temp.mark(null, 2) = 'first', 'a first pass that ended before it wrote it begins again');
+	create temporary table copied as select * from public.qorpera_coding_storage_marks;
+	perform pg_temp.ok(pg_temp.mark(2, null) = 'same' and pg_temp.mark(2, 3) = 'same' and pg_temp.mark(3, 4) = 'same', 'every pass takes it on, and a count does not');
+	perform pg_temp.ok(pg_temp.mark(3, 5) = 'busy' and pg_temp.mark(2, 5) = 'different' and pg_temp.mark(4, null) = 'same', 'one step behind another may still be writing, two steps behind is not known, and neither changes it');
+	perform pg_temp.an_hour_later();
+	perform pg_temp.ok(pg_temp.mark(3, 5) = 'behind' and pg_temp.mark(5, null) = 'same', 'a pass that ended between the two is told, and the mark goes on');
+	perform pg_temp.ok(pg_temp.mark(null, 6) = 'different', 'a storage that lost its mark is not taken again');
+	perform pg_temp.ok(pg_temp.refused('select pg_temp.mark(5, 6, p_root => ''/nas/other'')') = '42501' and pg_temp.refused('select pg_temp.mark(5, 6, p_owner => ''exec-other'')') = '42501', 'only for the storage its executor works on');
+	perform pg_temp.ok(not has_function_privilege('authenticated', 'public.qorpera_coding_storage_mark(text,text,text,uuid,uuid)', 'execute')
+		and not has_table_privilege('service_role', 'public.qorpera_coding_storage_marks', 'select,insert,update,delete'), 'nobody reads or writes the marks beside it');
+	delete from public.qorpera_coding_storage_marks;
+	insert into public.qorpera_coding_storage_marks select * from copied;
+	perform pg_temp.an_hour_later();
+	perform pg_temp.ok(pg_temp.mark(5, null) = 'different' and pg_temp.mark(5, 6) = 'different' and pg_temp.mark(5, 6) = 'different'
+		and (select mark from public.qorpera_coding_storage_marks) = (select mark from copied), 'a copy of this database, made before the last passes, does not know it and cannot take it');
+	perform set_config('request.jwt.claims', '{}', true);
+	perform pg_temp.ok(pg_temp.refused('select pg_temp.mark(5, 6)') = '42501', 'only the service asks for the mark');
+	perform set_config('request.jwt.claims', '{"role":"service_role"}', true);
 	perform pg_temp.ok(pg_temp.refused(format('select pg_temp.settled(%L)', '[]')) = '22023' and pg_temp.refused(format('select pg_temp.settled(%L)', '{}')) = '22023'
 		and pg_temp.refused(format('select pg_temp.settled(%L)', jsonb_build_array(pg_temp.item('../control')))) = '22023'
 		and pg_temp.refused(format('select pg_temp.settled(%L)', (select jsonb_agg(pg_temp.item(pg_temp.w(1))) from generate_series(1, 201)))) = '22023', 'what is asked has a form and a bound');

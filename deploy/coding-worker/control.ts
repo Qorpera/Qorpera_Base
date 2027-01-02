@@ -10,13 +10,14 @@ import { NATIVE_WEB_HOSTING_RPCS } from "../../packages/runner-orchestrator/src/
 import { CODING_EXECUTOR_RPCS, CODING_STAGED_PATHS_REQUEST_BYTES, CodingControlBusy, CodingControlInvalid, CodingControlRefused } from "../../packages/runner-orchestrator/src/coding-executor.ts";
 import { CODING_HOST_RPCS } from "../../packages/runner-orchestrator/src/coding-executor-host.ts";
 import { CODING_SNAPSHOT_RPCS } from "../../packages/runner-orchestrator/src/coding-snapshots.ts";
+import { CODING_STORAGE_CLEARING_RPCS } from "../../packages/runner-orchestrator/src/coding-storage-clearing.ts";
 import { COMPANY_MACHINE_HOST_RPCS } from "../../packages/runner-orchestrator/src/company-machine-host.ts";
 import { SURFACE_CODE_HOST_RPCS } from "../../packages/runner-orchestrator/src/surface-code-host-worker.ts";
 import { withTimeoutSignal } from "./timeout-signal.ts";
 
 /** The executor's closed RPC set (exported for the tests, which run the routes and the host against it: F33 of #1661). */
 export const CODING_CONTROL_METHODS: ReadonlySet<string> = new Set<string>([...CODING_EXECUTOR_RPCS, ...CODING_HOST_RPCS, ...CODING_SNAPSHOT_RPCS, ...COMPANY_MACHINE_HOST_RPCS, ...CODE_HOST_RPCS,
-	...CODE_HOST_DELETION_RPCS, ...CODE_CARE_RPCS, ...CODE_CHANGE_RPCS, ...CODE_GIT_HTTP_RPCS, ...CODE_REQUEST_RPCS, ...CODE_SITE_RPCS,
+	...CODE_HOST_DELETION_RPCS, ...CODE_CARE_RPCS, ...CODE_CHANGE_RPCS, ...CODE_GIT_HTTP_RPCS, ...CODE_REQUEST_RPCS, ...CODE_SITE_RPCS, ...CODING_STORAGE_CLEARING_RPCS,
 	...NATIVE_WEB_HOSTING_RPCS, ...SURFACE_CODE_HOST_RPCS,
 	"qorpera_authorize_coding_command", "qorpera_authorize_coding_command_v2", "qorpera_route_coding_command",
 	"qorpera_authorize_machine_command", "qorpera_authorize_machine_coding_value", "qorpera_authorize_machine_account_fill",

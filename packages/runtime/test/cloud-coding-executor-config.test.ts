@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { readCodingServiceCredential } from "../../../deploy/coding-worker/credentials.ts";
 import {
+	clearsCodingStorage,
 	errorCode,
 	logCodeHost,
 	loggedError,
@@ -151,6 +152,43 @@ describe("coding executor service configuration", () => {
 		expect(config.repositories[0].credential).toBe("qorpera-coding-repository-test");
 		expect(config.broker).toBeNull();
 	});
+	it("only counts what settled sessions left on the storage, unless it says remove", () => {
+		expect(parseCodingExecutorConfiguration(fixture()).storageClearing).toBe("count");
+		for (const mode of ["count", "remove"])
+			expect(parseCodingExecutorConfiguration({ ...fixture(), storageClearing: mode }).storageClearing).toBe(mode);
+		for (const mode of ["", "Remove", true, null, { mode: "remove" }])
+			expect(() => parseCodingExecutorConfiguration({ ...fixture(), storageClearing: mode })).toThrow(
+				"CODING_EXECUTOR_CONFIG_INVALID",
+			);
+	});
+
+	it("looks at the storage again and again, says what each pass found, and goes on after one that failed", async () => {
+		const [log, error] = [vi.spyOn(console, "log"), vi.spyOn(console, "error")].map((spy) =>
+			spy.mockImplementation(() => undefined),
+		);
+		try {
+			const stop = new AbortController();
+			const found = { mode: "remove", mark: "same", removed: 1 };
+			const pass = vi
+				.fn()
+				.mockResolvedValueOnce(found)
+				.mockRejectedValueOnce(new Error("CODING_STORAGE_ROOT_CHANGED"))
+				.mockResolvedValueOnce({ ...found, mark: "different", removed: 0 })
+				.mockImplementationOnce(async () => stop.abort());
+			await clearsCodingStorage({ pass }, "remove", stop.signal, { first: 1, count: 60_000, remove: 1 });
+			expect(pass).toHaveBeenCalledTimes(4);
+			expect(log?.mock.calls.map(([line]) => JSON.parse(line))).toEqual([
+				{ event: "coding-storage-settled", ...found },
+			]);
+			expect(error?.mock.calls.map(([line]) => JSON.parse(line))).toMatchObject([
+				{ event: "coding-storage-settled-error", code: "CODING_STORAGE_ROOT_CHANGED" },
+				{ event: "coding-storage-settled", mark: "different" },
+			]);
+		} finally {
+			vi.restoreAllMocks();
+		}
+	});
+
 	it("serves a repository through the company's GitHub connection when it names no static credential", () => {
 		const config = fixture();
 		const parsed = parseCodingExecutorConfiguration({

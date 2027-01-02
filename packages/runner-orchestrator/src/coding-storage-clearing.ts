@@ -1,10 +1,13 @@
-import { lstat, readdir, rm, rmdir } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, open, readdir, rename, rm, rmdir } from "node:fs/promises";
 import { posix } from "node:path";
 import { isUuid } from "@qorpera/contracts";
 import { withTimeoutScope } from "./abort-scope.ts";
 import { code } from "./lxd-office-journal-files.ts";
 
-export const CODING_STORAGE_CLEARING_RPCS = ["qorpera_coding_storage_settled"] as const;
+export const CODING_STORAGE_CLEARING_RPCS = ["qorpera_coding_storage_settled", "qorpera_coding_storage_mark"] as const;
+export const CODING_STORAGE_MARK = "storage-clearing-mark";
 export type CodingStorageClearingMode = "count" | "remove";
 
 const ASKED_AT_ONCE = 200;
@@ -25,8 +28,13 @@ interface Left {
 	bytes: number;
 }
 
+type CodingStorageMark = "first" | "same" | "behind" | "different" | "none" | "busy";
+const MARKS: ReadonlySet<string> = new Set<CodingStorageMark>(["first", "same", "behind", "different", "none", "busy"]);
+const UNREADABLE_MARK = "00000000-0000-0000-0000-000000000000";
+
 export interface CodingStorageCleared {
 	readonly mode: CodingStorageClearingMode;
+	readonly mark: CodingStorageMark;
 	readonly listed: number;
 	readonly company: Readonly<Left>;
 	readonly session: Readonly<Left>;
@@ -50,7 +58,8 @@ export interface CodingStorageClearingOptions {
 }
 
 // WHY: only the database says that a session's folder may go, by its id. Nothing is taken from its age on the disk, and what
-// the database leaves out stays. Counting is the default: what a pass would remove is known before anything is.
+// the database leaves out stays. Counting is the default: what a pass would remove is known before anything is. And only a
+// database that knows the storage's mark as it stands now may have anything removed.
 export class CodingStorageClearing {
 	readonly #options: CodingStorageClearingOptions;
 	readonly #workers: string;
@@ -65,6 +74,9 @@ export class CodingStorageClearing {
 		const until = performance.now() + (this.#options.passMs ?? PASS_MS);
 		return await withTimeoutScope(signal, STOPPED_AFTER_MS, async (checked) => {
 			await this.#options.assert?.(checked);
+			checked.throwIfAborted();
+			const mark = await this.#mark(checked);
+			const removes = this.#options.mode === "remove" && mark === "same";
 			const { sessions, all } = await this.#listed(checked);
 			const company: Left = { sessions: 0, files: 0, bytes: 0 };
 			const session: Left = { sessions: 0, files: 0, bytes: 0 };
@@ -72,6 +84,10 @@ export class CodingStorageClearing {
 			let notOurs = 0;
 			let complete = all;
 			for (let at = 0; at < sessions.length; at += ASKED_AT_ONCE) {
+				if (performance.now() >= until) {
+					complete = false;
+					break;
+				}
 				const settled = await this.#settled(sessions.slice(at, at + ASKED_AT_ONCE), checked);
 				for (const [stored, why] of settled) {
 					checked.throwIfAborted();
@@ -87,7 +103,7 @@ export class CodingStorageClearing {
 					left.sessions++;
 					left.files += size.files;
 					left.bytes += size.bytes;
-					if (this.#options.mode !== "remove") continue;
+					if (!removes) continue;
 					if (removed + notOurs >= CLEARED_AT_ONCE) {
 						complete = false;
 						continue;
@@ -97,8 +113,36 @@ export class CodingStorageClearing {
 					if (why === "company") await this.#emptied(stored);
 				}
 			}
-			return { mode: this.#options.mode, listed: sessions.length, company, session, removed, notOurs, complete };
+			return {
+				mode: this.#options.mode,
+				mark,
+				listed: sessions.length,
+				company,
+				session,
+				removed,
+				notOurs,
+				complete,
+			};
 		});
+	}
+
+	async #mark(checked: AbortSignal): Promise<CodingStorageMark> {
+		const path = posix.join(this.#options.rootPath, "control", CODING_STORAGE_MARK);
+		const next = this.#options.mode === "remove" ? randomUUID() : null;
+		const mark = await this.#options.call(
+			"qorpera_coding_storage_mark",
+			{
+				p_owner: this.#options.owner,
+				p_machine_id_sha256: this.#options.machineIdSha256,
+				p_root_path: this.#options.rootPath,
+				p_current: await keptMark(path),
+				p_next: next,
+			},
+			checked,
+		);
+		if (typeof mark !== "string" || !MARKS.has(mark)) throw new Error("CODING_STORAGE_MARK_INVALID");
+		if (next && (mark === "first" || mark === "same" || mark === "behind")) await keepMark(path, next);
+		return mark as CodingStorageMark;
 	}
 
 	#folderOf({ companyId, environmentId, workerId }: StoredSession): string {
@@ -162,6 +206,33 @@ export class CodingStorageClearing {
 				throw error;
 			}
 	}
+}
+
+async function keptMark(path: string): Promise<string | null> {
+	try {
+		const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+		try {
+			const mark = (await file.readFile("utf8")).trim();
+			return isUuid(mark) ? mark : UNREADABLE_MARK;
+		} finally {
+			await file.close();
+		}
+	} catch (error) {
+		if (code(error, "ENOENT")) return null;
+		throw error;
+	}
+}
+
+async function keepMark(path: string, mark: string): Promise<void> {
+	const temporary = `${path}.new`;
+	const file = await open(temporary, "w", 0o600);
+	try {
+		await file.writeFile(`${mark}\n`);
+		await file.sync();
+	} finally {
+		await file.close();
+	}
+	await rename(temporary, path);
 }
 
 async function folders(path: string): Promise<readonly string[]> {
