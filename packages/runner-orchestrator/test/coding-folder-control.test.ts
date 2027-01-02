@@ -18,6 +18,7 @@ import {
 	codingFolderViewSaved,
 } from "../src/coding-folder-control.ts";
 import { CodingFolderSecretKey, type CodingFolderSecretSet } from "../src/coding-folder-secrets.ts";
+import type { CodingFolderReportPaths } from "../src/coding-unsaved-files.ts";
 
 /** Why a path waits for its save check (object-gateway's plan.ts `CHECK_RUNNING`). */
 const CHECK_RUNNING = "its check for secret values has not ended yet";
@@ -143,7 +144,7 @@ describe("the folder service's control socket", () => {
 			{ viewId: two, report: { commitId: null, seq: null, paths: [] } },
 			{ viewId: randomUUID(), error: { code: "BUSY", message: "The view is busy" } },
 		];
-		const onPaths = vi.fn();
+		const onPaths = vi.fn((_view: string, _paths: CodingFolderReportPaths) => true);
 		const f = await control(reply(boundary({ views })));
 		const client = new CodingFolderControl({ path: f.path, onPaths });
 		const answer = await client.boundary(MACHINE, [], signal());
@@ -156,12 +157,13 @@ describe("the folder service's control socket", () => {
 			unsaved: 3,
 			unsavedOutcome: "conflict",
 			conflicts: 1,
+			recorded: true,
 			secretRefused: 1,
 		});
 		expect(JSON.stringify(answer)).not.toContain(".txt");
 	});
 
-	it("counts a file for members only outside the repositories, and a report as whole only when it cannot have been cut", async () => {
+	it("counts the files for members in the repositories apart, and a report as whole only when it cannot have been cut", async () => {
 		const denied = (path: string) => ({ path, outcome: "denied", reason: "denied", kept: true });
 		const inside = "code/company/desk/worktrees/w/CLAUDE.md";
 		const reports = [
@@ -174,13 +176,17 @@ describe("the folder service's control socket", () => {
 			{ commitId: null, seq: null, paths: Array.from({ length: 200 }, (_, n) => denied(`docs/${n}.md`)) },
 		];
 		const views = reports.map((report) => ({ viewId: randomUUID(), report }));
-		const onPaths = vi.fn();
+		const onPaths = vi.fn((_view: string, _paths: CodingFolderReportPaths) => true);
 		const f = await control(reply(boundary({ views })));
 		const answer = await new CodingFolderControl({ path: f.path, onPaths }).boundary(MACHINE, [], signal());
-		expect(answer.views.map((view) => ("unsaved" in view ? [view.unsaved, view.denied] : []))).toEqual([
-			[3, 1],
-			[0, undefined],
-			[200, 200],
+		expect(
+			answer.views.map((view) =>
+				"unsaved" in view ? [view.unsaved, view.denied, view.deniedInCheckouts, view.recorded] : [],
+			),
+		).toEqual([
+			[3, 2, 1, true],
+			[0, undefined, undefined, undefined],
+			[200, 200, undefined, true],
 		]);
 		expect(onPaths.mock.calls.map(([, paths]) => [paths.denied.length, paths.whole])).toEqual([
 			[2, true],
@@ -188,6 +194,18 @@ describe("the folder service's control socket", () => {
 			[200, false],
 		]);
 		expect(onPaths.mock.calls[0]?.[1].denied).toEqual(["CLAUDE.md", inside]);
+	});
+
+	it("calls a view recorded only when every path of it was written down", async () => {
+		const report = { commitId: null, seq: null, paths: [{ path: "a.txt", outcome: "conflict" }] };
+		const views = [randomUUID(), randomUUID()].map((viewId) => ({ viewId, report }));
+		const f = await control(reply(boundary({ views })));
+		const ask = (onPaths?: (viewId: string) => boolean) =>
+			new CodingFolderControl({ path: f.path, ...(onPaths ? { onPaths } : {}) }).boundary(MACHINE, [], signal());
+		const recorded = async (onPaths?: (viewId: string) => boolean) =>
+			(await ask(onPaths)).views.map((view) => "recorded" in view);
+		expect(await recorded((viewId) => viewId === views[1]?.viewId)).toEqual([false, true]);
+		expect(await recorded()).toEqual([false, false]);
 	});
 
 	it("reads what each view's report says of the save: paths not saved, and a change set refused whole", async () => {

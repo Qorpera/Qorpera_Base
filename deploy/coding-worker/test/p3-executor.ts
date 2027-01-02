@@ -307,12 +307,14 @@ async function main(): Promise<void> {
 		const records = { root: posix.join(journalRoot, "folder-views"), assert: (signal: AbortSignal) => storage.assertControl(signal) };
 		// Each boundary's answer goes to the log, so a CODING_FOLDER_BOUNDARY_HELD shows which view held and why: whole
 		// from the witness socket, and as the host reads it. The views ask theirs (a session's final boundary) the same way.
-		const unsaved = new CodingUnsavedFiles({ root: posix.join(journalRoot, "folder-unsaved"), assert: (signal) => storage.assertControl(signal), report: logCodeRecord });
+		// WHY: a storage object runs one check at a time and refuses a second. So each writer has its own, or one of two fails.
+		const unsavedStorage = createCodingNasStorage(config.storagePolicy);
+		const unsaved = new CodingUnsavedFiles({ root: posix.join(journalRoot, "folder-unsaved"), assert: (signal) => unsavedStorage.assertControl(signal), report: logCodeRecord });
 		await unsaved.load(AbortSignal.timeout(10_000)).catch(() => undefined);
 		const witnessed: CodingFolderControl = new CodingFolderControl({ path: await boundaryWitness(config.folder.controlSocket ?? CODING_FOLDER_CONTROL_SOCKET), secrets,
 			onPaths: (viewId, paths) => {
 				const workerId = views.workerOf(viewId);
-				if (workerId) unsaved.note(workerId, paths);
+				return workerId !== undefined && unsaved.note(workerId, paths);
 			} });
 		const boundaries: Pick<CodingFolderControl, "boundary" | "releaseReads" | "restarted" | "secrets"> = {
 			releaseReads: (machine, signal) => witnessed.releaseReads(machine, signal),

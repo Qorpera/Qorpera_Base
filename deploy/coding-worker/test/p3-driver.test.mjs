@@ -652,10 +652,20 @@ test("the executor composition asks the broker as production's client, and gives
 	assert.match(source, /const boundaries: Pick<CodingFolderControl, "boundary" \| "releaseReads" \| "restarted" \| "secrets"> = \{/);
 	// The views' final boundaries go through the same control, so their save check gets the values too.
 	assert.match(source, /new CodingFolderControl\(\{ path: await boundaryWitness\(config\.folder\.controlSocket \?\? CODING_FOLDER_CONTROL_SOCKET\), secrets,/);
-	assert.match(source, /if \(workerId\) unsaved\.note\(workerId, paths\);/);
+	assert.match(source, /return workerId !== undefined && unsaved\.note\(workerId, paths\);/);
 	assert.match(source, /views, control: boundaries, client: lxd, unsaved,/);
 	assert.match(source, /new CodingFolderViews\(\{ control, folder: boundaries, /);
 	assert.match(source, /else if \(message\.t === "broker"\) broker\.answer\(message\);/);
+});
+
+test("no two writers on the coding storage share its check, which refuses a second caller", () => {
+	for (const file of ["../executor.ts", "./p3-executor.ts"]) {
+		const source = readFileSync(new URL(file, import.meta.url), "utf8");
+		const used = [...source.matchAll(/assert: \(signal(?:: AbortSignal)?\) => (\w+)\.assertControl\(signal\)/g)].map(([, name]) => name);
+		assert.ok(used.length >= 2, file);
+		assert.deepEqual(used, [...new Set(used)], file);
+		for (const name of used) assert.match(source, new RegExp(`const ${name} = createCodingNasStorage\\(config\\.storagePolicy\\);`));
+	}
 });
 
 test("the custody proof finds a value in the folder's git objects: loose in the store, loose or packed in the saved repo.git, and " +
