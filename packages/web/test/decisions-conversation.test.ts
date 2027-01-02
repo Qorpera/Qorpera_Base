@@ -390,7 +390,9 @@ describe("open decisions in the Co-Founder's chat", () => {
 			expect(dock.querySelector(".decision-surface-strip")).toBeNull();
 			expect(f.view.el.querySelector(".messages")?.textContent).not.toContain(ready.title);
 			expect(dock.textContent).toContain(ready.title);
-			expect(dock.textContent).not.toMatch(/mission|agent|tasks|orderId|checkout endpoint/i);
+			const untried = "No other agent has tried these changes.";
+			expect(dock.textContent).toContain(untried);
+			expect(dock.textContent?.replace(untried, "")).not.toMatch(/mission|agent|tasks|orderId|checkout endpoint/i);
 			expect(primary()?.textContent).toBe("Review changes");
 			primary()!.click();
 			const links = [...dock.querySelectorAll<HTMLButtonElement>(".interaction-options [aria-label^=Review]")];
