@@ -683,7 +683,7 @@ export class AgentThread implements ThreadSource {
 					? t("May this be approved?")
 					: t("May this be used?"),
 			yes: goesLiveByYes ? t("Yes, put it live") : hasAddress ? t("Yes, approve it") : t("Yes, use it"),
-			...(hasAddress ? { reach: reachWords(facts) } : {}),
+			...(hasAddress ? { reach: [others, reachWords(facts)].filter(Boolean).join(" ") } : {}),
 			may: handIn.mayDecide,
 			...(several
 				? {
@@ -756,7 +756,7 @@ export class AgentThread implements ThreadSource {
 							}),
 						}
 					: {}),
-			...((others || along.length) && !answered ? { along: others || alongWords(along) } : {}),
+			...(along.length && !answered ? { along: alongWords(along) } : {}),
 			...(answered ? {} : this.#without(handIn)),
 			...(facts.yesPutsLive && !goes && !answered ? { hold: t("Looking at what else goes live with it.") } : {}),
 			...(answered ? { receipt: { ...this.#receipt(handIn), answered: this.#answeredWords(handIn) } } : {}),

@@ -3118,8 +3118,9 @@ describe("the list", () => {
 				website: OURS,
 				prepare: goes(false, piece(701, "A map"), piece(703, "New hours", false)),
 			});
-			expect(text(".thread-yes")).toContain("Together with: A map and New hours, which already have a yes.");
-			expect(text(".thread-yes-reach")).toBe("Only you in the company can see the page so far.");
+			expect(text(".thread-yes-acts > .thread-yes-reach")).toBe(
+				"Together with: A map and New hours, which already have a yes. Only you in the company can see the page so far.",
+			);
 			await press("Yes, put it live");
 			expect(surfaces.yesPutsItLive.mock.calls[0]?.[2]).toEqual({
 				[id(701)]: "1".repeat(40),
