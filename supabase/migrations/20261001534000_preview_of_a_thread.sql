@@ -1,7 +1,3 @@
--- The preview of a thread's hand-in runs what the thread wrote before anybody has looked, so it starts with those of the
--- app's secrets only that are released for agents. Beside the yes stands what the live app gets. And where a stranger
--- could not try a part without a key, the hand-in goes on to a person with that written on it.
-
 do $$
 begin
 	if to_regprocedure('public.qorpera_release_thread_secret(uuid,text,text)') is null then
