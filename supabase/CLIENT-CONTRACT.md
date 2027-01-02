@@ -3246,7 +3246,7 @@ conversation where this member can answer a letter that waits.
 `20261001533000_letters_and_who_decided` lets `p_hours` go to 720, puts what waits first, and adds `askFirst` (`{on, by, at, mayChange}`) and on each letter:
 
 - `why`: `{kind, by, at, says}`. Of one that went out: `yes` (by whom and when), `rule` (`says` is the rule), `answers` (they wrote first), `wrote` (they have written before), `known` (the company has written to them before), `checked`, `member` (a member
-  wrote it), `corrected`, or `unknown`, which a page says as such. Of one that waits: `every_letter`, `asks_rule`, `first_letter` or `doubt`.
+  wrote it), `corrected`, or `unknown`, which a page says as such. Of one that waits: `every_letter`, `asks_rule`, `first_letter`, `first_answer` (a thread's letter to somebody who has written, and whom the company has never written to) or `doubt`. `who` names the addresses a thread's first letter asks about, and is null otherwise.
 - `answersTo`: what it answers, `{at, from, subject, text, cut}`, or null. `mayCorrect`: whether this member can change it before it goes.
 - `maybeSent` on a letter that `failed`: a try ended without an answer, so nobody knows whether it arrived, and a page says no more than that. Without it nothing went out: nobody tried, or the first try got a clear no. `sentBy`: who sent it, where that
   is not who wrote its words (`by`).

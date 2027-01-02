@@ -10,6 +10,16 @@ end $$;
 create function pg_temp.fl_asks(p_binding jsonb, p_id text, p_call jsonb) returns text language sql as $$
 	select review.decision || ' ' || coalesce(review.action #>> '{details,uncheckedAddress}', 'none') || ': ' || review.reason from pg_temp.qc_asks(p_binding, p_id, p_call) as review
 $$;
+create function pg_temp.fl_state(p_to text, p_status text) returns text language plpgsql as $$
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_company_mail_outbox set status = p_status where p_to = any (recipients_to);
+	set local session_replication_role = origin;
+	return '';
+end $$;
+create function pg_temp.fl_why(p_call text) returns text language sql as $$
+	select (why.v ->> 'kind') || ' ' || coalesce(why.v ->> 'who', 'nobody') from public.qorpera_action_reviews as review cross join lateral (select public.qorpera_letter_asks(review) as v) as why where review.call_id = p_call
+$$;
 create function pg_temp.fl_other(p_id text, p_call jsonb) returns text language plpgsql as $$
 declare v_binding constant jsonb := current_setting('qorpera_test.fl_other')::jsonb; v_review public.qorpera_action_reviews;
 begin
@@ -40,11 +50,23 @@ begin
 	perform pg_temp.tl_is('3: a copy to somebody new does, and says to whom', pg_temp.fl_asks(v_binding, 'c2', pg_temp.qc_call('ann@example.com', 'A copy') || '{"cc":["bo@example.com"]}'), 'ask bo@example.com: Nobody at this address has written to the company, and it has never written to them, so a member decides. It is asked for.');
 	set local session_replication_role = replica;
 	update public.qorpera_company_mail_outbox set status = 'cancelled' where 'ann@example.com' = any (recipients_to);
-	update public.qorpera_action_reviews set consumed_at = null, consumed_run_id = null where id = v_review;
 	set local session_replication_role = origin;
-	perform pg_temp.tl_is('3: a letter that never went makes nobody known', split_part(pg_temp.fl_asks(v_binding, 'c3', pg_temp.qc_call('ann@example.com', 'Once more')), ':', 1), 'ask ann@example.com');
+	perform pg_temp.tl_is('3: a letter that was taken back after its yes makes nobody known', split_part(pg_temp.fl_asks(v_binding, 'c3', pg_temp.qc_call('ann@example.com', 'Once more')), ':', 1), 'ask ann@example.com');
+	perform pg_temp.tl_is('3: nor does one that never got through', pg_temp.fl_state('ann@example.com', 'failed') || split_part(pg_temp.fl_asks(v_binding, 'c4', pg_temp.qc_call('ann@example.com', 'And again')), ':', 1), 'ask ann@example.com');
+	perform pg_temp.tl_is('3: one on its way does', pg_temp.fl_state('ann@example.com', 'delivering') || split_part(pg_temp.fl_asks(v_binding, 'c5', pg_temp.qc_call('ann@example.com', 'And then')), ':', 1), 'allow none');
+	perform pg_temp.tl_is('3: and one that went', pg_temp.fl_state('ann@example.com', 'sent') || split_part(pg_temp.fl_asks(v_binding, 'c6', pg_temp.qc_call('ann@example.com', 'At last')), ':', 1), 'allow none');
+	perform pg_temp.tl_is('3: the card says which it is, and about whom', pg_temp.fl_why('a1') || ', ' || pg_temp.fl_why('b1') || ', ' || pg_temp.fl_why('b2') || ', ' || pg_temp.fl_why('c2'),
+		'first_answer ann@example.com, first_letter new@example.com, first_letter typed@example.com, first_letter bo@example.com');
 
 	perform pg_temp.fl_wrote('eve@example.com');
 	perform pg_temp.tl_is('4: another agent of the company answers who has written as before', pg_temp.fl_other('d1', pg_temp.qc_call('eve@example.com')), 'allow none');
 	perform pg_temp.tl_is('4: and asks about the others as before', pg_temp.fl_other('d2', pg_temp.qc_call('new@example.com')) || ', ' || pg_temp.fl_other('d3', pg_temp.qc_call('typed@example.com')), 'ask new@example.com, ask typed@example.com');
+	perform pg_temp.tl_is('4: and its cards say what they said', pg_temp.fl_why('d2') || ', ' || pg_temp.fl_why('d3'), 'first_letter nobody, doubt nobody');
+
+	perform pg_temp.fl_state('ann@example.com', 'cancelled');
+	perform pg_temp.tr_over(v_binding);
+	perform pg_temp.tr_pass();
+	update public.qorpera_threads set rests_until = null where number = 1;
+	v_binding := pg_temp.tr_starts();
+	perform pg_temp.tl_is('5: in a later round a yes whose letter was taken back opens nothing either', split_part(pg_temp.fl_asks(v_binding, 'e1', pg_temp.qc_call('ann@example.com', 'In a new round')), ':', 1), 'ask ann@example.com');
 end $$;
