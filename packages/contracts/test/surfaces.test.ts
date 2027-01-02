@@ -490,6 +490,31 @@ describe("surfaces contracts", () => {
 			"previewFrame.kept.previewId",
 		);
 		expect(() => parseSurfacePreviewFrameState({ ...failed, fixing: "yes" })).toThrow("previewFrame.fixing");
+
+		const names = ["MAIL_KEY", "STRIPE_KEY"];
+		const without = parseSurfacePreviewFrameState({
+			...failed,
+			startedWithout: names,
+			kept: { ...kept, startedWithout: names },
+		});
+		expect([without.startedWithout, without.kept?.startedWithout]).toEqual([names, names]);
+		const all = parseSurfacePreviewFrameState({
+			...failed,
+			startedWithout: null,
+			kept: { ...kept, startedWithout: null },
+		});
+		expect("startedWithout" in all || "startedWithout" in (all.kept ?? {})).toBe(false);
+		expect(() => parseSurfacePreviewFrameState({ ...failed, startedWithout: "STRIPE_KEY" })).toThrow();
+		const database = parseSurfacePreviewFrameState({
+			...failed,
+			startedWithoutDatabase: "shop_db",
+			kept: { ...kept, startedWithoutDatabase: "shop_db" },
+		});
+		expect([database.startedWithoutDatabase, database.kept?.startedWithoutDatabase]).toEqual(["shop_db", "shop_db"]);
+		expect(
+			"startedWithoutDatabase" in parseSurfacePreviewFrameState({ ...failed, startedWithoutDatabase: null }),
+		).toBe(false);
+		expect(() => parseSurfacePreviewFrameState({ ...failed, startedWithoutDatabase: ["shop_db"] })).toThrow();
 	});
 
 	it("parses write_file ops that reference a stored folder file", () => {
@@ -832,7 +857,7 @@ describe("surfaces contracts", () => {
 		expect(cleared.changes[0]?.optionGroupKey).toBeNull();
 		expect(cleared.changes[0]?.optionGroupTitle).toBeNull();
 
-		for (const approvalBlock of ["mission", "verification", null]) {
+		for (const approvalBlock of ["mission", "verification", "cannot_open", null]) {
 			expect(parseSurfaceSession({ ...baseSession, approvalBlock }).approvalBlock).toBe(approvalBlock);
 		}
 		expect(() => parseSurfaceSession({ ...baseSession, approvalBlock: "pending" })).toThrow("session.approvalBlock");

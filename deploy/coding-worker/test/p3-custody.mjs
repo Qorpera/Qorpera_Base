@@ -219,7 +219,7 @@ export function brokerDatabase(db, note) {
 				);
 			} catch (error) {
 				note(`the broker's database call failed: ${error?.sqlState ?? "no SQLSTATE"} ${String(error?.message).split("\n")[0].slice(0, 200)}`);
-				throw new Error("P3_BROKER_DATABASE_FAILED");
+				throw Object.assign(new Error(String(error?.message ?? "P3_BROKER_DATABASE_FAILED")), { code: error?.sqlState ?? undefined });
 			}
 			return { rowCount: rows.length, rows: rows.map((result) => ({ result })) };
 		},

@@ -396,6 +396,7 @@ export const threadExample = {
 		},
 		answer: { handInId: siteHandIn, revises: false },
 	},
+	qorpera_thread_heard: { args: { p_binding: binding, p_what: "web" }, answer: { recorded: true } },
 	qorpera_thread_found_false: {
 		args: {
 			p_binding: binding,
@@ -506,6 +507,7 @@ export const threadExample = {
 			on: true,
 			mayStart: true,
 			agreementsNeedYou: 1,
+			secretsNotReleased: [{ name: "NEWSLETTER_KEY", changed: false }],
 			places: { places: 3, atWork: 2, waiting: 0 },
 			threads: [summary],
 		},

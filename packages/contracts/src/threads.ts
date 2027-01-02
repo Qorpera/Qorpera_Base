@@ -84,6 +84,7 @@ export const THREAD_ENTRY_KINDS = [
 	"unchanged",
 	"sent_back",
 	"passed",
+	"untried",
 	"moved",
 	"not_landed",
 	"landed",
@@ -104,6 +105,7 @@ export const THREAD_PLATFORM_WORDS = {
 	moved: "waits_to_be_heard",
 	not_landed: "waits_to_be_heard",
 	passed: "waits_to_be_heard",
+	untried: "waits_to_be_heard",
 	landed: "waits_to_be_heard",
 	live: "waits_to_be_heard",
 	said: "waits_to_be_heard",
@@ -116,6 +118,7 @@ export const THREAD_REFUSALS = [
 	"shown_before",
 	"shares_a_repository",
 	"landing_now",
+	"does_not_start",
 	"one_question",
 	"too_much",
 	"ended",
@@ -606,6 +609,7 @@ export interface ThreadSummary {
 	readonly whyCode: string | null;
 	readonly whyOwn: string | null;
 	readonly waits: readonly ThreadWait[];
+	readonly cannotOpen?: readonly ThreadShut[];
 	readonly doing: string | null;
 	readonly round: number;
 	readonly carries: ThreadCarries;
@@ -626,6 +630,7 @@ export interface ThreadList {
 	readonly on: boolean;
 	readonly mayStart: boolean;
 	readonly agreementsNeedYou: number;
+	readonly secretsNotReleased: readonly { readonly name: string; readonly changed: boolean }[];
 	readonly places: ThreadPlaces;
 	readonly threads: readonly ThreadSummary[];
 }
@@ -657,6 +662,66 @@ export interface ThreadEntry {
 		readonly saw: string;
 		readonly looked: { readonly same: boolean; readonly saw: string } | null;
 	} | null;
+}
+
+export interface ThreadLiveGets {
+	readonly secrets: readonly {
+		readonly name: string;
+		readonly by: { readonly kind: "member"; readonly name: string } | { readonly kind: "agent" | "session" };
+	}[];
+	readonly sameAsLastYes: boolean;
+}
+
+export interface ThreadCannotOpen {
+	readonly kind: "does_not_start" | "no_hours" | "no_machine" | "our_upload" | "our_server" | "unknown";
+	readonly saw?: string;
+	readonly since: string;
+}
+
+export interface ThreadShut extends ThreadCannotOpen {
+	readonly handInId: string;
+	readonly title: string;
+}
+
+export const THREAD_HEARD_OUTSIDE = ["letters", "web", "entries", "network"] as const;
+export type ThreadHeardOutside = (typeof THREAD_HEARD_OUTSIDE)[number];
+
+export const BY_ITSELF_PARTS = ["facts", "reader", "trial"] as const;
+export type ByItselfPart = (typeof BY_ITSELF_PARTS)[number];
+
+export interface ByItselfAsked {
+	readonly verdictId: string;
+	readonly profileId: string;
+	readonly surfaceId: string;
+	readonly repositoryKey: string;
+	readonly repositorySubpath: string | null;
+	readonly changeId: string;
+	readonly headSha: string;
+	readonly parentSha: string;
+	readonly claims?: string;
+	readonly shownWhen?: string;
+}
+
+export interface ByItselfAnswer {
+	readonly says: "nothing_found" | "waits";
+	readonly why: readonly string[];
+	readonly saw?: string;
+	readonly by: string;
+}
+
+export interface ByItselfSwitch {
+	readonly on: boolean;
+	readonly offWhy: "member" | "taken_back" | "failed_look" | null;
+	readonly since: string | null;
+}
+
+export interface ByItselfSwitches {
+	readonly schema: "qorpera.by-itself/v1";
+	readonly offered: boolean;
+	readonly real: boolean;
+	readonly mayTurnOn: boolean;
+	readonly company: ByItselfSwitch | null;
+	readonly things: readonly (ByItselfSwitch & { readonly surfaceId: string })[];
 }
 
 export const THREAD_TAKE_BACK_STATES = [
@@ -721,6 +786,10 @@ export interface ThreadHandIn {
 	readonly answered: ThreadHandInAnswered | null;
 	readonly askedAt: string;
 	readonly changedAt: string;
+	readonly previewWithout?: readonly string[];
+	readonly previewWithoutDatabase?: string;
+	readonly cannotOpen?: ThreadCannotOpen;
+	readonly liveGets?: ThreadLiveGets;
 }
 
 export interface ThreadPage {
@@ -863,6 +932,11 @@ export interface ThreadCalls {
 		{ readonly p_binding: ThreadRunBinding; readonly p_found: ThreadFoundFalse },
 		{ readonly recorded: true } | ThreadRefused
 	>;
+	readonly qorpera_thread_heard: ThreadCall<
+		"turn",
+		{ readonly p_binding: ThreadRunBinding; readonly p_what: ThreadHeardOutside },
+		{ readonly recorded: true }
+	>;
 	readonly qorpera_thread_leaves: ThreadCall<
 		"turn",
 		{ readonly p_binding: ThreadRunBinding; readonly p_heard_to: number; readonly p_leaves: ThreadLeaves },
@@ -972,6 +1046,7 @@ export const THREAD_CALLS = {
 	qorpera_thread_agrees: { by: "turn", args: { p_binding: "required", p_agreement: "required" } },
 	qorpera_thread_hands_in: { by: "turn", args: { p_binding: "required", p_hand_in: "required" } },
 	qorpera_thread_found_false: { by: "turn", args: { p_binding: "required", p_found: "required" } },
+	qorpera_thread_heard: { by: "turn", args: { p_binding: "required", p_what: "required" } },
 	qorpera_thread_leaves: { by: "turn", args: { p_binding: "required", p_heard_to: "required", p_leaves: "required" } },
 	qorpera_thread_letter_asks: { by: "turn", args: { p_binding: "required", p_request: "required" } },
 	qorpera_company_threads: { by: "turn", args: { p_binding: "required", p_request: "required" } },
@@ -1030,7 +1105,7 @@ export const THREAD_CALLS_KEPT = {
 		"qorpera_send_agent_mail",
 	],
 	web: [
-		"qorpera_approve_session_all",
+		"qorpera_answer_shown_work",
 		"qorpera_discard_surface_session",
 		"qorpera_publish_surface",
 		"qorpera_undo_surface_change",
@@ -1066,6 +1141,7 @@ export const THREAD_PROMISES = {
 		"A thread has at most one unlanded hand-in for each repository. Handing the same thing in again revises it, also while it waits for a yes; while it is being tried the stranger is stopped, and while it is landing it is refused with landing_now. Another thing in that repository is refused with shares_a_repository, in words that say to wait for the first.",
 		"A revision may have another parent than the version before it whenever the executor has answered staged. It is recorded as a rebase and nothing is refused for that.",
 		"A stranger that is stopped because its hand-in was revised says nothing: no word, and the hand-in stays as it was asked for.",
+		"A thread reaches the secrets of its home repository and of the repositories of its things, and no others: qorpera_authorize_coding_environment refuses every other name, in whatever spelling. In a turn of a thread qorpera_read_coding_turn_context carries threadSecrets, a ThreadSecrets with names only, and secretNames are the names that are set in the commands of that turn when it begins.",
 		"started, recorded and settled speak of the repository, so they are the same for every thing that lies in it. started is false only while it has never had a commit. recorded is true only while a recorded change there has not landed: not for a hand-in that was only asked for, and not for one that was refused without a recorded change. settled holds what this thread has had landed, undone and dropped there, the newest first. checks is the switch of the repository of that hand-in.",
 		"holds lists everything one yes to a hand-in covers, the oldest first: with the commit it ended at and what was seen where a stranger has seen it come true, and with neither where nobody tried it by itself. A no refuses all of it, unless qorpera_refuse_hand_in names what may come back. That call takes what was shown, each open change with its commit, and refuses with changed when it is not that any more. Then settled carries both lists, parts for what is refused and back for what may come back, the oldest first in each and together at most THREAD_LIMITS.settled, and the word to the thread names the commits. What is seen beyond that number joins the newest, so that the ends still cover every commit. Without them everything up to headSha is refused.",
 		"A wish is what a person wrote on the card of a hand-in (handInId, and no answer to a question), and wish is its seq. It is open until a yes or a no to a version that answered it, or until the one who wrote it takes it back with qorpera_withdraw_wish. qorpera_thread_hands_in takes wishes: for each, done true with one sentence on what was changed because of it, or done false and why not. When the field is there and leaves out a wish from the turn's list of which nothing was said, or which was not met, it is refused with wishes_open.",
@@ -1084,6 +1160,13 @@ export const THREAD_PROMISES = {
 		"A thread's letter with the same receivers, subject and text as one that went out for it in the last 7 days, is on its way or may have gone out does not go out again. The call gets the receipt of that letter, with already saying when it went and how it stands. One that surely reached nobody may be sent again, and the same words may answer another letter of theirs.",
 		"A thread does not write to somebody outside without knowing that somebody else here (another thread, an agent, a member) has written to them from a mailbox of the company in the last 48 hours, or has a letter to them waiting for a yes. qorpera_thread_letter_asks is called before a letter is reviewed: held is true once, with says naming who wrote, when and what, and nobody is asked; the next try goes the ordinary way when knowsOf in the letter says what the thread knows of it. The sentence counts only after it was told, and for an hour whatever has come since; the receipt then names the newer letter under meanwhile. Recording the review and sending look again, and qorpera_send_agent_mail answers a letter that is held with qorpera.agent-mail-held/v1. The card shows the thread's sentence and who wrote. Not held are a letter to a member, and an answer to whoever wrote to this thread last, unless somebody else here has written to them since. What is sent through a member's or an agent's own connection to a mail account is in no mailbox of the company, so this does not see it.",
 		"resend on a letter in sentLetters stands only where a member corrected the letter and it is not_sent or maybe_sent: waits while that member is asked whether to send it again, left once they have decided not to.",
+		"A thread is given only secrets that somebody has read and released for agents, by the secret and its version and not by its name alone: another value behind a released name is held back until it is read anew. They are read when an operator switches a company's threads on, and each later one by itself. One that is not released is in no command and in no check of a hand-in; notReleased in threadSecrets names it with the things whose secret it is, none of them when it is the home's, also when the name stands for two secrets and only one of them is not released. qorpera_authorize_coding_environment answers such a session with notReleased, names and ids without a value, and only when there are any. secretsNotReleased on the list of threads holds the names for who may see them, the company's for its owners and admins, their own for a member, and changed says that an earlier value was released. What is taken away has to be released anew when it comes back. A thread is signed in to no MCP server, uses no connector and opens no account of the company; connectionsNotReleased in threadSecrets names the servers where others are signed in. An ordinary coding session is not concerned.",
+		"The secrets of an app are granted to the app and not to a thread. A session of a thread is no proof for those it is built or tested with: qorpera_authorize_app_secrets refuses it for the scopes build and test, which no executor asks for yet. The preview of a hand-in runs what the thread wrote before anybody has looked, so it starts with those of the app's dev secrets only that are released for agents. The others are left out and never refused, or nobody would see the work. What a deployment runs is known by the previews it was registered for: one that shows an unlanded change of a thread is a thread's. Without a preview it counts as one if any change of a thread in that app was open since the deployment was made and has not landed with a yes, dropped or not; a build without a deployment, as soon as there is any such change. startedWithout on the preview itself names them to whoever opens it. previewWithout on an open hand-in, in the turn and on the page, names what the newest preview of it went without. A change of a thread's whose app has a secret that is not released for agents never goes live by itself, whatever rule lets changes go live without a person's yes.",
+		"liveGets on a hand-in that waits for a yes names the secrets the live app gets and who granted each: a member by name, agent for the Co-Founder or another agent, session for a coding session. Which agent it was is not kept. sameAsLastYes is true when none was granted, taken away or given another value since a person last said yes to something there. It is absent when the live app gets none and nothing has changed.",
+		"When the preview of a hand-in does not open because the work itself does not start, the hand-in comes back to its thread with what was seen, and that version is over: the same commit handed in again is refused with does_not_start. cannotOpen stands on it as does_not_start while it is sent back. After three versions in a row the thread stands with that as its reason, whyCode back_not_starting, and a word of its member sets it to work again; a version that opens begins the count anew. When the company has no computer hours left, no machine could be had, our own servers could not take or start it, or nobody knows why, the hand-in stays where it is, cannotOpen says which, and waits on the thread says that nobody can say yes until then. While nobody could open it nobody can say yes, whichever way: the guard on the change asks for all of them, approvalBlock on the session is cannot_open, and the refusal says what can be done. A no is possible all the time. Opening the preview again makes it anew, and once it opens, or has opened for that version before, the yes counts. A preview with the work of several sessions in it says nothing about one of them. A failed build and refused files go back as a build does.",
+		"A yes to a thread's work is a yes to what was shown. qorpera_answer_shown_work takes each open change with its commit, and qorpera_review_surface_session what its review saw; both refuse when it is not that any more. Every other way of saying yes names nothing, so for a thread's work the guard on the change refuses it with the detail own_page and says that the yes is given on the page of the work, and nothing goes in. That the work has changed says only a call that has compared. Work of other sessions is not concerned.",
+		"A hand-in of which a stranger could not try a part for want of a secret goes on to a person, with the word untried. It counts neither as tried nor as a failed try: its sentence has not come true and goes back to the drawer, and holds does not grow. Nothing but a person's yes ever lets it go live. The stranger starts the work on a machine of its own, without any secret of the company, released or not, and never opens the preview. So any secret the thing has may be the one that was missing, and only such a name counts, at the end as well as when it is said; a wish that is not met sends the hand-in back all the same.",
+		"qorpera_switch_threads_on also takes the names of the company databases that the apps of the company are linked to, as qorpera_threads_linked_databases lists them, and switches nothing on while one is missing or no longer there. The preview of a hand-in reads a linked database only when somebody has named it, then or later with qorpera_name_thread_database; one that is linked afterwards waits, and one that no app is linked to any more has to be named anew. The registration of its deployment answers threadDatabase with the database it may read, or none, and the executor signs in to no other. An executor that does not say that it knows this gets no such preview registered while the database has no name for agents, and everything else as before. startedWithoutDatabase on the preview and previewWithoutDatabase on the hand-in name the one it was built without, and naming it builds nothing anew. What is not a thread's work is not concerned.",
 		"Nothing of a thread is applied directly, whatever its thing allows: every hand-in waits for a yes.",
 		"What goes wrong with a hand-in is sent back with a word: a stranger who could not do it or could not try, a build or a check that failed, a clash when it lands. It starts no reconciliation and no run of the Co-Founder, and the thread's hand-ins start no run at all except a stranger. qorpera_reconcile_surface_changes refuses the change of a hand-in. The session of a hand-in has an origin_kind of its own, thread, which brings no check-in forward.",
 		"Nothing that happens to a hand-in cancels, archives or cleans up the worker of its thread. No hand-in names that worker, and that worker names no session.",
@@ -1130,14 +1213,20 @@ export const THREAD_PROMISES = {
 	executor: [
 		"Before qorpera_begin_coding_turn every thing of the claim is checked out at path or reported as failed, and qorpera_thread_checked_out has answered. One failed thing does not stop the round.",
 		"A thing without an unlanded hand-in and without work of its own stands on main. Work that is there is never thrown away.",
-		"Hand-ins left open are answered before any branch is moved. The branch is moved between rounds only, for one reason only, what is settled, and only while nothing recorded waits in that repository and no hand-in of it is asked. One that was answered staged just now counts as recorded, whatever the claim said. Work that came later is the difference between the settled head and the branch, and is put on main as one commit. It can be told apart only when the settled head is an ancestor of the branch or is found again in it; otherwise nothing is moved.",
+		"Hand-ins left open are answered before a turn begins. Until then, and for the rest of that round, no branch of their repository is moved. The branch is moved between rounds only, for one reason only, what is settled, and only while nothing recorded waits in that repository and no hand-in of it is asked. One that was answered staged just now counts as recorded, whatever the claim said. Work that came later is the difference between the settled head and the branch, and is put on main as one commit. It can be told apart only when the settled head is an ancestor of the branch or is found again in it; otherwise nothing is moved.",
 		"Where that clashes, or work lies there uncommitted, nothing is moved either. In each of these cases stillHolds says to the agent what is still inside and how to get it out.",
 		"whyCode names the reason a thread stands for, so that a page never decides by the sentence in nowWhy. A thread that gives its goal back needs whoever pays for it, and nobody else.",
 		"waits on a thread names each hand-in that waits for a yes, how many things lie before its last one, and since when.",
+		"What a thread handed in may one day go live without a person's yes. Today nothing does: qorpera_by_itself_is_real answers false, and the guard on the change lets nothing through without a yes. For a company Qorpera has named, each commit that waits for a yes gets a verdict that only watches. Three parts speak, each once and about exactly that commit: facts, what the platform finds in the change itself; reader, somebody who did not make it and reads the code; trial, a stranger who tried what would go live. Each says nothing_found, or waits with its reasons as short codes; all three are asked even when one has said waits, and a part that does not answer three times waits. The judge of the facts is given no word of the maker, the other two only what is claimed. Nobody in the company is shown the verdict, and the thread hears nothing of it.",
+		"qorpera_thread_heard is said by the program that runs the thread, never by the thread, as soon as words from outside the company reach it: letters, web, entries that visitors wrote, or network for anything its machine fetched. It stays for good, and one marked thread marks all of its company, because each is given the others' last words.",
+		"cannotOpen on a thread names each hand-in that nobody can open now, with the same kind as on the hand-in. Nobody can say yes to it, so it is neither in waits nor in needsYou. The kind says whose it is: does_not_start is the agent's own work, no_hours the company's computer hours, no_machine, our_upload and our_server the platform's, and unknown nobody knows. A thread that only waits for such a piece rests with the whyCode cannot_open. One that stands after three versions that do not start is back with the whyCode back_not_starting, and needsYou counts it for the member whose word it waits for.",
+		"A yes moves the goal once, whether it comes before or after the round of that hand-in is counted. Until what was approved is in, a round that moves nothing is not held against the thread: it rests as if it waited for a yes, with the whyCode on_its_way where nothing else waits, and goes on as soon as the work is in or has come back.",
 		"Refused work, dropped or undone, is found by history, and found again after a rebase, a new message, a cherry-pick, an amend and an interactive squash; with new work mixed into it, it is only reported. A hand-in that still holds it is answered refused, in the same words. What has landed is never a reason to refuse.",
 		"Refused work is not found after git merge --squash, after git reset --soft with a new commit, or after an amend that changes both message and content. That counts as typed anew and cannot be told from a new try, so a person sees that hand-in again.",
 		"A first repository is made only for a thing that was never started. One that is missing though it was started is reported as failed and never replaced by an empty one.",
-		"Hand-ins left open are answered before a turn begins, as the first thing. After the run has ended, whatever its outcome, and while the lease holds, every hand-in to check is answered before qorpera_complete_coding_turn.",
+		"A claim of a thread that the executor cannot read ends its turn as failed, with a word and a line in the operators' log. It is claimed again only when its lease was over already, or when it names no lease or the ending itself fails.",
+		"Hand-ins left open are answered before a turn begins. After the run has ended, whatever its outcome, and while the lease holds, every hand-in to check is answered before qorpera_complete_coding_turn.",
+		"The checks of a hand-in run with the secrets of its own repository and no others. The commands of a turn have those of all its things, and of its home where no thing has the name. A name that stands for different secrets in two things is left out of the turn, because a guess would run the work of one against the data of the other; leftOut names it, and two secrets differ though they hold the same value. A secret that is not released counts as another one: the executor hears its name and id, never its value, and sets the name for none of the things. The secrets are those that count when a command starts, not when the turn began: an answer of the vault counts for 30 seconds, and for two minutes at most while the vault does not answer at all, so that a short trouble does not stop every thread. After that no command is started, and its error output says why. A refusal is an answer: once it arrives it counts at once, and nothing older does. When a repository is refused while a turn runs, because it was taken off the company or from the agent, the turn goes on without its secrets: commands that start at most 30 seconds later have none of them, and one of them says once which one and why. What runs already keeps what it was started with until it ends. The values stay masked, and no name it had turns into another repository's secret before the next turn. One that was refused before the turn began has none of its secrets in it and adds no names, and the shell says that once too.",
 		"parentSha is where the branch left main as it is now, or the newest landed head when the branch stands on that, so a staged hand-in is all that the branch has beyond what is in.",
 	],
 	web: [

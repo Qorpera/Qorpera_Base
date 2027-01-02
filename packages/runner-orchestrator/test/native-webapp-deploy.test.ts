@@ -1161,6 +1161,46 @@ describe("hosted app runtime env, broker secret resolution, direct-login DB prov
 		expect(masked).not.toContain(secretVal);
 		expect(masked).not.toContain(dbUrlProd);
 
+		const ownUrl = "postgres://app:released@db.example.com:5432/own";
+		const withoutDatabase = await resolveAppRuntimeEnv({
+			baseEnvSpec,
+			companyId: COMPANY,
+			siteId: SITE_ID,
+			environmentId: ENVIRONMENT,
+			deploymentId: DEPLOYMENT_ID,
+			targetEnv: "dev",
+			hasRuntimeSecrets: true,
+			linkedDatabaseName: null,
+			nativeEdge: {
+				routerInternalUrl: "http://127.0.0.1:8094",
+				controlToken: "edge-tok",
+				companyDataUrl: "http://127.0.0.1:8088",
+				companyDataDirectLoginToken: "direct-tok",
+				companyDataFetchImpl: async () => {
+					throw new Error("no login is asked for");
+				},
+				broker: {
+					origin: "https://broker.internal",
+					executorToken: "exec-tok",
+					executorOwner: "node-1",
+					machineIdSha256: MACHINE_SHA,
+					fetchImpl: async () =>
+						new Response(
+							JSON.stringify({
+								schema: "qorpera.app-secrets/v1",
+								siteId: SITE_ID,
+								slug: "portal",
+								scope: "runtime",
+								targetEnv: "dev",
+								secrets: { DATABASE_URL: ownUrl },
+							}),
+							{ status: 200, headers: { "content-type": "application/json" } },
+						),
+				},
+			},
+		});
+		expect(withoutDatabase.runtimeEnv.DATABASE_URL).toBe(ownUrl);
+
 		const previewDepId = "66666666-6666-4666-8666-666666666666";
 		const resolvedDev = await resolveAppRuntimeEnv({
 			baseEnvSpec,

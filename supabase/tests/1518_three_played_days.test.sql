@@ -184,7 +184,7 @@ declare v_hand_in record; v_question record; v text; v_wait constant integer := 
 begin
 	for v_hand_in in select hand_in.*, row_number() over (order by hand_in.asked_at, hand_in.id) + v_wait as place from public.qorpera_thread_hand_ins as hand_in where hand_in.state = 'waiting' loop
 		v := case v_hand_in.place % 3 when 1 then 'yes' when 2 then 'no' else 'nothing' end;
-		if v = 'yes' then v := v || ' ' || pg_temp.cis_error(format('select pg_temp.tr_dana(%L)', format('select public.qorpera_approve_session_all(%L)', v_hand_in.session_id)));
+		if v = 'yes' then v := v || ' ' || pg_temp.cis_error(format('select pg_temp.tr_dana(%L)', format('select public.qorpera_answer_shown_work(%L, %L, true)', v_hand_in.session_id, (select jsonb_object_agg(change.id, change.head_sha) from public.qorpera_surface_changes as change where change.session_id = v_hand_in.session_id and change.status in ('staged', 'merging', 'conflicted')))));
 		elsif v = 'no' then v := v || ' ' || pg_temp.cis_error(format('select pg_temp.tr_dana(%L)', format('select public.qorpera_discard_surface_session(%L, ''Not like that.'')', v_hand_in.session_id))); end if;
 		perform pg_temp.pd_says('looked at', v || ': ' || v_hand_in.title);
 	end loop;

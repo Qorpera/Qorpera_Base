@@ -458,7 +458,7 @@ async function script(db, ids, input, body, { attempts = 8 } = {}) {
 }
 
 /** One JSON value of `select` as postgres (null when there is no row). */
-async function one(db, select) {
+export async function one(db, select) {
 	const marker = MARK();
 	const [value] = await retry(() => db.marked(`select ${quote(marker)} || coalesce((${select})::text, 'null');`, marker));
 	return value ?? null;
@@ -770,7 +770,7 @@ const CATALOG = canonicalJson({
 
 const budgets = new WeakMap();
 /** One identity-host call: qorpera_native_host_call (or _long, by the call's budget) as anon, with the job's lease token. */
-async function hostCall(db, turn, name, args) {
+export async function hostCall(db, turn, name, args) {
 	let known = budgets.get(db);
 	if (!known) budgets.set(db, (known = new Map()));
 	if (!known.has(name))
@@ -862,7 +862,7 @@ function turnWake(db, workerId, sequence) {
  * describe_company_run_context, read_native_wake, authorize_coding_turn, read_coding_turn_context,
  * begin_native_coding_execution, record_coding_context_view. Answers the turn: its native binding, the holder the
  * gateway proves it with (`job.<jobId>.<token>`), and the command scope {workerId, vmId, requestId, turn}. */
-export async function awaitIdentityTurn(db, ids, { workerId, sequence, timeoutMs = 20 * 60000 }) {
+export async function awaitIdentityTurn(db, ids, { workerId, sequence, timeoutMs = 20 * 60000, catalog = CATALOG }) {
 	const deadline = Date.now() + (timeoutMs ?? 20 * 60000);
 	let wake;
 	for (;;) {
@@ -943,7 +943,7 @@ export async function awaitIdentityTurn(db, ids, { workerId, sequence, timeoutMs
 			p_binary_sha256: shas?.nativeBinarySha256 ?? null,
 			p_runtime_bundle_sha256: shas?.runtimeBundleSha256 ?? null,
 			p_reasoning_policy_sha256: shas?.reasoningPolicySha256 ?? null,
-			p_tool_catalog_text: CATALOG,
+			p_tool_catalog_text: catalog,
 			p_context_sha256: sha256(prompt),
 			p_context_bytes: Buffer.byteLength(prompt, "utf8"),
 		});

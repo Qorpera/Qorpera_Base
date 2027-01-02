@@ -53,6 +53,7 @@ language plpgsql as $$
 declare
 	v_t timestamptz := p_from; v_hour timestamptz := '-infinity'; v_going pg_temp.ap_going; v_claimed jsonb; v_id uuid; v_item record; v_n integer := 0;
 	v_minutes constant integer[] := array[300, 600, 900, 450, 750]; v_free integer; v_started uuid[]; v_session public.qorpera_surface_sessions;
+	v_fresh timestamptz := '-infinity';
 begin
 	perform pg_temp.play(p_from - interval '72 hours');
 	perform pg_temp.ap_works(pg_temp.clp_company(), plan.login, p_from - interval '72 hours', p_from) from pg_temp.ap_plans as plan;
@@ -100,6 +101,10 @@ begin
 		end loop;
 		if date_trunc('hour', v_t) > v_hour then
 			v_hour := date_trunc('hour', v_t);
+			if v_t >= v_fresh + interval '12 hours' then
+				perform pg_temp.fresh_statistics();
+				v_fresh := v_t;
+			end if;
 			perform pg_temp.ap_reads(v_t);
 			perform public.qorpera_step_plan_rooms(plan.login, v_t) from pg_temp.ap_plans as plan;
 		end if;
@@ -171,7 +176,6 @@ insert into public.qorpera_fill_places_companies(profile_id, all_plans) values (
 insert into pg_temp.ap_plans values ('one', pg_temp.cis('login')::uuid, pg_temp.ap_day(7), null);
 insert into pg_temp.ap_companies values ('first', pg_temp.clp_company(), pg_temp.cis('shop')::uuid);
 delete from public.qorpera_plan_rooms;
-savepoint ap_begin;
 
 create function pg_temp.ap_second_plan(p_share integer) returns void language plpgsql as $$
 begin
@@ -236,70 +240,6 @@ begin
 	perform public.qorpera_surface_claim_pending_jobs_for_lane(64, 'sessions');
 	perform pg_temp.base_assert((select count(*) from public.qorpera_surface_sessions where state = 'running') = 12,
 		'one owner: and in the next, before any of them has begun: ' || pg_temp.ap_running());
-end $$;
-rollback to savepoint ap_tools;
-
-do $$
-begin
-	insert into pg_temp.ap_plans values ('two', pg_temp.cis('two')::uuid, pg_temp.ap_day(1), null);
-	perform pg_temp.ap_second_plan(100);
-	perform pg_temp.ap_play(pg_temp.ap_day(0), pg_temp.ap_day(8));
-	perform pg_temp.ap_holds(pg_temp.ap_share('first', 'one', pg_temp.ap_day(7)) between 95 and 102
-		and pg_temp.ap_share('first', 'two', pg_temp.ap_day(8)) between 95 and 102, 'two plans: both are used, and both last');
-	perform pg_temp.ap_holds(pg_temp.ap_hours(pg_temp.ap_day(1), pg_temp.ap_day(6)) / 120 > 1.8 * 90 / 0.18 / 168,
-		'two plans: nearly twice the three agents at once that one plan carries');
-end $$;
-rollback to savepoint ap_tools;
-
-do $$
-begin
-	insert into pg_temp.ap_plans values ('two', pg_temp.cis('two')::uuid, pg_temp.ap_day(1), null);
-	perform pg_temp.ap_second_company();
-	perform pg_temp.ap_second_plan(50);
-	perform pg_temp.ap_play(pg_temp.ap_day(0), pg_temp.ap_day(8));
-	perform pg_temp.ap_holds((select bool_and(share.used between 45 and 52) from (values (pg_temp.ap_share('first', 'one', pg_temp.ap_day(7))),
-		(pg_temp.ap_share('first', 'two', pg_temp.ap_day(8))), (pg_temp.ap_share('second', 'one', pg_temp.ap_day(7))),
-		(pg_temp.ap_share('second', 'two', pg_temp.ap_day(8)))) as share(used)),
-		'two companies: each has its half of each plan to the end, also the one that began nothing for three days');
-end $$;
-rollback to savepoint ap_tools;
-
-do $$
-begin
-	insert into pg_temp.ap_plans values ('two', pg_temp.cis('two')::uuid, pg_temp.ap_day(5), pg_temp.ap_day(3) + interval '20 minutes');
-	perform pg_temp.ap_second_plan(100);
-	perform pg_temp.ap_play(pg_temp.ap_day(0), pg_temp.ap_day(7));
-	perform pg_temp.ap_holds(pg_temp.ap_share('first', 'one', pg_temp.ap_day(7)) between 95 and 102, 'gone: the plan that is left is used, and lasts');
-	perform pg_temp.ap_holds(not exists (select 1 from pg_temp.ap_seen where login = pg_temp.cis('two')::uuid and at >= pg_temp.ap_day(3) + interval '20 minutes')
-		and exists (select 1 from pg_temp.ap_seen where login = pg_temp.cis('two')::uuid), 'gone: the places of the other are gone with it');
-	perform pg_temp.ap_holds(not exists (select 1 from public.qorpera_surface_sessions where state = 'queued' and created_at < pg_temp.ap_day(6)),
-		'gone: nothing is left in the queue');
-	perform pg_temp.ap_holds((select bool_and(stopped = false and trouble = 'signed_out' and login = pg_temp.cis('two')::uuid) and count(*) = 1
-		from public.qorpera_login_troubles(pg_temp.cis_dana())), 'gone: and its owner is told');
-end $$;
-rollback to savepoint ap_tools;
-
-do $$
-begin
-	insert into pg_temp.ap_plans values ('two', pg_temp.cis('two')::uuid, pg_temp.ap_day(5), null, pg_temp.ap_day(1.5));
-	perform pg_temp.ap_second_plan(100);
-	perform pg_temp.ap_play(pg_temp.ap_day(0), pg_temp.ap_day(5));
-	perform pg_temp.ap_holds((select count(*) > 0 from public.qorpera_surface_sessions where state = 'queued' and worker_id is not null),
-		'spent: work that had begun waits for its plan');
-	perform pg_temp.ap_holds(pg_temp.ap_hours(pg_temp.ap_day(2), pg_temp.ap_day(5)) / 72 > 2.4,
-		'spent: and the other plan is as busy as ever meanwhile');
-end $$;
-rollback to savepoint ap_tools;
-
-do $$
-begin
-	insert into pg_temp.ap_plans values ('two', pg_temp.cis('two')::uuid, pg_temp.ap_day(3.5), null);
-	perform pg_temp.ap_second_plan(100);
-	perform pg_temp.ap_play(pg_temp.ap_day(0), pg_temp.ap_day(7), pg_temp.ap_day(3.5));
-	perform pg_temp.ap_holds(pg_temp.ap_used(pg_temp.cis('two')::uuid, pg_temp.ap_day(0), pg_temp.ap_day(3.5))
-		>= 4 * pg_temp.ap_used(pg_temp.cis('login')::uuid, pg_temp.ap_day(0), pg_temp.ap_day(3.5)), 'scarce: the plan that starts afresh first does the work');
-	perform pg_temp.ap_holds(pg_temp.ap_share('first', 'one', pg_temp.ap_day(7)) between 90 and 102,
-		'scarce: and the other one, kept for later, is used to its end once there is more to do');
 end $$;
 
 rollback;

@@ -162,7 +162,7 @@ begin
 	perform pg_temp.tr_committed();
 end $$;
 create function pg_temp.tr_yes(p_hand_in public.qorpera_thread_hand_ins) returns void language sql as $$
-	select pg_temp.tr_dana(format('select public.qorpera_approve_session_all(%L)', p_hand_in.session_id))::text::void
+	select pg_temp.tr_dana(format('select public.qorpera_answer_shown_work(%L, %L, true)', p_hand_in.session_id, (select jsonb_object_agg(change.id, change.head_sha) from public.qorpera_surface_changes as change where change.session_id = p_hand_in.session_id and change.status in ('staged', 'merging', 'conflicted'))))::text::void
 $$;
 create function pg_temp.tr_quiet() returns boolean language sql as $$
 	select not exists (select 1 from public.qorpera_surface_sessions where state in ('queued', 'reconciling') and tries_session_id is null)
@@ -193,7 +193,8 @@ begin
 	where id = (pg_temp.tr_pulse()).id;
 	perform pg_temp.tr_runtime();
 	perform pg_temp.base_claims('service_role');
-	insert into public.qorpera_fill_places_companies(profile_id, sentences_by, threads_from) values (pg_temp.clp_company(), 'session', clock_timestamp());
+	insert into public.qorpera_fill_places_companies(profile_id, sentences_by) values (pg_temp.clp_company(), 'session');
+	perform public.qorpera_switch_threads_on(pg_temp.clp_company(), public.qorpera_threads_secret_names(pg_temp.clp_company()), 'Dana');
 	perform public.qorpera_thread_begins(pg_temp.clp_company(), pg_temp.cis_dana(), 'Dana', 'Somebody with a broken bike gets a time today, alone, on a phone.', 'Booking', null);
 end $$;
 create function pg_temp.tr_shown(p_hand_in public.qorpera_thread_hand_ins) returns jsonb language sql as $$

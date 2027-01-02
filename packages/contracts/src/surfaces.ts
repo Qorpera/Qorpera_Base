@@ -537,7 +537,7 @@ export interface SurfaceSession {
 	readonly notifyOnReady?: boolean;
 	readonly reviewPolicy?: SurfaceReviewPolicy;
 	readonly missionId?: string | null;
-	readonly approvalBlock?: "mission" | "verification" | null;
+	readonly approvalBlock?: "mission" | "verification" | "cannot_open" | null;
 	readonly pendingSteer?: boolean;
 	readonly discardCategory?: SurfaceDiscardCategory | null;
 	readonly discardReason?: string | null;
@@ -600,6 +600,8 @@ export interface SurfacePreviewKeptFrame {
 	readonly doorActionUrl: string | null;
 	readonly memberPass: string | null;
 	readonly leftOut?: readonly SurfaceWorkLeftOut[];
+	readonly startedWithout?: readonly string[];
+	readonly startedWithoutDatabase?: string;
 }
 
 export interface SurfacePreviewFrameState {
@@ -613,6 +615,8 @@ export interface SurfacePreviewFrameState {
 	readonly errorDetail: string | null;
 	readonly kept?: SurfacePreviewKeptFrame | null;
 	readonly fixing?: boolean;
+	readonly startedWithout?: readonly string[];
+	readonly startedWithoutDatabase?: string;
 }
 
 export interface SurfaceWebsiteRevision {
@@ -1544,7 +1548,7 @@ export function parseSurfaceSession(value: unknown, label = "session"): SurfaceS
 	const approvalBlock =
 		raw.approvalBlock === null || raw.approvalBlock === undefined
 			? raw.approvalBlock
-			: parseEnum(raw.approvalBlock, ["mission", "verification"] as const, `${label}.approvalBlock`);
+			: parseEnum(raw.approvalBlock, ["mission", "verification", "cannot_open"] as const, `${label}.approvalBlock`);
 	const pendingSteer =
 		raw.pendingSteer === undefined
 			? undefined
@@ -1746,6 +1750,21 @@ function parseSessionClashes(value: unknown, label: string): SurfaceSessionClash
 	});
 }
 
+function parseStartedWithout(
+	raw: Record<string, unknown>,
+	label: string,
+): { readonly startedWithout?: readonly string[]; readonly startedWithoutDatabase?: string } {
+	const { startedWithout: secrets, startedWithoutDatabase: database } = raw;
+	return {
+		...(secrets === undefined || secrets === null
+			? {}
+			: { startedWithout: parseStringArray(secrets, `${label}.startedWithout`, 512, 128) }),
+		...(database === undefined || database === null
+			? {}
+			: { startedWithoutDatabase: parseBoundedText(database, `${label}.startedWithoutDatabase`, 63) }),
+	};
+}
+
 export function parseSurfacePreviewFrameState(value: unknown, label = "previewFrame"): SurfacePreviewFrameState {
 	const raw = parseRecord(value, label);
 	let conflictReport: SurfacePreviewConflict | null = null;
@@ -1765,6 +1784,7 @@ export function parseSurfacePreviewFrameState(value: unknown, label = "previewFr
 			doorActionUrl: parseOptionalText(frame.doorActionUrl, `${label}.kept.doorActionUrl`, 512),
 			memberPass: parseOptionalText(frame.memberPass, `${label}.kept.memberPass`, 128),
 			...(frame.leftOut === undefined ? {} : { leftOut: parseWorkLeftOut(frame.leftOut, `${label}.kept.leftOut`) }),
+			...parseStartedWithout(frame, `${label}.kept`),
 		};
 	}
 	const fixing = parseOptionalFlag(raw.fixing, `${label}.fixing`);
@@ -1779,6 +1799,7 @@ export function parseSurfacePreviewFrameState(value: unknown, label = "previewFr
 		errorDetail: parseOptionalText(raw.errorDetail, `${label}.errorDetail`, 1000),
 		...(kept !== undefined ? { kept } : {}),
 		...(fixing !== undefined ? { fixing } : {}),
+		...parseStartedWithout(raw, label),
 	};
 }
 
