@@ -132,7 +132,8 @@ know everything of each other:
 update public.qorpera_fill_places_companies set threads_share_a_machine = true where profile_id = '<company id>' returning profile_id;
 ```
 
-It counts from each thread's next turn after its machine has slept, and so does the way back with `false`.
+It counts from each thread's next turn after its machine has slept, and so does the way back with `false`. What a thread left on a shared
+machine stays there until that machine is removed, so this has to be live before the first company's threads.
 
 ## 5. Off
 
