@@ -601,7 +601,6 @@ export function untriedWords({ parts, saw }: NonNullable<ThreadHandIn["untried"]
 			parts: listed(parts.map(({ part }) => part)),
 		}),
 		saw: [
-			saw,
 			...parts.map(({ part, needs }) =>
 				needs.startsWith("https://")
 					? t("Not tried: {part}. It is behind {needs}, which agents cannot open from their machines.", {
@@ -610,6 +609,7 @@ export function untriedWords({ parts, saw }: NonNullable<ThreadHandIn["untried"]
 						})
 					: t("Not tried: {part}. It needs {needs}, and the agent that tries gets no keys.", { part, needs }),
 			),
+			saw,
 		].filter(Boolean),
 	};
 }

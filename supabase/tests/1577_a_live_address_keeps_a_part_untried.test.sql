@@ -26,9 +26,9 @@ begin
 	perform pg_temp.ts_is('1: a stranger of a thing without keys hears what lies behind a door that is shut to it', (v #> '{hears,toProve,shut}')::text || coalesce((v #> '{hears,toProve,keys}')::text, ' no keys'), '["https://lu-shop.qorpera.site/"] no keys');
 	perform pg_temp.base_assert(v -> 'hears' @> '{"liveMayStayUntried":false}', '1: and has one way to say so, not two');
 	foreach v_case in array array['https://other.qorpera.site/', 'https://lu-shop.qorpera.site.evil.test/', 'https://lu-shop.qorpera.site', 'STRIPE_KEY'] loop
-		perform pg_temp.base_assert(pg_temp.pv_says((v ->> 'stranger')::uuid, pg_temp.pv_untried('the shop', v_case, v_saw)) like '22023%is no secret of this app and no address the company has live%', '2: nothing else hides a part: ' || v_case);
+		perform pg_temp.base_assert(pg_temp.pv_says((v ->> 'stranger')::uuid, pg_temp.pv_untried('the shop', v_case, v_saw)) like '22023%is no secret of this app and no other address the company has live%', '2: nothing else hides a part: ' || v_case);
 	end loop;
-	perform pg_temp.base_assert(pg_temp.pv_says((v ->> 'stranger')::uuid, pg_temp.pv_untried('the shop', 'https://lu-shop.qorpera.site/', v_saw) || '{"status":"passed"}') like '22023%or the live address it is behind%', '2: nor is it ever passed');
+	perform pg_temp.base_assert(pg_temp.pv_says((v ->> 'stranger')::uuid, pg_temp.pv_untried('the shop', 'https://lu-shop.qorpera.site/', v_saw) || '{"status":"passed"}') like '22023%or the other live address it is behind%', '2: nor is it ever passed');
 	v_last := pg_temp.tr_last();
 	perform pg_temp.ts_is('3: this is taken', pg_temp.pv_says((v ->> 'stranger')::uuid, pg_temp.pv_untried('the shop', 'https://lu-shop.qorpera.site/', v_saw)), 'ok');
 	perform pg_temp.cis_done(v -> 'turn', '1'); perform pg_temp.tr_committed();
@@ -60,9 +60,13 @@ declare v jsonb;
 begin
 	perform pg_temp.pv_app('shop');
 	v := pg_temp.lu_tried('2');
+	update public.qorpera_surfaces set site_id = '15770000-0000-4000-8000-000000000001' where profile_id = pg_temp.clp_company() and slug = 'shop';
+	perform pg_temp.base_assert(not (pg_temp.st_read((v ->> 'stranger')::uuid) -> 'toProve') ? 'shut' and pg_temp.pv_says((v ->> 'stranger')::uuid, pg_temp.pv_untried('the shop', 'https://lu-shop.qorpera.site/')) like '22023%',
+		'7: the thing itself is opened on the version that was started, and its address excuses nothing');
+	update public.qorpera_surfaces set site_id = pg_temp.pv_site('portal') where profile_id = pg_temp.clp_company() and slug = 'shop';
 	perform pg_temp.ts_is('7: taken', pg_temp.pv_says((v ->> 'stranger')::uuid, pg_temp.pv_untried('the shop', 'https://lu-shop.qorpera.site/')), 'ok');
 	set local session_replication_role = replica;
-	update public.qorpera_company_sites set taken_down_at = clock_timestamp() where id = '15770000-0000-4000-8000-000000000001';
+	update public.qorpera_company_sites set taken_down_at = clock_timestamp(), taken_down_reason = 'Closed' where id = '15770000-0000-4000-8000-000000000001';
 	set local session_replication_role = origin;
 	perform pg_temp.cis_done(v -> 'turn', '1'); perform pg_temp.tr_committed();
 	perform pg_temp.ts_is('7: what is no longer live excuses nothing at the end either', (pg_temp.tr_hand_in('shop')).state || ' ' || pg_temp.pv_card('untried'), 'sent_back absent');

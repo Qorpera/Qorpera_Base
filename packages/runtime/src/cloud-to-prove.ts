@@ -19,7 +19,13 @@ import {
 	quotedOnOneLine,
 	SAY_WHETHER_IT_HOLDS,
 } from "./cloud-found-false.ts";
-import { behindLive, type LiveAddress, liveLinksForStranger, parseShutAddresses } from "./cloud-live-addresses.ts";
+import {
+	behindLive,
+	behindTheDoor,
+	type LiveAddress,
+	liveLinksForStranger,
+	parseShutAddresses,
+} from "./cloud-live-addresses.ts";
 import { type CloudNativeToolBinding, parseCloudNativeToolBinding } from "./cloud-native-tool-authority.ts";
 import {
 	type CloudNativeTool,
@@ -168,7 +174,7 @@ export function strangerBrief(
 	const behind = behindLive(turn.shut, mayStayUntried);
 	const mayKeep = [
 		...(turn.keys?.length ? ["a missing key"] : []),
-		...(behind !== "failed" && live.length ? ["one of the live addresses"] : []),
+		...(behind !== "failed" && behindTheDoor(live).length ? ["another live address of the company"] : []),
 	].join(" or ");
 	return `# You try it
 Somebody has made something, and you try it. You do not know them, and you were not told how or why it was made.
