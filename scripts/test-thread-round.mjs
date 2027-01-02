@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -43,11 +43,20 @@ begin
 	return v;
 end $$;`;
 
+const PLAN_USE = {
+	status: "allowed",
+	unifiedWindows: { seven_day: { utilization: 0.41, resetsAt: Math.floor(Date.now() / 1000) + 3 * 86_400, status: "allowed" } },
+};
+
 export const translated = (hashes, value, from, to) =>
 	value === null ? null : JSON.parse(hashes.reduce((text, pair) => text.replaceAll(pair[from], pair[to]), JSON.stringify(value)));
 
-export async function hostCalls(session, { NativeHostDispatch }, hashes) {
+export async function hostCalls(session, { NATIVE_HOST_CALLS, NativeHostDispatch }, hashes) {
 	await session.run(HOST_STEPS);
+	// WHY: a round does not make every call the host may make, such as the two of a tool's operation, so the whole list is held against the database's once.
+	const listed = new Set(await session.json("select jsonb_agg(name || ' ' || budget)::text from public.qorpera_native_host_calls;"));
+	const missing = [...NATIVE_HOST_CALLS].map((each) => each.join(" ")).filter((each) => !listed.has(each));
+	assert.deepEqual(missing, [], "The host would be refused these calls: they are not in qorpera_native_host_calls");
 	const publishableKey = "sb_publishable_played_round";
 	const dispatch = new NativeHostDispatch({
 		supabaseUrl: "http://database.invalid",
@@ -151,7 +160,7 @@ async function loaded(scratch) {
 			contents: [
 				`export { StandInClaude, standInHost, until } from ${source("test/fixtures/thread-stand-ins.ts")};`,
 				`export { CloudThreadRuntime } from ${source("src/cloud-thread-runtime.ts")};`,
-				`export { NativeHostDispatch } from ${source("src/cloud-native-host-dispatch.ts")};`,
+				`export { NATIVE_HOST_CALLS, NativeHostDispatch } from ${source("src/cloud-native-host-dispatch.ts")};`,
 				`export { parseCloudWakeEnvelope } from ${source("src/cloud-wake-bus.ts")};`,
 				`export { parseToProveTurn, strangerBrief } from ${source("src/cloud-to-prove.ts")};`,
 				`export { createCodingReportProgressTool } from ${source("src/cloud-surface-tools.ts")};`,
@@ -202,25 +211,42 @@ async function playRounds(session, runtime, scratch) {
 		const control = {
 			call,
 			describeToolAuthority: (held) => call("qorpera_describe_native_tool_authority", { p_binding: held }),
-			beginToolOperation: async () => {
-				throw new Error("There is no machine here");
-			},
-			completeToolOperation: async () => undefined,
+			beginToolOperation: (held, input) =>
+				call("qorpera_begin_native_tool_operation", {
+					p_binding: held,
+					p_receipt_id: input.receiptId,
+					p_logical_operation_key: input.logicalOperationKey,
+					p_input_sha256: input.inputSha256,
+					p_downstream_idempotency_sha256: createHash("sha256").update(input.downstreamIdempotencyKey).digest("hex"),
+					p_requires_company_revision: input.requiresCompanyRevision,
+				}),
+			completeToolOperation: (held, input) =>
+				call("qorpera_complete_native_tool_operation", {
+					p_binding: held,
+					p_receipt_id: input.receiptId,
+					p_input_sha256: input.inputSha256,
+					p_result: input.result,
+				}),
 		};
 		await new CloudThreadRuntime({
 			control,
 			threads: { call },
 			gateway: () => ({ authorize: async () => undefined }),
 			binarySha256: runtime.CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
-			host: standInHost({
-				claudes,
-				turns,
-				wordsEveryMs: 50,
-				starts,
-				onBroke: (error) => {
-					broke = error;
+			host: {
+				...standInHost({
+					claudes,
+					turns,
+					wordsEveryMs: 50,
+					starts,
+					onBroke: (error) => {
+						broke = error;
+					},
+				}),
+				recordUsage: async (held, usage) => {
+					await call("qorpera_record_claude_run_usage", { p_binding: held, p_usage: usage });
 				},
-			}),
+			},
 		}).execute(scratch, new AbortController().signal, {
 			binding,
 			identity,
@@ -249,6 +275,7 @@ async function playRounds(session, runtime, scratch) {
 
 	const first = await plays(async (claude) => {
 		claude.says("I look at the front page first.");
+		claude.line({ type: "rate_limit_event", rate_limit_info: PLAN_USE });
 		await writes("Make the button green.");
 		await until(() => claude.untaken === 1);
 		await claude.runs("Trying the booking on a phone", 50);
@@ -259,6 +286,8 @@ async function playRounds(session, runtime, scratch) {
 		await claude.uses("my_goal", { movedWhen: "A stranger books without help." });
 		return "One can book from the front page.";
 	});
+	const kept = await session.json("select jsonb_agg(usage #> '{windows,0,usedPercent}')::text from public.qorpera_claude_logins where usage ->> 'observedAt' is not null;");
+	assert.deepEqual(kept, [41], "What Claude says of the plan stands on its login");
 	assert.match(first.claude.heard[0], /Somebody with a broken bike gets a time today/);
 	assert.match(first.claude.heard[1], /^Dana, .*: Make the button green\.$/);
 	assert.equal(first.checked, "trying trying", "Both hand-ins are recorded and each has a stranger of its own");
