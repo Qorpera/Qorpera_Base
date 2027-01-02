@@ -58,7 +58,7 @@ test("packages and pins the first-node LXD provider", async () => {
 			assert.match(installer, /EXPECTED_ARTIFACT_SHA256="[0-9a-f]{64}"/);
 		}
 		for (const expected of expectedPins) {
-			assert.ok(installer.includes(expected), `installer is missing checksum pin ${expected}`);
+			assert.ok(installer.includes(expected), `installer is missing checksum pin ${expected}: npm run generate:checksums writes it`);
 		}
 		for (const name of [
 			"QORPERA_NATIVE_RUNTIME",

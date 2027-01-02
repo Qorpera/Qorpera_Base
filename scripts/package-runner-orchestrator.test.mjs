@@ -50,7 +50,7 @@ test("packages and pins the management VM Runner Orchestrator", async () => {
 			`EXPECTED_UNIT_SHA256="${sha256(unit)}"`,
 			`EXPECTED_ENV_EXAMPLE_SHA256="${sha256(environmentExample)}"`,
 		]) {
-			assert.ok(installer.includes(expected), `installer is missing checksum pin ${expected}`);
+			assert.ok(installer.includes(expected), `installer is missing checksum pin ${expected}: npm run generate:checksums writes it`);
 		}
 		assert.ok(installer.includes("configuration=present-preserved"));
 		assert.ok(installer.includes("Refusing an unsafe existing Runner Orchestrator configuration."));
@@ -63,7 +63,7 @@ test("packages and pins the management VM Runner Orchestrator", async () => {
 			`EXPECTED_UNIT_SHA256="${sha256(unit)}"`,
 			`EXPECTED_ENV_EXAMPLE_SHA256="${sha256(environmentExample)}"`,
 		]) {
-			assert.ok(provisioner.includes(expected), `provisioner is missing checksum pin ${expected}`);
+			assert.ok(provisioner.includes(expected), `provisioner is missing checksum pin ${expected}: npm run generate:checksums writes it`);
 		}
 		for (const expected of [
 			`EXPECTED_ARTIFACT_SHA256="${sha256(artifact)}"`,
@@ -71,7 +71,7 @@ test("packages and pins the management VM Runner Orchestrator", async () => {
 			`EXPECTED_UNIT_SHA256="${sha256(unit)}"`,
 			`EXPECTED_ENV_EXAMPLE_SHA256="${sha256(environmentExample)}"`,
 		]) {
-			assert.ok(updater.includes(expected), `updater is missing checksum pin ${expected}`);
+			assert.ok(updater.includes(expected), `updater is missing checksum pin ${expected}: npm run generate:checksums writes it`);
 		}
 		assert.ok(updater.includes("configuration_before="));
 		assert.ok(updater.includes("configuration_after="));

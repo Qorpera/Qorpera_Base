@@ -134,7 +134,7 @@ test("packages and pins the shared execution service", async () => {
 			assert.match(installer, /EXPECTED_ORCHESTRATOR_SHA256="[0-9a-f]{64}"/);
 		}
 		for (const expected of expectedPins) {
-			assert.ok(installer.includes(expected), `installer is missing checksum pin ${expected}`);
+			assert.ok(installer.includes(expected), `installer is missing checksum pin ${expected}: npm run generate:checksums writes it`);
 		}
 		assert.ok(installer.includes("useradd --system --no-create-home"));
 		// Only the slot's host account joins the box's group, and only on an image that has it.
