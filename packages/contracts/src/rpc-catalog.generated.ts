@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1055,
-	lastMigration: "20261001540000_a_threads_question_gets_its_card.sql",
-	migrationsSha256: "35726773498c4d255a01bc7a58a995daf30a252f9ec11d43dda3dbe759fbe614",
-	rpcCount: 3766,
+	migrationCount: 1056,
+	lastMigration: "20261001571000_an_answer_to_a_letter_has_its_sign.sql",
+	migrationsSha256: "19654005088db84236dcfa98d3fb3b6027626ed8b9b2dc271f985d3df3cdcfc7",
+	rpcCount: 3767,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1780,7 +1780,7 @@ export const RPC_CATALOG = {
 	qorpera_letter_promises_noted: { overloads: [{ r: ["p_review"], o: [] }], roles: [] },
 	qorpera_letter_received: { overloads: [{ r: ["p_profile_id","p_delivery_id"], o: [] }], roles: [] },
 	qorpera_letter_review: { overloads: [{ r: ["p_mail"], o: [] }], roles: [] },
-	qorpera_letter_tells: { overloads: [{ r: ["p_review","p_user_id","p_says","p_wakes"], o: [] }], roles: [] },
+	qorpera_letter_tells: { overloads: [{ r: ["p_review","p_user_id","p_says","p_wakes"], o: ["p_kind","p_mail_id"] }], roles: [] },
 	qorpera_letter_to_name: { overloads: [{ r: ["p_profile_id","p_to"], o: [] }], roles: [] },
 	qorpera_letter_why: { overloads: [{ r: ["p_mail"], o: [] }], roles: [] },
 	qorpera_letters_ask_first: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
@@ -3566,6 +3566,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_leaves: { overloads: [{ r: ["p_binding","p_heard_to","p_leaves"], o: [] }], roles: ["service_role"] },
 	qorpera_thread_letter_already: { overloads: [{ r: ["p_run_id","p_receivers","p_request"], o: [] }], roles: [] },
 	qorpera_thread_letter_goes: { overloads: [{ r: ["p_review"], o: [] }], roles: [] },
+	qorpera_thread_letter_signed: { overloads: [{ r: ["p_thread_id","p_seq","p_review","p_kind"], o: ["p_word","p_mail_id"] }], roles: [] },
 	qorpera_thread_letter_subject: { overloads: [{ r: ["p_arguments"], o: [] }], roles: [] },
 	qorpera_thread_line: { overloads: [{ r: ["p_text","p_key","p_chars"], o: ["p_needed"] }], roles: [] },
 	qorpera_thread_mails: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
