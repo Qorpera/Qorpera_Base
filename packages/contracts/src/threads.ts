@@ -420,6 +420,7 @@ export interface ThreadSummary {
 	readonly whyCode: string | null;
 	readonly whyOwn: string | null;
 	readonly waits: readonly ThreadWait[];
+	readonly cannotOpen?: readonly ThreadShut[];
 	readonly doing: string | null;
 	readonly round: number;
 	readonly carries: ThreadCarries;
@@ -480,6 +481,11 @@ export interface ThreadCannotOpen {
 	readonly kind: "does_not_start" | "no_hours" | "no_machine" | "our_upload" | "our_server" | "unknown";
 	readonly saw?: string;
 	readonly since: string;
+}
+
+export interface ThreadShut extends ThreadCannotOpen {
+	readonly handInId: string;
+	readonly title: string;
 }
 
 export const THREAD_TAKE_BACK_STATES = [
@@ -902,6 +908,8 @@ export const THREAD_PROMISES = {
 		"Where that clashes, or work lies there uncommitted, nothing is moved either. In each of these cases stillHolds says to the agent what is still inside and how to get it out.",
 		"whyCode names the reason a thread stands for, so that a page never decides by the sentence in nowWhy. A thread that gives its goal back needs whoever pays for it, and nobody else.",
 		"waits on a thread names each hand-in that waits for a yes, how many things lie before its last one, and since when.",
+		"cannotOpen on a thread names each hand-in that nobody can open now, with the same kind as on the hand-in. Nobody can say yes to it, so it is neither in waits nor in needsYou. The kind says whose it is: does_not_start is the agent's own work, no_hours the company's computer hours, no_machine, our_upload and our_server the platform's, and unknown nobody knows. A thread that only waits for such a piece rests with the whyCode cannot_open. One that stands after three versions that do not start is back with the whyCode back_not_starting, and needsYou counts it for the member whose word it waits for.",
+		"A yes moves the goal once, whether it comes before or after the round of that hand-in is counted. Until what was approved is in, a round that moves nothing is not held against the thread: it rests as if it waited for a yes, with the whyCode on_its_way where nothing else waits, and goes on as soon as the work is in or has come back.",
 		"Refused work, dropped or undone, is found by history, and found again after a rebase, a new message, a cherry-pick, an amend and an interactive squash; with new work mixed into it, it is only reported. A hand-in that still holds it is answered refused, in the same words. What has landed is never a reason to refuse.",
 		"Refused work is not found after git merge --squash, after git reset --soft with a new commit, or after an amend that changes both message and content. That counts as typed anew and cannot be told from a new try, so a person sees that hand-in again.",
 		"A first repository is made only for a thing that was never started. One that is missing though it was started is reported as failed and never replaced by an empty one.",
