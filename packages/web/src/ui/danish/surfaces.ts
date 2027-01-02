@@ -1526,4 +1526,5 @@ export const SURFACES: Record<string, string> = {
 	"Pick a version of {titles} first.": "Vælg først en udgave af {titles}.",
 	"It can be seen once {titles} is finished.": "Den kan ses, når {titles} er færdig.",
 	"{titles} has to be fixed first.": "{titles} skal rettes først.",
+	"Answer what {titles} asks first.": "Svar først på det, {titles} spørger om.",
 };

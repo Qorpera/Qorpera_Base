@@ -7420,13 +7420,23 @@ export class SurfacesStore {
 		const workspace = this.workspace(surfaceId);
 		const bases = this.switchedOffBases(surfaceId);
 		if (!workspace || !bases.length) return "";
-		const by = { on: new Set<string>(), pick: new Set<string>(), wait: new Set<string>(), fix: new Set<string>() };
+		const by = {
+			on: new Set<string>(),
+			pick: new Set<string>(),
+			answer: new Set<string>(),
+			wait: new Set<string>(),
+			fix: new Set<string>(),
+		};
 		for (const base of bases) {
 			const set = openExplorations(workspace).find((item) => item.variantSessionIds.includes(base.id));
 			const title = `“${set?.title || base.title || base.prompt}”`;
-			if (isLayerReady(base)) by.on.add(title);
+			if (base.question || base.state === "needs_input") by.answer.add(title);
 			else if (isLayerUpdating(base)) by.wait.add(title);
-			else if (set || hasOptions(base)) by.pick.add(title);
+			else if (set) by.pick.add(title);
+			else if (base.state === "failed" || base.changes.some((change) => change.status === "conflicted"))
+				by.fix.add(title);
+			else if (hasOptions(base)) by.pick.add(title);
+			else if (isLayerReady(base)) by.on.add(title);
 			else by.fix.add(title);
 		}
 		const names = (titles: ReadonlySet<string>) => ({
@@ -7436,6 +7446,7 @@ export class SurfacesStore {
 			t("It builds on another change."),
 			by.on.size ? t("Switch on {titles} too.", names(by.on)) : "",
 			by.pick.size ? t("Pick a version of {titles} first.", names(by.pick)) : "",
+			by.answer.size ? t("Answer what {titles} asks first.", names(by.answer)) : "",
 			by.wait.size ? t("It can be seen once {titles} is finished.", names(by.wait)) : "",
 			by.fix.size ? t("{titles} has to be fixed first.", names(by.fix)) : "",
 		]
