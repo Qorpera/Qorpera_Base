@@ -245,7 +245,7 @@ pub enum BlobRead {
         len: usize,
         total: usize,
         encoding: ContentEncoding,
-        expected_sha256: Option<String>,
+        expected_sha256: Option<ExpectedBlob>,
     },
 }
 
@@ -277,7 +277,7 @@ impl Body for ChannelBody {
 pub fn stream_file_body(
     mut file: tokio::fs::File,
     mut remaining: usize,
-    expected_sha256: Option<String>,
+    expected_sha256: Option<ExpectedBlob>,
 ) -> BoxBody {
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, BoxBodyError>>(4);
     tokio::spawn(async move {
@@ -322,7 +322,8 @@ pub fn stream_file_body(
         if let (Some(expected), Some(h)) = (expected_sha256, hasher) {
             let mut extra = [0u8; 1];
             let grew = matches!(file.read(&mut extra).await, Ok(n) if n > 0);
-            if grew || hex::encode(h.finalize()) != expected {
+            if grew || hex::encode(h.finalize()) != expected.sha256 {
+                expected.damaged.mark(&expected.sha256);
                 let _ = tx
                     .send(Err(Box::new(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -1119,22 +1120,29 @@ struct PutCompressPool {
     tx: Mutex<Option<std_mpsc::SyncSender<PutCompressJob>>>,
     queue_sem: Arc<Semaphore>,
     shards: Arc<Vec<WaitFreeShard>>,
+    damaged: Arc<DamagedBlobs>,
     max_workers: usize,
     max_queue: usize,
 }
 
 impl PutCompressPool {
-    fn new(shards: Arc<Vec<WaitFreeShard>>, max_workers: usize) -> Self {
+    fn new(shards: Arc<Vec<WaitFreeShard>>, damaged: Arc<DamagedBlobs>, max_workers: usize) -> Self {
         let max_queue = (max_workers * 8).max(64);
-        Self::with_limits(shards, max_workers, max_queue)
+        Self::with_limits(shards, damaged, max_workers, max_queue)
     }
 
-    fn with_limits(shards: Arc<Vec<WaitFreeShard>>, max_workers: usize, max_queue: usize) -> Self {
+    fn with_limits(
+        shards: Arc<Vec<WaitFreeShard>>,
+        damaged: Arc<DamagedBlobs>,
+        max_workers: usize,
+        max_queue: usize,
+    ) -> Self {
         let max_queue = max_queue.max(1);
         Self {
             tx: Mutex::new(None),
             queue_sem: Arc::new(Semaphore::new(max_queue)),
             shards,
+            damaged,
             max_workers: max_workers.max(1),
             max_queue,
         }
@@ -1165,6 +1173,7 @@ impl PutCompressPool {
                 for worker_idx in 0..self.max_workers {
                     let rx_ref = Arc::clone(&shared_rx);
                     let shards_ref = Arc::clone(&self.shards);
+                    let damaged_ref = Arc::clone(&self.damaged);
                     let _ = std::thread::Builder::new()
                         .name(format!("qorpera-put-compress-{worker_idx}"))
                         .spawn(move || {
@@ -1190,9 +1199,7 @@ impl PutCompressPool {
                                 } = job;
                                 let out = if verify_hash && sha256_hex(&raw) != sha256 {
                                     Err(BlobError::HashMismatch)
-                                } else if shards_ref[shard_idx].contains(&sha256)
-                                    || std::fs::metadata(&path).map_or(false, |m| m.is_file())
-                                {
+                                } else if is_stored(&shards_ref[shard_idx], &damaged_ref, &sha256, &path) {
                                     Ok(PutCompressOutput::Exists)
                                 } else {
                                     let brotli = compress_brotli_if_smaller(&raw);
@@ -1288,6 +1295,33 @@ impl CreatedDirBits {
 
 type InFlightShard = Arc<Mutex<HashMap<String, broadcast::Sender<ReadResult>>>>;
 
+#[derive(Default)]
+struct DamagedBlobs(Mutex<HashSet<String>>);
+
+impl DamagedBlobs {
+    fn contains(&self, sha256: &str) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).contains(sha256)
+    }
+
+    fn mark(&self, sha256: &str) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(sha256.to_string());
+    }
+
+    fn replaced(&self, sha256: &str) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(sha256);
+    }
+}
+
+pub struct ExpectedBlob {
+    sha256: String,
+    damaged: Arc<DamagedBlobs>,
+}
+
+fn is_stored(shard: &WaitFreeShard, damaged: &DamagedBlobs, sha256: &str, path: &Path) -> bool {
+    !damaged.contains(sha256)
+        && (shard.contains(sha256) || std::fs::metadata(path).is_ok_and(|m| m.is_file()))
+}
+
 pub struct BlobStore {
     root: Arc<PathBuf>,
     max_blob_bytes: usize,
@@ -1298,6 +1332,7 @@ pub struct BlobStore {
     put_compress: Arc<PutCompressPool>,
     compress_pool: Arc<CompressPool>,
     created_dirs: Arc<CreatedDirBits>,
+    damaged: Arc<DamagedBlobs>,
     stream_sidecar_inflight: Arc<Mutex<HashMap<String, broadcast::Sender<Option<Bytes>>>>>,
     stream_sidecar_skip: Arc<Mutex<HashSet<String>>>,
 }
@@ -1319,7 +1354,12 @@ impl BlobStore {
         let compress_workers = std::thread::available_parallelism()
             .map(|n| n.get().clamp(2, 8))
             .unwrap_or(4);
-        let put_compress = Arc::new(PutCompressPool::new(Arc::clone(&shards), compress_workers));
+        let damaged = Arc::new(DamagedBlobs::default());
+        let put_compress = Arc::new(PutCompressPool::new(
+            Arc::clone(&shards),
+            Arc::clone(&damaged),
+            compress_workers,
+        ));
         Self {
             root: Arc::new(root),
             max_blob_bytes,
@@ -1330,6 +1370,7 @@ impl BlobStore {
             put_compress,
             compress_pool: Arc::new(CompressPool::new()),
             created_dirs: Arc::new(CreatedDirBits::new()),
+            damaged,
             stream_sidecar_inflight: Arc::new(Mutex::new(HashMap::new())),
             stream_sidecar_skip: Arc::new(Mutex::new(HashSet::new())),
         }
@@ -1346,6 +1387,7 @@ impl BlobStore {
             put_compress: Arc::clone(&self.put_compress),
             compress_pool: Arc::clone(&self.compress_pool),
             created_dirs: Arc::clone(&self.created_dirs),
+            damaged: Arc::clone(&self.damaged),
             stream_sidecar_inflight: Arc::clone(&self.stream_sidecar_inflight),
             stream_sidecar_skip: Arc::clone(&self.stream_sidecar_skip),
         }
@@ -1391,6 +1433,9 @@ impl BlobStore {
             return Err(BlobError::InvalidHash);
         }
         let shard_idx = shard_for_sha(sha256);
+        if self.damaged.contains(sha256) {
+            return Ok(false);
+        }
         if self.shards[shard_idx].contains(sha256) {
             return Ok(true);
         }
@@ -1411,6 +1456,9 @@ impl BlobStore {
                 return Err(BlobError::InvalidHash);
             }
             if !seen.insert(sha256.as_str()) {
+                continue;
+            }
+            if self.damaged.contains(sha256) {
                 continue;
             }
             let shard_idx = shard_for_sha(sha256);
@@ -1461,7 +1509,7 @@ impl BlobStore {
             if sha256_hex(&bytes) != sha256 {
                 return Err(BlobError::HashMismatch);
             }
-            if self.shards[shard_idx].contains(sha256) {
+            if !self.damaged.contains(sha256) && self.shards[shard_idx].contains(sha256) {
                 return Ok(PutOutcome::Exists);
             }
         }
@@ -1496,6 +1544,7 @@ impl BlobStore {
         let brotli_for_disk = brotli.clone();
         let shards = Arc::clone(&self.shards);
         let created_dirs = Arc::clone(&self.created_dirs);
+        let damaged = Arc::clone(&self.damaged);
 
         let outcome =
             tokio::task::spawn_blocking(move || -> Result<PutOutcome, BlobError> {
@@ -1503,8 +1552,7 @@ impl BlobStore {
                     return Err(BlobError::HashMismatch);
                 }
                 if !should_precompress
-                    && (shards[shard_idx].contains(&write_sha)
-                        || std::fs::metadata(&write_path).map_or(false, |m| m.is_file()))
+                    && is_stored(&shards[shard_idx], &damaged, &write_sha, &write_path)
                 {
                     return Ok(PutOutcome::Exists);
                 }
@@ -1515,6 +1563,7 @@ impl BlobStore {
                     }
                     write_atomic_sync(&write_path, &write_bytes, true).map_err(|_| err)?;
                 }
+                damaged.replaced(&write_sha);
                 if let Some(ref br) = brotli_for_disk {
                     let _ = write_atomic_sync(&Self::sidecar_path(&write_path, ".br"), br, false);
                 }
@@ -1602,15 +1651,14 @@ impl BlobStore {
                 .map_err(|_| BlobError::Io(std::io::Error::other("batch semaphore closed")))?;
             let shards = Arc::clone(&self.shards);
             let created_dirs = Arc::clone(&self.created_dirs);
+            let damaged = Arc::clone(&self.damaged);
             let shard_idx = shard_for_sha(&sha256);
             handles.push(tokio::task::spawn_blocking(move || -> Result<(PutOutcome, String, PathBuf, Bytes), BlobError> {
                 let _permit = permit;
                 if sha256_hex(&bytes) != sha256 {
                     return Err(BlobError::HashMismatch);
                 }
-                if shards[shard_idx].contains(&sha256)
-                    || std::fs::metadata(&path).map_or(false, |m| m.is_file())
-                {
+                if is_stored(&shards[shard_idx], &damaged, &sha256, &path) {
                     return Ok((PutOutcome::Exists, sha256, path, bytes));
                 }
                 Self::ensure_parent_dir_sync(&created_dirs, &sha256, &path)?;
@@ -1620,6 +1668,7 @@ impl BlobStore {
                     }
                     write_atomic_sync(&path, &bytes, true).map_err(|_| err)?;
                 }
+                damaged.replaced(&sha256);
                 Ok((PutOutcome::Stored, sha256, path, bytes))
             }));
         }
@@ -1775,15 +1824,17 @@ impl BlobStore {
         let shard_idx = shard_for_sha(sha256);
         if let Some(buf) = mem_buf {
             let bytes = Bytes::from(buf);
-            if self.shards[shard_idx].contains(sha256) {
+            if !self.damaged.contains(sha256) && self.shards[shard_idx].contains(sha256) {
                 return Ok(PutOutcome::Exists);
             }
             let write_path = path.clone();
             let write_bytes = bytes.clone();
             let write_sha = sha256.to_string();
             let created_dirs = Arc::clone(&self.created_dirs);
+            let shards = Arc::clone(&self.shards);
+            let damaged = Arc::clone(&self.damaged);
             let outcome = tokio::task::spawn_blocking(move || -> Result<PutOutcome, BlobError> {
-                if std::fs::metadata(&write_path).map_or(false, |m| m.is_file()) {
+                if is_stored(&shards[shard_idx], &damaged, &write_sha, &write_path) {
                     return Ok(PutOutcome::Exists);
                 }
                 Self::ensure_parent_dir_sync(&created_dirs, &write_sha, &write_path)?;
@@ -1793,6 +1844,7 @@ impl BlobStore {
                     }
                     write_atomic_sync(&write_path, &write_bytes, true).map_err(|_| err)?;
                 }
+                damaged.replaced(&write_sha);
                 Ok(PutOutcome::Stored)
             })
             .await
@@ -1806,8 +1858,9 @@ impl BlobStore {
         let Some((mut file, mut guard)) = spill_file.take() else {
             return Err(BlobError::Io(std::io::Error::other("missing spill file")));
         };
-        if self.shards[shard_idx].contains(sha256)
-            || tokio::fs::metadata(&path).await.map_or(false, |m| m.is_file())
+        if !self.damaged.contains(sha256)
+            && (self.shards[shard_idx].contains(sha256)
+                || tokio::fs::metadata(&path).await.map_or(false, |m| m.is_file()))
         {
             drop(file);
             guard.remove_now().await;
@@ -1830,6 +1883,7 @@ impl BlobStore {
             return Err(BlobError::Io(err));
         }
         guard.defuse();
+        self.damaged.replaced(sha256);
         if precompress && total_bytes >= COMPRESS_MIN_BYTES && total_bytes <= PRECOMPRESS_MAX_BYTES {
             self.compress_pool.enqueue_bg(
                 sha256.to_string(),
@@ -1963,7 +2017,10 @@ impl BlobStore {
                 len: total,
                 total,
                 encoding: ContentEncoding::Identity,
-                expected_sha256: Some(sha256.to_string()),
+                expected_sha256: Some(ExpectedBlob {
+                    sha256: sha256.to_string(),
+                    damaged: Arc::clone(&self.damaged),
+                }),
             });
         }
         self.get_encoded(sha256, accepted).await.map(BlobRead::Buffered)
@@ -2217,6 +2274,7 @@ impl BlobStore {
             (ok, Bytes::from(raw_vec))
         };
         if !valid {
+            self.damaged.mark(sha256);
             return Err(BlobError::CorruptOnDisk);
         }
         Ok(raw)
@@ -2518,6 +2576,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_damaged_blob_is_missing_until_any_put_replaces_it() {
+        let dir = tempdir().unwrap();
+        let store = BlobStore::new(dir.path().to_path_buf(), 0, 1024 * 1024).with_stream_threshold(1024);
+        let small = Bytes::from_static(b"hello world");
+        let text = Bytes::from("const repaired = true;\n".repeat(20));
+        let large = Bytes::from("streamed from disk\n".repeat(200));
+        for (body, precompress) in [(&small, false), (&text, true), (&large, false)] {
+            let sha = sha256_hex(body);
+            let path = store.blob_path(&sha).unwrap();
+            for way in 0..3 {
+                store.put(&sha, body.clone(), precompress).await.unwrap();
+                tokio::fs::write(&path, vec![b'x'; body.len()]).await.unwrap();
+                match store.get_or_stream(&sha, AcceptedEncodings::IDENTITY).await {
+                    Err(BlobError::CorruptOnDisk) => {}
+                    Ok(BlobRead::Stream { file, len, expected_sha256, .. }) => {
+                        assert!(stream_file_body(file, len, expected_sha256).collect().await.is_err());
+                    }
+                    _ => panic!("the damage must be found"),
+                }
+                assert!(!store.exists(&sha).await.unwrap());
+                assert!(store.exists_batch(&[sha.clone()]).await.unwrap().is_empty());
+                let stored = match way {
+                    0 => store.put(&sha, body.clone(), precompress).await.unwrap() == PutOutcome::Stored,
+                    1 => store.put_batch(vec![(sha.clone(), body.clone())], precompress).await.unwrap() == (1, 0),
+                    _ => {
+                        let full = http_body_util::Full::new(body.clone());
+                        store.put_stream(&sha, full, precompress, Duration::from_secs(2)).await.unwrap()
+                            == PutOutcome::Stored
+                    }
+                };
+                assert!(stored);
+                assert!(store.exists(&sha).await.unwrap());
+                assert_eq!(tokio::fs::read(&path).await.unwrap(), body.as_ref());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn evicts_sieve_entries_and_coalesces_cold_reads() {
         let dir = tempdir().unwrap();
         let store = Arc::new(BlobStore::new(dir.path().to_path_buf(), 64 * 512, 1024 * 1024));
@@ -2598,7 +2694,7 @@ mod tests {
                 assert_eq!(len, data.len());
                 assert_eq!(total, data.len());
                 assert_eq!(encoding, ContentEncoding::Identity);
-                assert_eq!(expected_sha256.as_deref(), Some(sha.as_str()));
+                assert_eq!(expected_sha256.as_ref().map(|e| e.sha256.as_str()), Some(sha.as_str()));
                 stream_file_body(file, len, expected_sha256)
                     .collect()
                     .await
@@ -2768,7 +2864,7 @@ mod tests {
             shards_vec.push(WaitFreeShard::new(1024 * 1024));
         }
         let shards = Arc::new(shards_vec);
-        let pool = Arc::new(PutCompressPool::with_limits(Arc::clone(&shards), 1, 2));
+        let pool = Arc::new(PutCompressPool::with_limits(Arc::clone(&shards), Arc::default(), 1, 2));
         let payload = Bytes::from("compressible-payload-".repeat(256));
         let sha = sha256_hex(&payload);
         let shard_idx = shard_for_sha(&sha);

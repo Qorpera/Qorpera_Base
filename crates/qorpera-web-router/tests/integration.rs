@@ -360,6 +360,34 @@ async fn static_sites_custom_domains_tls_ask_privacy_and_takedown() {
     assert_eq!(hdrs.get("content-range").unwrap(), "bytes 2-5/16");
     assert_eq!(body, Bytes::from_static(b"2345"));
 
+    for (validator, resumes) in [
+        (format!("\"{video_sha}\""), true),
+        (format!("\"{index_sha}\""), false),
+        (format!("W/\"{video_sha}\""), false),
+        ("Mon, 21 Dec 2026 00:00:00 GMT".to_string(), false),
+    ] {
+        let (st, hdrs, body) = http_call(
+            pub_addr,
+            Request::builder()
+                .method("GET")
+                .uri("/clip.mp4")
+                .header("host", "minbutik.dk")
+                .header("range", "bytes=2-5")
+                .header("if-range", &validator)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        if resumes {
+            assert_eq!(st, StatusCode::PARTIAL_CONTENT, "{validator}");
+            assert_eq!(body, Bytes::from_static(b"2345"));
+        } else {
+            assert_eq!(st, StatusCode::OK, "{validator}");
+            assert!(hdrs.get("content-range").is_none());
+            assert_eq!(body, video_bytes);
+        }
+    }
+
     let (st, hdrs, _) = http_call(
         pub_addr,
         Request::builder()

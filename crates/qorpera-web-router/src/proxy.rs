@@ -3,7 +3,7 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -30,6 +30,7 @@ const MAX_ACTIVITY_ENTRIES: usize = 16_384;
 const ACTIVITY_STALE_MS: u64 = 24 * 60 * 60 * 1000;
 const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const PROXY_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+const PROXY_UPLOAD_LIMIT: Duration = Duration::from_secs(60 * 60);
 const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
@@ -229,6 +230,64 @@ impl PooledProxyClient {
             .pool_max_idle_per_host(128)
             .build(connector);
         Self { client }
+    }
+}
+
+struct UploadBody<B> {
+    inner: B,
+    last_frame: Arc<Mutex<Instant>>,
+}
+
+impl<B: Body + Unpin> Body for UploadBody<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if polled.is_ready() {
+            *self.last_frame.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+async fn request_with_upload<B>(
+    client: &Client<HttpConnector, BoxBody>,
+    req: Request<B>,
+    idle_timeout: Duration,
+    upload_limit: Duration,
+) -> Option<Result<Response<Incoming>, hyper_util::client::legacy::Error>>
+where
+    B: Body<Data = Bytes> + Send + Sync + Unpin + 'static,
+    B::Error: Into<BoxBodyError>,
+{
+    let started = Instant::now();
+    let last_frame = Arc::new(Mutex::new(started));
+    let progress = Arc::clone(&last_frame);
+    let request = client.request(req.map(|inner| {
+        UploadBody { inner, last_frame }.map_err(Into::into).boxed()
+    }));
+    tokio::pin!(request);
+    loop {
+        let last = *progress.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = (last + idle_timeout).min(started + upload_limit);
+        if deadline <= Instant::now() {
+            return None;
+        }
+        if let Ok(result) = tokio::time::timeout_at(deadline.into(), &mut request).await {
+            return Some(result);
+        }
     }
 }
 
@@ -659,12 +718,19 @@ pub async fn proxy_http_or_ws(
         copy_request_headers(&parts.headers, headers, forwarded_host, client_ip, false);
     }
     let upstream_req = out_builder
-        .body(body.map_err(|e| Box::new(e) as BoxBodyError).boxed())
+        .body(body)
         .map_err(|e| ProxyError::UpstreamFailed(format!("build_upstream_request_failed: {e}")))?;
 
-    let upstream_res = match tokio::time::timeout(PROXY_RESPONSE_TIMEOUT, pool.client.request(upstream_req)).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(err)) => {
+    let upstream_res = match request_with_upload(
+        &pool.client,
+        upstream_req,
+        PROXY_RESPONSE_TIMEOUT,
+        PROXY_UPLOAD_LIMIT,
+    )
+    .await
+    {
+        Some(Ok(res)) => res,
+        Some(Err(err)) => {
             let retry = if capture_retry
                 && matches!(parts.method, http::Method::GET | http::Method::HEAD | http::Method::OPTIONS)
             {
@@ -678,7 +744,7 @@ pub async fn proxy_http_or_ws(
             };
             return Err(classify_client_error(err, retry));
         }
-        Err(_) => return Err(ProxyError::UpstreamFailed("upstream_response_timeout".to_string())),
+        None => return Err(ProxyError::UpstreamFailed("upstream_response_timeout".to_string())),
     };
 
     build_proxied_response(upstream_res, is_private, frame_ancestors)
@@ -1212,6 +1278,79 @@ pub fn new_shared_activity() -> Arc<ActivityTracker> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct PacedBody {
+        rx: tokio::sync::mpsc::Receiver<Bytes>,
+    }
+
+    impl Body for PacedBody {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+            self.rx.poll_recv(cx).map(|chunk| chunk.map(|bytes| Ok(Frame::data(bytes))))
+        }
+    }
+
+    async fn upload(chunks: usize, stall: bool, upload_limit: Duration) -> Option<StatusCode> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !seen.ends_with(b"0\r\n\r\n") {
+                let Ok(n @ 1..) = stream.read(&mut buf).await else {
+                    return;
+                };
+                seen.extend_from_slice(&buf[..n]);
+            }
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+        });
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            for _ in 0..chunks {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if tx.send(Bytes::from_static(b"part")).await.is_err() {
+                    return;
+                }
+            }
+            if stall {
+                std::future::pending::<()>().await;
+            }
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("http://{addr}/"))
+            .body(PacedBody { rx })
+            .unwrap();
+        request_with_upload(
+            &PooledProxyClient::new().client,
+            req,
+            Duration::from_millis(400),
+            upload_limit,
+        )
+        .await
+        .map(|res| res.unwrap().status())
+    }
+
+    #[tokio::test]
+    async fn an_upload_outlasts_the_response_timeout_only_while_it_moves() {
+        let long = Duration::from_secs(60);
+        let (moving, stalled, over_limit) = tokio::join!(
+            upload(8, false, long),
+            upload(1, true, long),
+            upload(8, false, Duration::from_millis(500)),
+        );
+        assert_eq!(moving, Some(StatusCode::NO_CONTENT));
+        assert_eq!(stalled, None);
+        assert_eq!(over_limit, None);
+    }
 
     #[test]
     fn ws_limiter_enforces_global_per_deployment_and_per_ip_caps_and_cleans_up_on_drop() {
