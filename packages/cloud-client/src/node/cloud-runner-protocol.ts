@@ -1,5 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
-import { isRecord, isUuidAnyCase, type JsonValue, SHA256_HEX_PATTERN, UUID_ANY_CASE_PATTERN } from "@qorpera/contracts";
+import {
+	exceedsCharacters,
+	isRecord,
+	isUuidAnyCase,
+	type JsonValue,
+	SHA256_HEX_PATTERN,
+	UUID_ANY_CASE_PATTERN,
+} from "@qorpera/contracts";
 
 export const UUID_PATTERN = UUID_ANY_CASE_PATTERN;
 export const SHA256_PATTERN = SHA256_HEX_PATTERN;
@@ -192,7 +199,7 @@ export function optionalUuid(value: unknown, label: string): string | undefined 
 }
 
 export function runnerText(value: unknown, label: string, maximum: number): string {
-	if (typeof value !== "string" || value.length < 1 || value.length > maximum) {
+	if (typeof value !== "string" || value.length < 1 || exceedsCharacters(value, maximum)) {
 		throw new Error(`Runner control returned invalid ${label}`);
 	}
 	return value;

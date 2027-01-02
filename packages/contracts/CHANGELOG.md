@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- `parseBoundedText` (`wire-values.ts`) bounds a text by characters, as the database does, and no longer by the length of a JavaScript string, where an emoji counts as two. A title that filled its column and held one emoji made the whole read fail. `exceedsCharacters` is the count, for the parsers that do not go through it.
 - `SURFACE_SESSION_ORIGIN_KINDS` (`surfaces.ts`) knows `thread`: the session of what an agent thread hands in. Nothing writes it yet; a page that is open already reads it once the database does.
 - Agent threads (`threads.ts`): the names, shapes and states that the database, the runtime, the executor and the web app share for an agent that is one continuing conversation with a goal and hands in changes to several repositories. `THREAD_CALLS` lists each new call with who makes it and its arguments, and a test holds the RPC catalog to it as soon as a call is there. Types and tables only: nothing uses them yet.
 - What waiting work does not go together with (`surfaces.ts`, migration `20261001522000`): `SurfaceSessionClash` and `clashes` on `SurfaceSession`, `SurfaceWorkLeftOut` and `leftOut` on a preview's `kept` frame. Both fields are absent when the server does not send them.

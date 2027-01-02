@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+	exceedsCharacters,
 	hasExactKeys,
 	hasLoneSurrogate,
 	isRecord,
@@ -102,6 +103,36 @@ describe("wire values", () => {
 		expect(() => parseClosedRecord({ b: 2 }, "body", ["a"], ["b"])).toThrow("body is missing a");
 		// An inherited key is not a field.
 		expect(() => parseClosedRecord(Object.create({ a: 1 }), "body", ["a"])).toThrow("body is missing a");
+	});
+
+	it("bounds a text by its characters, as the database does", () => {
+		const database = (value: string) => [...value].length;
+		const bike = "\u{1F6B2}";
+		const texts = [
+			"",
+			"plain",
+			bike,
+			`a${bike}`,
+			`${bike}a`,
+			bike.repeat(3),
+			"\u00e6\u00f8\u00e5",
+			"e\u0301",
+			"\u{1F468}\u200D\u{1F469}",
+			"\ud83d",
+			"\udeb2\ud83d",
+			"\ud83d\ud83d\udeb2",
+		];
+		for (const text of texts)
+			for (let maximum = 0; maximum <= text.length + 1; maximum += 1)
+				expect(exceedsCharacters(text, maximum), `${JSON.stringify(text)} ${maximum}`).toBe(
+					database(text) > maximum,
+				);
+
+		const full = `${"a".repeat(158)} ${bike}`;
+		expect([database(full), full.length]).toEqual([160, 161]);
+		expect(parseBoundedText(full, "title", 160)).toBe(full);
+		expect(() => parseBoundedText(`${full}a`, "title", 160)).toThrow(WireValueError);
+		expect(() => parseBoundedText(bike.repeat(161), "title", 160)).toThrow(WireValueError);
 	});
 
 	it("bounds text and integers", () => {

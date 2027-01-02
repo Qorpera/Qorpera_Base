@@ -164,6 +164,15 @@ describe("parsers", () => {
 		expect(() => parseAccountMatch({ email: "mia@havnegade.dk", display_name: "Mia", self: false })).toThrow();
 	});
 
+	it("takes a name as long as the database allows, with an emoji counted as one character", () => {
+		const match = (display_name: string) =>
+			parseAccountMatch({ user_id: U, email: "mia@havnegade.dk", display_name, self: false });
+		const full = `${"a".repeat(255)}\u{1F6B2}`;
+		expect(full.length).toBe(257);
+		expect(match(full)?.displayName).toBe(full);
+		expect(() => match(`${full}a`)).toThrow();
+	});
+
 	it("rejects a friend without an account identity", () => {
 		expect(() =>
 			parseFriends([

@@ -109,10 +109,25 @@ export function utf8ByteLength(value: string): number {
 	return bytes;
 }
 
+// WHY: the database bounds and cuts texts by characters, and an emoji is one there but two in a string's length. Counted only when the length is over.
+export function exceedsCharacters(value: string, maximum: number): boolean {
+	if (value.length <= maximum) return false;
+	if (value.length > 2 * maximum) return true;
+	let characters = value.length;
+	for (let at = 1; at < value.length; at += 1) {
+		const isPair = (value.charCodeAt(at - 1) & 0xfc00) === 0xd800 && (value.charCodeAt(at) & 0xfc00) === 0xdc00;
+		if (!isPair) continue;
+		characters -= 1;
+		if (characters <= maximum) return false;
+		at += 1;
+	}
+	return true;
+}
+
 export function parseBoundedText(value: unknown, label: string, maxLength: number, minLength = 1): string {
 	if (
 		typeof value !== "string" ||
-		value.length > maxLength ||
+		exceedsCharacters(value, maxLength) ||
 		value.trim().length < minLength ||
 		value.includes("\0")
 	) {

@@ -1,4 +1,4 @@
-import { isRecord, isUuidAnyCase, type JsonValue } from "@qorpera/contracts";
+import { exceedsCharacters, isRecord, isUuidAnyCase, type JsonValue } from "@qorpera/contracts";
 
 const randomUUID = (): string => globalThis.crypto.randomUUID();
 
@@ -189,7 +189,7 @@ function integer(value: unknown, label: string): number {
 }
 
 function text(value: unknown, label: string, maximum = 512): string {
-	if (typeof value !== "string" || !value.trim() || value.length > maximum || /[\0\r\n]/.test(value)) {
+	if (typeof value !== "string" || !value.trim() || exceedsCharacters(value, maximum) || /[\0\r\n]/.test(value)) {
 		throw new Error(`Native subscription control returned invalid ${label}`);
 	}
 	return value;

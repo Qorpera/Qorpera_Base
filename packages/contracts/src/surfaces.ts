@@ -1,6 +1,7 @@
 import { isReservedBaseEnvName } from "./env-allowlist.ts";
 import type { SurfaceStarterKind } from "./surface-layout.ts";
 import {
+	exceedsCharacters,
 	isRecord,
 	parseBoundedText,
 	parseClosedRecord,
@@ -2216,7 +2217,7 @@ export function parseSurfaceAppRuntimeConfig(value: unknown, label = "runtimeCon
 		if (
 			!isSurfaceRuntimeEnvKey(key) ||
 			typeof entry !== "string" ||
-			entry.length > 4096 ||
+			exceedsCharacters(entry, 4096) ||
 			SURFACE_RUNTIME_ENV_CONTROL_CHARS.test(entry)
 		) {
 			throw new WireValueError(`${label}.runtimeEnvConfig.${key}`);
