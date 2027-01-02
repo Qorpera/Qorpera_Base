@@ -23,6 +23,7 @@ import {
 	claudeBoxStdoutLines,
 	claudeBudgetArguments,
 	claudeKeySpending,
+	claudeMessage,
 	giveClaudeBoxSecret,
 	killClaudeBoxChild,
 	WarmClaudeReviewerPool,
@@ -127,11 +128,10 @@ export function claudeConversationEnvironment(
 	};
 }
 
-// WHY: without the line break Claude Code runs a message that starts with a slash as one of its own commands.
 export function claudeConversationMessage(text: string): string {
 	return `${JSON.stringify({
 		type: "user",
-		message: { role: "user", content: [{ type: "text", text: `\n${text}` }] },
+		message: { role: "user", content: [{ type: "text", text: claudeMessage(text) }] },
 	})}\n`;
 }
 

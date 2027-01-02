@@ -336,6 +336,11 @@ export function claudeBudgetArguments(maxBudgetUsd: number | undefined): string[
 	return ["--max-budget-usd", maxBudgetUsd.toFixed(6)];
 }
 
+// WHY: Claude Code runs a message that starts with a slash as one of its own commands; behind a line break it is read like any other.
+export function claudeMessage(text: string): string {
+	return `\n${text}`;
+}
+
 export function giveClaudeBoxSecret(pipe: Writable, secret: string): void {
 	pipe.on("error", () => undefined);
 	pipe.end(secret);
@@ -1516,7 +1521,7 @@ export class WarmClaudeReviewer {
 				wasReused = true;
 			}
 			const session = this.#session;
-			const turnLine = `${JSON.stringify({ type: "user", message: { role: "user", content: input.prompt } })}\n`;
+			const turnLine = `${JSON.stringify({ type: "user", message: { role: "user", content: claudeMessage(input.prompt) } })}\n`;
 			await new Promise<void>((resolve, reject) => {
 				const onAbort = () => reject(signal.reason);
 				signal.addEventListener("abort", onAbort, { once: true });
@@ -1692,7 +1697,7 @@ async function runClaudeReviewerOnce(
 		if (secret !== undefined) giveClaudeBoxSecret(stdio[3] as Writable, secret);
 		const stdin = stdio[0] as Writable;
 		stdin.on("error", () => undefined);
-		stdin.end(input.prompt);
+		stdin.end(claudeMessage(input.prompt));
 		let out = "";
 		let err = "";
 		const stderr = stdio[2] as Readable;
@@ -2264,7 +2269,7 @@ async function startBox(
 		});
 		const stdin = child.stdin as Writable;
 		stdin.on("error", () => undefined);
-		stdin.end(options.prompt);
+		stdin.end(claudeMessage(options.prompt));
 		child.stdout?.setEncoding("utf8");
 		const stdout = child.stdout as Readable;
 		let stdoutOverflowed = false;
