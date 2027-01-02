@@ -19,7 +19,7 @@ import { agreementsOf } from "./company-agreements.ts";
 import { companySessionsOf } from "./company-sessions.ts";
 import { clockWords } from "./company-words.ts";
 import { decidedAndTakenBack } from "./decided-words.ts";
-import { isOwnName } from "./own-name.ts";
+import { isOwnName, youWhoDid } from "./own-name.ts";
 import { sessionHash, surfaceHash, thingHash, threadItem } from "./router.ts";
 import { surfacesOf } from "./surfaces-store.ts";
 import { takeBackState, takesBackNow } from "./take-back.ts";
@@ -833,7 +833,7 @@ export class AgentThread implements ThreadSource {
 			return answered.yes
 				? t("Somebody has answered meanwhile: yes, {time}.", { time })
 				: t("Somebody has answered meanwhile: no, {time}.", { time });
-		const name = answered.byUserId === me ? t("You") : member(answered.byUserId);
+		const name = answered.byUserId === me ? youWhoDid() : member(answered.byUserId);
 		return answered.yes
 			? t("{name} answered meanwhile: yes, {time}.", { name, time })
 			: t("{name} answered meanwhile: no, {time}.", { name, time });

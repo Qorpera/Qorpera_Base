@@ -14,6 +14,7 @@ import type {
 import { presentationLocale, t } from "../ui/preferences.ts";
 import { goalSays, letterSays, memberDid, platformSays, roundSays } from "./agent-words.ts";
 import { clockWords, whenWords } from "./company-words.ts";
+import { youWhoDid } from "./own-name.ts";
 import { takeBackState } from "./take-back.ts";
 
 export type ThreadTone = "working" | "quiet" | "needs" | "plain" | "failed";
@@ -508,7 +509,7 @@ export function entryLook(
 				: { as: "bubble", who: from.name, says };
 	switch (entry.kind) {
 		case "said": {
-			const name = from.kind === "member" && reader.named(from.name) ? t("You") : from.name;
+			const name = from.kind === "member" && reader.named(from.name) ? youWhoDid() : from.name;
 			if (entry.letter === null)
 				return event(
 					from.kind === "platform"

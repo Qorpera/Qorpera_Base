@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import type { Agreements } from "@qorpera/contracts";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { threadExample } from "../../contracts/test/thread-example.ts";
 import { CompanyController } from "../src/app/company.ts";
 import { attachAgreements, type CompanyAgreements } from "../src/app/company-agreements.ts";
@@ -37,6 +37,7 @@ import {
 } from "../src/cloud/company-sessions.ts";
 import { type Decided, parseDecided } from "../src/cloud/decided.ts";
 import { linkHref } from "../src/ui/dom.ts";
+import { setLanguagePreference } from "../src/ui/preferences.ts";
 import { fixture, id, profileA, staff, stubFigureMotion, team, userA } from "./fixtures.ts";
 import { storeWith } from "./surface-fixtures.ts";
 
@@ -815,6 +816,10 @@ describe("the company's page", () => {
 			/Whether somebody said no, we do not know\.$/,
 		);
 		expect(said({ how: "no", byUserId: id(70), at })).toMatch(/^Kim said no .+\.$/);
+		onTestFinished(() => void setLanguagePreference("en"));
+		setLanguagePreference("da");
+		expect(said({ how: "dropped", byUserId: userA.id, at, with: "agent" })).toMatch(/, da du [^.]+\.$/);
+		expect(said({ how: "dropped", byUserId: userA.id, at, with: "thing" })).toMatch(/, da du [^.]+\.$/);
 	});
 
 	it("says of a letter nobody knows about that it may have been sent", () => {

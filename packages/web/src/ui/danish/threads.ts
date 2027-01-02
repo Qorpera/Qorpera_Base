@@ -473,4 +473,7 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"There is news of a letter": "Der er nyt om et brev",
 	"{name} answered about a letter": "{name} svarede om et brev",
 	"You are sending the letter to {to} once more": "Du sender brevet til {to} en gang til",
+	"You{did}": "Du{did}",
+	"Dropped {time}, when you ended the agent.": "Faldt bort {time}, da du afsluttede agenten.",
+	"Dropped {time}, when you put the whole thing away.": "Faldt bort {time}, da du lagde det hele væk.",
 };

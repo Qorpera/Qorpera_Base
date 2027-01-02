@@ -16,7 +16,7 @@ import {
 	type ThreadSummary,
 	type ThreadWishOnCard,
 } from "@qorpera/contracts";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { threadExample } from "../../contracts/test/thread-example.ts";
 import { AgentThread } from "../src/app/agent-thread.ts";
 import { CompanyController } from "../src/app/company.ts";
@@ -1324,6 +1324,19 @@ describe("what needs a person", () => {
 				page({ handIns: [{ ...SITE, state: "dropped", mayDecide: false, answered, changedAt: back(0) }] }),
 			);
 			expect(newer()).toBe("Anna answered meanwhile: no, 10:00 AM.See it");
+		});
+
+		it("says du where one has answered elsewhere meanwhile", async () => {
+			onTestFinished(() => void setLanguagePreference("en"));
+			setLanguagePreference("da");
+			const { controller, refresh } = await began(SITE, NEXT);
+			named(controller);
+			await press("Nej");
+			const answered = { yes: false, byUserId: userA.id, at: back(0) };
+			await refresh(
+				page({ handIns: [{ ...SITE, state: "dropped", mayDecide: false, answered, changedAt: back(0) }] }),
+			);
+			expect(newer()).toMatch(/^Du har svaret imens: nej, /);
 		});
 
 		it("says that it no longer waits when the work is gone, and keeps no form open", async () => {
@@ -3240,6 +3253,31 @@ describe("the list", () => {
 				"You are sending the letter to ole@example.com once more: “Your brakes”",
 				"You are sending the letter to kim@example.com once more",
 			]);
+		});
+
+		it("calls the one who reads it du, and never dig, where they did something", async () => {
+			onTestFinished(() => void setLanguagePreference("en"));
+			setLanguagePreference("da");
+			const me = { kind: "member", name: "Ida", number: null } as const;
+			const others = [
+				{ by: "Ida", byUserId: userA.id, to: "ole@example.com", at: back(5), subject: "Hej", state: "maybe_sent" },
+			] as const;
+			const kinds = ["yes", "no", "corrected", "again", "left"] as const;
+			const said = page({
+				entries: [
+					...kinds.map((kind, at) => entry(at + 1, { from: me, letter: { ...LETTER, kind } })),
+					entry(9, { from: PLATFORM, letter: { ...LETTER, kind: "others", others } }),
+				],
+				handIns: [],
+			});
+			const { controller, refresh } = await opened(said);
+			named(controller);
+			await refresh(said);
+			const lines = all(".thread-event > span").map((item) => item.textContent ?? "");
+			expect(lines).toHaveLength(6);
+			for (const line of lines.slice(0, 5)) expect(line).toMatch(/^Du [a-zæøå]+ /);
+			expect(lines[5]).toContain(" Du har måske skrevet til ole@example.com ");
+			expect(lines.join(" ")).not.toMatch(/\bdig\b/i);
 		});
 
 		it("says who took a piece back beside who said yes, also where nobody knows the minute", async () => {

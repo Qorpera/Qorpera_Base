@@ -1,6 +1,7 @@
 import type { ThreadLetterOfAnother, ThreadLetterSign } from "@qorpera/contracts";
 import { t } from "../ui/preferences.ts";
 import { clockWords } from "./company-words.ts";
+import { youWhoDid } from "./own-name.ts";
 import { listed } from "./thread-words.ts";
 
 // WHY: these are the sentences the platform writes to an agent. They stand in its conversation because it reads them there, and a person reads what happened instead.
@@ -39,7 +40,12 @@ function another(
 	me: string | null,
 	now: number,
 ): string {
-	const said = { name: byUserId !== null && byUserId === me ? t("You") : by, to, subject, time: clockWords(at, now) };
+	const said = {
+		name: byUserId !== null && byUserId === me ? youWhoDid() : by,
+		to,
+		subject,
+		time: clockWords(at, now),
+	};
 	switch (state) {
 		case "sent":
 			return t("{name} wrote to {to} {time}: “{subject}”.", said);
@@ -65,7 +71,7 @@ export function letterSays(letter: ThreadLetterSign, name: string, me: string | 
 			return about(t("{name} changed the letter to {to} and sent it", { name, to }));
 		case "again":
 			return about(
-				name === t("You")
+				name === youWhoDid()
 					? t("You are sending the letter to {to} once more", { to })
 					: t("{name} sends the letter to {to} once more", { name, to }),
 			);
@@ -111,7 +117,7 @@ export function memberDid(name: string, says: string): Did | undefined {
 	if (again)
 		return {
 			says:
-				name === t("You")
+				name === youWhoDid()
 					? t("You are sending the letter to {to} once more", { to: again })
 					: t("{name} sends the letter to {to} once more", { name, to: again }),
 		};
