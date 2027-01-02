@@ -228,3 +228,4 @@ grant execute on function public.qorpera_letter_others_seen(uuid,timestamptz) to
 revoke all on function public.qorpera_letter_thread(public.qorpera_company_mail_outbox), public.qorpera_letters_to(uuid,text,timestamptz,boolean), public.qorpera_thread_letters_lock(uuid), public.qorpera_thread_letter_held(uuid,jsonb),
 	public.qorpera_thread_letter_asks(jsonb,jsonb) from public, anon, authenticated, service_role, qorpera_secret_broker;
 grant execute on function public.qorpera_thread_letter_asks(jsonb,jsonb) to service_role;
+insert into public.qorpera_native_host_calls(name, scope) values ('qorpera_thread_letter_asks', 'binding');

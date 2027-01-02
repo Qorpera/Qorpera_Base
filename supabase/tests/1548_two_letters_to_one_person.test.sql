@@ -48,6 +48,19 @@ begin
 	return (select coalesce(string_agg((other.value ->> 'by') || ' to ' || (other.value ->> 'to') || ' "' || (other.value ->> 'subject') || '" ' || (other.value ->> 'says'), ', ' order by other.place), 'none') from jsonb_array_elements(pg_temp.lw_letters() -> 'letters') as letter(value)
 		cross join lateral jsonb_array_elements(letter.value -> 'othersSince') with ordinality as other(value, place) where letter.value ->> 'letterId' = p_review::text);
 end $$;
+-- WHY: the runtime reaches a call only through this door, and a call that is not on its list is refused there, however well it works when asked directly.
+create function pg_temp.lp_runtime(p_binding jsonb, p_call text, p_args jsonb) returns jsonb language plpgsql as $$
+declare v_token constant text := 'the-runner-holds-this-lease'; v jsonb;
+begin
+	set local session_replication_role = replica;
+	update public.qorpera_runner_jobs set lease_token_sha256 = encode(extensions.digest(convert_to(v_token, 'utf8'), 'sha256'), 'hex'), lease_expires_at = clock_timestamp() + interval '5 minutes' where id = (p_binding ->> 'jobId')::uuid;
+	set local session_replication_role = origin;
+	set local role anon;
+	v := public.qorpera_native_host_call((p_binding ->> 'jobId')::uuid, v_token, p_call, jsonb_build_object('p_binding', p_binding) || p_args);
+	reset role;
+	return v;
+exception when others then reset role; return jsonb_build_object('error', sqlerrm, 'state', sqlstate);
+end $$;
 savepoint lp_ready;
 
 do $$
@@ -271,6 +284,18 @@ begin
 	update public.qorpera_threads set worker_id = null where number = 1;
 	set local session_replication_role = origin;
 	perform pg_temp.tl_is('20: and a card that is no thread''s answers as ever', pg_temp.lp_since(v_ordinary.id) || ' ' || (pg_temp.lp_presses(v_ordinary.id) ->> 'answer'), 'none allow_once');
+end $$;
+rollback to savepoint lp_ready;
+
+do $$
+declare v_binding jsonb := pg_temp.tl_begins(); v jsonb; v_missing text;
+begin
+	perform pg_temp.tl_pressed(null, extensions.gen_random_uuid(), 'ann@example.com');
+	v := pg_temp.lp_runtime(v_binding, 'qorpera_thread_letter_asks', jsonb_build_object('p_request', pg_temp.lp_request('ann@example.com')));
+	perform pg_temp.base_assert(v ->> 'schema' = 'qorpera.thread-letter/v1' and v -> 'held' = 'true' and v ->> 'says' like 'Nothing of yours was sent. Co-Founder wrote to ann@example.com%', '21: the runtime asks it through its own door: ' || v::text);
+	select string_agg(call.proname, ', ' order by call.proname) into v_missing from pg_proc as call where call.pronamespace = 'public'::regnamespace and call.proname like 'qorpera\_thread\_%' and pg_get_function_identity_arguments(call.oid) like 'p_binding jsonb%'
+		and has_function_privilege('service_role', call.oid, 'execute') and not exists (select 1 from public.qorpera_native_host_calls as listed where listed.name = call.proname);
+	perform pg_temp.tl_is('21: and every other call a thread''s round can make is on its list', v_missing, null);
 end $$;
 rollback to savepoint lp_ready;
 
