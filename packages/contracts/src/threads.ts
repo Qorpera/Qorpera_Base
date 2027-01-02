@@ -408,6 +408,11 @@ export interface ThreadWait {
 	readonly since: string;
 }
 
+export interface ThreadWordOf {
+	readonly you: boolean;
+	readonly name: string;
+}
+
 export interface ThreadSummary {
 	readonly threadId: string;
 	readonly number: number;
@@ -426,6 +431,7 @@ export interface ThreadSummary {
 	readonly carries: ThreadCarries;
 	readonly restsUntil: string | null;
 	readonly needsYou: number;
+	readonly wordOf?: ThreadWordOf | null;
 	readonly startedBy: string;
 	readonly changedAt: string;
 }
@@ -908,6 +914,7 @@ export const THREAD_PROMISES = {
 		"Where that clashes, or work lies there uncommitted, nothing is moved either. In each of these cases stillHolds says to the agent what is still inside and how to get it out.",
 		"whyCode names the reason a thread stands for, so that a page never decides by the sentence in nowWhy. A thread that gives its goal back needs whoever pays for it, and nobody else.",
 		"waits on a thread names each hand-in that waits for a yes, how many things lie before its last one, and since when.",
+		"wordOf on a thread says whose word it waits for: of the one whose plan pays, when it has asked something or given its goal back, with you true for that person and false for everybody else, and null when it waits for nobody's word. A yes to finished work is no word, any member may give it. needsYou counts that and other things, so nobody tells from it whose word it is.",
 		"cannotOpen on a thread names each hand-in that nobody can open now, with the same kind as on the hand-in. Nobody can say yes to it, so it is neither in waits nor in needsYou. The kind says whose it is: does_not_start is the agent's own work, no_hours the company's computer hours, no_machine, our_upload and our_server the platform's, and unknown nobody knows. A thread that only waits for such a piece rests with the whyCode cannot_open. One that stands after three versions that do not start is back with the whyCode back_not_starting, and needsYou counts it for the member whose word it waits for.",
 		"A yes moves the goal once, whether it comes before or after the round of that hand-in is counted. Until what was approved is in, a round that moves nothing is not held against the thread: it rests as if it waited for a yes, with the whyCode on_its_way where nothing else waits, and goes on as soon as the work is in or has come back.",
 		"Refused work, dropped or undone, is found by history, and found again after a rebase, a new message, a cherry-pick, an amend and an interactive squash; with new work mixed into it, it is only reported. A hand-in that still holds it is answered refused, in the same words. What has landed is never a reason to refuse.",

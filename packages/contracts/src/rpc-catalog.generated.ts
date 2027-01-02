@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1058,
-	lastMigration: "20261001549600_what_cannot_be_opened_and_what_is_on_its_way.sql",
-	migrationsSha256: "96da546cf9c6ad50c75952ff779139f242993f9a4199a4ac6de65d5b8cc820c2",
-	rpcCount: 3737,
+	migrationCount: 1059,
+	lastMigration: "20261001557000_whose_word_a_thread_waits_for.sql",
+	migrationsSha256: "e104ac0a562b58b22816cbfd9c6f445de4952a2b14f130e8edebafe313151058",
+	rpcCount: 3738,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3596,6 +3596,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_wishes_not_met: { overloads: [{ r: ["p_wishes","p_answers","p_chars"], o: [] }], roles: [] },
 	qorpera_thread_wishes_on: { overloads: [{ r: ["p_hand_in","p_user_id","p_editor"], o: [] }], roles: [] },
 	qorpera_thread_word: { overloads: [{ r: ["p_entry"], o: [] }], roles: [] },
+	qorpera_thread_word_of: { overloads: [{ r: ["p_thread","p_user_id"], o: [] }], roles: [] },
 	qorpera_thread_words: { overloads: [{ r: ["p_binding","p_heard_to"], o: [] }], roles: ["service_role"] },
 	qorpera_thread_words_after: { overloads: [{ r: ["p_thread_id","p_seq"], o: [] }], roles: [] },
 	qorpera_thread_worker: { overloads: [{ r: ["p_worker_id"], o: [] }], roles: [] },
