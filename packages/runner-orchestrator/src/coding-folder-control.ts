@@ -169,6 +169,8 @@ const OUTCOMES: readonly string[] = [
 	"not_applied",
 	"waiting",
 ];
+// WHY: one file the folder refuses leaves others beside it unsaved for now. What holds the save is the refused one.
+const PASSING: ReadonlySet<string> = new Set(["not_applied", "waiting"]);
 const REFUSALS: readonly string[] = READS.filter((reads) => reads !== "released" && reads !== "unanswered");
 const REPORT_KEYS: readonly string[] = ["closed", "commitId", "paths", "refused", "seq"];
 /** `target`: a conflicting link's target (the service's protocol 4), not kept like the rest of the entry. */
@@ -518,7 +520,8 @@ function reportOf(value: unknown): {
 			throw new Error(INVALID);
 		if (entry.outcome === "saved") continue;
 		unsaved++;
-		unsavedOutcome ??= entry.outcome as string;
+		if (unsavedOutcome === undefined || (PASSING.has(unsavedOutcome) && !PASSING.has(entry.outcome as string)))
+			unsavedOutcome = entry.outcome as string;
 		if (entry.outcome === "refused" && SECRET_CARRIED.includes(entry.reason as string)) secretRefused++;
 		if (entry.outcome === "refused" && SECRET_UNCHECKED.includes(entry.reason as string)) uncheckedRefused++;
 		if (entry.outcome === "waiting" && entry.reason === CHECK_RUNNING) checking++;
