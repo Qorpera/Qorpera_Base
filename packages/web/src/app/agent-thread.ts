@@ -424,7 +424,12 @@ export class AgentThread implements ThreadSource {
 		const { page, failed } = this.#room.state;
 		const now = Date.now();
 		const figure = { id: this.#room.threadId, staffAgentId: null };
-		const problem = failed ? { problem: t("This agent could not be read just now. Trying again.") } : {};
+		const refused = this.#problems.get("pause");
+		const problem = failed
+			? { problem: t("This agent could not be read just now. Trying again.") }
+			: refused
+				? { problem: refused }
+				: {};
 		if (!page) return { title: t("Agent"), figure, yes: [], things: [], ...problem };
 		const { thread } = page;
 		const made = page.handIns.filter((item) => !HIDDEN.has(item.state));
@@ -454,6 +459,7 @@ export class AgentThread implements ThreadSource {
 					? { go: () => this.#talk.toWhatWaits() }
 					: {}),
 			},
+			...(page.mayWrite || this.#host.isOwner() ? this.#pause(thread) : {}),
 			started: startedBy(thread),
 			...(onlyName(thread) ? { asksGoal: page.mayWrite } : { goal: thread.goal }),
 			...(thread.sign ? { sign: thread.sign } : {}),
@@ -490,6 +496,18 @@ export class AgentThread implements ThreadSource {
 				: { nothing: t("Nothing yet. What it finishes shows here.") }),
 			...problem,
 		};
+	}
+
+	#pause({ state, now }: ThreadSummary): { readonly pause?: PressThing } {
+		const press = (label: string, to: "paused" | "at_work"): { readonly pause: PressThing } => ({
+			pause: {
+				label,
+				busy: this.#busy.has("pause"),
+				press: () => void this.#act("pause", () => this.#room.change({ state: to })),
+			},
+		});
+		if (state === "paused") return press(t("Let it go on"), "at_work");
+		return state === "at_work" && now === "working" ? press(t("Put it on pause"), "paused") : {};
 	}
 
 	#standsCard(thread: ThreadSummary, mayWrite: boolean): StandsCard | undefined {

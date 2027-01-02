@@ -3090,6 +3090,51 @@ describe("the list", () => {
 		expect(old.client.list).toHaveBeenCalledOnce();
 	});
 
+	describe("a pause at hand", () => {
+		const pause = () => all(".thread-page-pause button").map((item) => item.textContent);
+		const working = { now: "working", state: "at_work", needsYou: 0 } as const;
+
+		it("stands beside what the agent does, takes one press, and has the way back in the same place", async () => {
+			const { client, refresh } = await opened(page({ thread: thread(working) }));
+			expect(pause()).toEqual(["Put it on pause"]);
+			expect([...document.querySelector(".thread-page-now")!.children].map((item) => item.className)).toEqual([
+				"thread-page-state is-working",
+				"thread-page-pause",
+			]);
+			client.change.mockResolvedValueOnce({ ...thread(working), state: "paused", now: "stopping" } as never);
+			await press("Put it on pause", ".thread-page-pause");
+			expect(client.change.mock.calls[0]?.slice(0, 2)).toEqual([THREAD, { state: "paused" }]);
+			await refresh(page({ thread: thread({ ...working, state: "paused", now: "stopping" }) }));
+			expect(pause()).toEqual(["Let it go on"]);
+			await press("Let it go on", ".thread-page-pause");
+			expect(client.change.mock.calls[1]?.slice(0, 2)).toEqual([THREAD, { state: "at_work" }]);
+		});
+
+		it("is there while it works or is paused, and only for who may", async () => {
+			for (const [now, state, shown] of [
+				["next", "at_work", 0],
+				["needs_you", "at_work", 0],
+				["ended", "ended", 0],
+				["paused", "paused", 1],
+			] as const) {
+				const open = await opened(page({ thread: thread({ ...working, now, state }) }));
+				expect([now, pause().length]).toEqual([now, shown]);
+				open.view.el.remove();
+			}
+			await opened(page({ thread: thread(working), mayWrite: false, mayNotWrite: "reader" }));
+			expect(pause()).toEqual([]);
+		});
+
+		it("says why it could not be paused", async () => {
+			const { client } = await opened(page({ thread: thread(working) }));
+			client.change.mockRejectedValueOnce(
+				new CloudRpcError("qorpera_change_thread", { message: "No", code: "57014" }),
+			);
+			await press("Put it on pause", ".thread-page-pause");
+			expect(document.querySelector<HTMLElement>(".thread-page-problem")!.hidden).toBe(false);
+		});
+	});
+
 	describe("a yes that puts a page live", () => {
 		const OURS = { autoPublish: false, yesPutsLive: true } as const;
 		const shown = { [SITE.changeId!]: "a".repeat(40) };

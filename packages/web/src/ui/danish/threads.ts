@@ -23,6 +23,7 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"It goes on where it left off every time, and uses more of the plan the longer it gets.":
 		"Den fortsætter hver gang, hvor den slap, og bruger mere af abonnementet, jo længere samtalen bliver.",
 	"Pause it": "Sæt den på pause",
+	"Put it on pause": "Sæt på pause",
 	"Let it go on": "Lad den fortsætte",
 	"End it": "Afslut",
 	"End it for good?": "Afslut for altid?",
