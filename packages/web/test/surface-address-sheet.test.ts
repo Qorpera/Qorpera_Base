@@ -133,6 +133,7 @@ describe("the address card before the site is public", () => {
 			surfaceId,
 			rule: "follows" as const,
 			files: ["CLAUDE.md"],
+			seenAt: null,
 			fromGitHub: false,
 			sharedWith: [],
 			changedAt: null,
@@ -141,7 +142,7 @@ describe("the address card before the site is public", () => {
 		const host = { read, follow: vi.fn(), mayWrite: () => true, mayManage: () => true, own: () => false };
 		const { address } = await opened({}, true, { ownInstructions: { host, surface: () => surface } });
 		expect(sheet().querySelector(".own-instructions button")?.textContent).toBe(
-			"Agents also follow what stands in CLAUDE.md",
+			"Agents also follow instructions in the code",
 		);
 		address.close();
 		address.open();

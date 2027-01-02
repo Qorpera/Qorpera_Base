@@ -1055,6 +1055,7 @@ export interface OwnInstructions {
 	readonly surfaceId: string;
 	readonly rule: (typeof OWN_INSTRUCTIONS_RULES)[number];
 	readonly files: readonly string[];
+	readonly seenAt: string | null;
 	readonly fromGitHub: boolean;
 	readonly sharedWith: readonly string[];
 	readonly changedAt: string | null;
@@ -1075,6 +1076,7 @@ export function parseOwnInstructions(value: unknown, label = "ownInstructions"):
 		surfaceId: parseUuid(raw.surfaceId, `${label}.surfaceId`),
 		rule,
 		files: titles(raw.files),
+		seenAt: parseOptionalText(raw.seenAt, `${label}.seenAt`, 64),
 		fromGitHub: raw.fromGitHub,
 		sharedWith: titles(raw.sharedWith),
 		changedAt: parseOptionalText(raw.changedAt, `${label}.changedAt`, 64),

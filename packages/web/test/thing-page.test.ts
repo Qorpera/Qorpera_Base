@@ -23,7 +23,12 @@ afterEach(() => {
 });
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-async function opened(surface = summary(), manage = true, space = workspace([], { surface })) {
+async function opened(
+	surface = summary(),
+	manage = true,
+	space = workspace([], { surface }),
+	files: readonly string[] = ["CLAUDE.md"],
+) {
 	const { api } = fixture();
 	const company = new CompanyController(api, profileA, userA.id);
 	company.store.set({ loading: false, team });
@@ -70,7 +75,8 @@ async function opened(surface = summary(), manage = true, space = workspace([], 
 		read: vi.fn(async (surfaceId: string) => ({
 			surfaceId,
 			rule: "follows" as const,
-			files: ["CLAUDE.md"],
+			files,
+			seenAt: null,
 			fromGitHub: false,
 			sharedWith: [],
 			changedAt: null,
@@ -109,10 +115,28 @@ describe("the page of a thing", () => {
 		const { page } = await opened(summary({ sourceKind: "code_repo", liveUrl: null }));
 		const side = page.el.querySelector(".thing-page-side")!;
 		expect(side.querySelector(".own-instructions button")?.textContent).toBe(
-			"Agents also follow what stands in CLAUDE.md",
+			"Agents also follow instructions in the code",
 		);
 		const plain = await opened(summary({ sourceKind: "folder" }));
 		expect(plain.page.el.querySelector<HTMLElement>(".own-instructions")?.hidden).toBe(true);
+	});
+
+	it("keeps the switch in the settings as long as no file was read, and never in both places", async () => {
+		const stands = (page: ThingPage) =>
+			[".thing-page-side", ".surface-address-sheet"].map((place) => {
+				const row = page.el.querySelector<HTMLElement>(`${place} .own-instructions`);
+				return row !== null && !row.hidden;
+			});
+		for (const [files, places] of [
+			[[], [false, true]],
+			[["CLAUDE.md"], [true, false]],
+		] as const) {
+			const surface = summary({ sourceKind: "code_repo" });
+			const { page, press } = await opened(surface, true, workspace([], { surface }), files);
+			press()!.click();
+			await settle();
+			expect(stands(page)).toEqual(places);
+		}
 	});
 
 	it("opens its address where it stands, and leads nowhere else for it", async () => {

@@ -21,8 +21,12 @@ function filesWords(files: readonly string[]): string {
 		: listed(files);
 }
 
+// WHY: what was read is known only from the last time an agent worked there, so a file may have come since. The switch has to stand somewhere before that, and quietly, for most pages have no such file.
+export type OwnInstructionsWhere = "always" | "where a file was read" | "where none was";
+
 export class OwnInstructionsRow {
 	readonly #host: OwnInstructionsHost;
+	readonly #where: OwnInstructionsWhere;
 	readonly #signal: AbortSignal;
 	readonly el = h("section", { class: "own-instructions", hidden: true });
 	#surfaceId: string | undefined;
@@ -33,8 +37,9 @@ export class OwnInstructionsRow {
 	#problem = "";
 	#drawn = "";
 
-	constructor(host: OwnInstructionsHost, signal: AbortSignal) {
+	constructor(host: OwnInstructionsHost, signal: AbortSignal, where: OwnInstructionsWhere = "always") {
 		this.#host = host;
+		this.#where = where;
 		this.#signal = signal;
 	}
 
@@ -100,6 +105,9 @@ export class OwnInstructionsRow {
 	}
 
 	#parts(view: OwnInstructions): HTMLElement[] {
+		const named = view.files.length > 0;
+		if (view.rule === "no_page" || (this.#where !== "always" && named !== (this.#where === "where a file was read")))
+			return [];
 		const note = (words: string, role?: string) =>
 			h("p", { class: "own-instructions-note", ...(role ? { role } : {}) }, words);
 		if (view.rule === "nobody_said_yes")
@@ -111,13 +119,14 @@ export class OwnInstructionsRow {
 				),
 			];
 		const on = view.rule === "follows";
-		if (view.rule === "no_page" || (on && !view.files.length)) return [];
 		const may = on ? this.#host.mayWrite() : this.#host.mayManage();
-		const label = view.files.length
-			? t("Agents also follow what stands in {files}", { files: filesWords(view.files) })
-			: t("Agents also follow instructions in the code");
+		const label =
+			on && !named
+				? t("Agents also follow instructions in the code, where there are any")
+				: t("Agents also follow instructions in the code");
 		const notes = [
 			on ? "" : this.#offWords(view),
+			named ? this.#readWords(view, on) : "",
 			view.sharedWith.length
 				? t("The same goes for {titles}, in the same code.", { titles: listed(view.sharedWith) })
 				: "",
@@ -132,7 +141,7 @@ export class OwnInstructionsRow {
 					type: "button",
 					role: "switch",
 					"aria-checked": String(on),
-					class: "surface-address-row",
+					class: `surface-address-row${named ? "" : " is-quiet"}`,
 					"data-key": "own-instructions",
 					disabled: this.#busy || !may,
 					onclick: () => void this.#press(view.surfaceId, !on),
@@ -148,6 +157,17 @@ export class OwnInstructionsRow {
 			...(notes.length ? [note(notes.join(" "))] : []),
 			...(this.#problem ? [note(this.#problem, "alert")] : []),
 		];
+	}
+
+	#readWords({ files, seenAt }: OwnInstructions, on: boolean): string {
+		const named = filesWords(files);
+		if (!on) return t("It is about {files}.", { files: named });
+		return seenAt
+			? t("The last time an agent worked here, {time}, it followed {files}.", {
+					time: clockWords(seenAt, Date.now()),
+					files: named,
+				})
+			: t("The last time an agent worked here it followed {files}.", { files: named });
 	}
 
 	#offWords({ changedBy, changedAt }: OwnInstructions): string {

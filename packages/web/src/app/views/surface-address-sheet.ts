@@ -37,7 +37,7 @@ import { h, icon, replace } from "../../ui/dom.ts";
 import { phrase, t } from "../../ui/preferences.ts";
 import { addressRefusal, MANAGERS_ONLY, REFUSALS } from "../address-refusal.ts";
 import type { SurfacesStore } from "../surfaces-store.ts";
-import { type OwnInstructionsHost, OwnInstructionsRow } from "./own-instructions.ts";
+import { type OwnInstructionsHost, OwnInstructionsRow, type OwnInstructionsWhere } from "./own-instructions.ts";
 import { pressToCopy, toClipboard } from "./site-shared.ts";
 import { CUSTOM_REPO_VALUE, populateRepoSelectOptions, validateRepoSourceInput } from "./surface-repo-picker.ts";
 import { APPROVE_ARM_MS, approveLabel } from "./surface-session-drawer.ts";
@@ -90,12 +90,14 @@ export interface SurfaceAddressSetup {
 	readonly ownInstructions?: {
 		readonly host: OwnInstructionsHost;
 		readonly surface: () => SurfaceSummary | undefined;
+		readonly where?: OwnInstructionsWhere;
 	};
 }
 
 export interface SurfaceAddressHost {
 	readonly plain?: () => boolean;
 	readonly ownInstructions?: OwnInstructionsHost;
+	readonly ownInstructionsWhere?: OwnInstructionsWhere;
 	readonly store: SurfacesStore;
 	readonly siteHosting?: (surface: SurfaceSummary) => SurfaceSiteHosting | undefined;
 	readonly createCompanySecret?: (
@@ -111,7 +113,15 @@ export function surfaceAddressBindings(
 	getSurface: () => SurfaceSummary | undefined,
 ): Pick<SurfaceAddressSetup, "codeSource" | "runtimeConfig" | "autoPublish" | "plain" | "ownInstructions"> {
 	return {
-		...(host.ownInstructions ? { ownInstructions: { host: host.ownInstructions, surface: getSurface } } : {}),
+		...(host.ownInstructions
+			? {
+					ownInstructions: {
+						host: host.ownInstructions,
+						surface: getSurface,
+						where: host.ownInstructionsWhere ?? "always",
+					},
+				}
+			: {}),
 		...(host.plain ? { plain: host.plain } : {}),
 		codeSource: () => {
 			const surface = getSurface();
@@ -514,7 +524,9 @@ export class SurfaceAddress {
 		this.#runtimeNewSecretValue.placeholder = t("Secret value (at least 8 characters)");
 		this.#runtimeScopeSelect.setAttribute("aria-label", t("Secret scope"));
 		this.#runtimeTargetSelect.setAttribute("aria-label", t("Target environment"));
-		this.#own = setup.ownInstructions && new OwnInstructionsRow(setup.ownInstructions.host, setup.signal);
+		this.#own =
+			setup.ownInstructions &&
+			new OwnInstructionsRow(setup.ownInstructions.host, setup.signal, setup.ownInstructions.where);
 		setup.container.append(this.#sheet);
 		setup.signal.addEventListener("abort", () => this.close(), { once: true });
 	}

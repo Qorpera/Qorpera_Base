@@ -311,7 +311,6 @@ export const COMPANY_HOME: Record<string, string> = {
 	"{files} and {count} more": "{files} og {count} til",
 	"Agents do not follow instructions in the code, because work goes live here, or has gone live here, without anybody saying yes.":
 		"Agenterne følger ikke instruktioner i koden, fordi arbejde her går live, eller er gået live, uden at nogen har sagt ja.",
-	"Agents also follow what stands in {files}": "Agenterne følger også det, der står i {files}",
 	"Agents also follow instructions in the code": "Agenterne følger også instruktioner i koden",
 	"The same goes for {titles}, in the same code.": "Det samme gælder {titles}, der ligger i samme kode.",
 	"What comes from GitHub counts too.": "Det, der kommer fra GitHub, tæller også med.",
@@ -321,4 +320,10 @@ export const COMPANY_HOME: Record<string, string> = {
 	"Switched off{when}.": "Slået fra{when}.",
 	"You switched it off{when}.": "Du slog det fra{when}.",
 	"{name} switched it off{when}.": "{name} slog det fra{when}.",
+	"Agents also follow instructions in the code, where there are any":
+		"Agenterne følger også instruktioner i koden, hvis der er nogen",
+	"It is about {files}.": "Det drejer sig om {files}.",
+	"The last time an agent worked here, {time}, it followed {files}.":
+		"Sidst en agent arbejdede her, {time}, fulgte den {files}.",
+	"The last time an agent worked here it followed {files}.": "Sidst en agent arbejdede her, fulgte den {files}.",
 };

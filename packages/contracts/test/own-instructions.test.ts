@@ -5,6 +5,7 @@ const own = {
 	surfaceId: "10000000-0000-4000-8000-000000000003",
 	rule: "switched_off",
 	files: ["CLAUDE.md"],
+	seenAt: "2027-01-04T09:00:00+00:00",
 	fromGitHub: true,
 	sharedWith: ["The portal"],
 	changedAt: "2027-01-04T10:00:00+00:00",
@@ -14,7 +15,6 @@ const answer = {
 	schema: "qorpera.own-instructions/v1",
 	repository: "surfaces/shop",
 	baseSha: "a".repeat(40),
-	seenAt: null,
 	...own,
 };
 

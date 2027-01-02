@@ -78,7 +78,7 @@ export class ThingPage {
 			onNeedFreshPass: (previewId, stalePass) =>
 				this.#surface ? store.remintPreviewPass(this.#surface.id, previewId, stalePass) : Promise.resolve(false),
 		});
-		this.#own = host.ownInstructions && new OwnInstructionsRow(host.ownInstructions, signal);
+		this.#own = host.ownInstructions && new OwnInstructionsRow(host.ownInstructions, signal, "where a file was read");
 		this.#address = new SurfaceAddress({
 			container: this.el,
 			canManage: () => host.managesSites(),
@@ -91,7 +91,16 @@ export class ThingPage {
 			slugChanged: ({ slug: name, url }) => {
 				if (this.#surface) store.noteSiteSlug(this.#surface.id, name, url);
 			},
-			...surfaceAddressBindings({ store, plain: () => true }, () => this.#surface),
+			...surfaceAddressBindings(
+				{
+					store,
+					plain: () => true,
+					...(host.ownInstructions
+						? { ownInstructions: host.ownInstructions, ownInstructionsWhere: "where none was" }
+						: {}),
+				},
+				() => this.#surface,
+			),
 			signal,
 		});
 		signal.addEventListener(

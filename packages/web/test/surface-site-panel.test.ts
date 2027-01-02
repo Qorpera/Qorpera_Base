@@ -1360,11 +1360,13 @@ describe("the website site panel", () => {
 	});
 
 	it("says what agents follow of its own code in the panel of a page on a host of its own, and in the settings of every other", async () => {
+		let files = ["CLAUDE.md"];
 		const host = {
 			read: vi.fn(async (surfaceId: string) => ({
 				surfaceId,
 				rule: "follows" as const,
-				files: ["CLAUDE.md"],
+				files,
+				seenAt: null,
 				fromGitHub: true,
 				sharedWith: [],
 				changedAt: null,
@@ -1389,16 +1391,27 @@ describe("the website site panel", () => {
 		own.view.el.querySelector<HTMLElement>(".surface-site-address")!.click();
 		await own.settle();
 		expect(own.panel().querySelector('[data-key="more-settings"]')).toBeNull();
-		expect(stands()).toEqual([[true, "Agents also follow what stands in CLAUDE.md"]]);
+		expect(stands()).toEqual([[true, "Agents also follow instructions in the code"]]);
 		own.done();
 		own.view.el.remove();
+		files = [];
+		const none = await sitePanel({
+			shown: { ...externalWebsite, sourceKind: "code_repo" },
+			website: websitePreview,
+			ownInstructions: host,
+		});
+		none.view.el.querySelector<HTMLElement>(".surface-site-address")!.click();
+		await none.settle();
+		expect([...document.querySelectorAll<HTMLElement>(".own-instructions")].every((row) => row.hidden)).toBe(true);
+		none.done();
+		none.view.el.remove();
 		const ours = await sitePanel({ shown: { sourceKind: "code_repo" }, ownInstructions: host });
 		ours.view.el.querySelector<HTMLElement>(".surface-site-address")!.click();
 		await ours.settle();
 		expect(stands()).toEqual([]);
 		await ours.press("more-settings");
 		await ours.settle();
-		expect(stands()).toEqual([[false, "Agents also follow what stands in CLAUDE.md"]]);
+		expect(stands()).toEqual([[false, "Agents also follow instructions in the code, where there are any"]]);
 		ours.done();
 	});
 

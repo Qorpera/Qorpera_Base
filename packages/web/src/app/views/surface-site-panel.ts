@@ -322,7 +322,8 @@ export class SurfaceSitePanel {
 
 	constructor(host: SurfaceSitePanelHost) {
 		this.#host = host;
-		this.#own = host.ownInstructions && new OwnInstructionsRow(host.ownInstructions, host.signal);
+		this.#own =
+			host.ownInstructions && new OwnInstructionsRow(host.ownInstructions, host.signal, "where a file was read");
 		this.#picker = new LayerProposalPicker({
 			store: host.store,
 			canWrite: host.canWrite,
