@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- `SurfacesClient.yesPutsItLive`: a yes to exactly what was shown, which puts it live (`qorpera_yes_puts_it_live`).
 - `CloudSurfacesClient.takeBackChange(changeId)` (`surfaces.ts`, migration `20261001525000`): takes exactly one live change out of the code and off the page outside.
 - `CloudSurfacesClient.answerShownWork(sessionId, shown, yes)` (`surfaces.ts`, migration `20261001523600`): a yes or a no to exactly the open changes that were shown, each with its commit; anything else in the session refuses it.
 - `CloudSurfacesClient.answerShownWork(sessionId, shown, yes, why?)` (`surfaces.ts`, migration `20261001523600`): a yes or a no to exactly the open changes that were shown, each with its commit; anything else in the session refuses it. A no can say why.

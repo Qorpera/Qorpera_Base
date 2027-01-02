@@ -86,7 +86,7 @@ export function madeState(made: SessionMade, facts: SessionPageFacts, now: numbe
 			if (facts.ownHost) return t("Sent to the company's own host {time}", { time: whenWords(made.liveAt, now) });
 			return facts.seen
 				? t("Live since {time}", { time: whenWords(made.liveAt, now) })
-				: t("On the page, but the page is not public");
+				: t("Live, for you in the company only");
 	}
 }
 

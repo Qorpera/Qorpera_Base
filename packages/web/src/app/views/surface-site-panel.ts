@@ -26,6 +26,7 @@ import {
 import { conversationTimestampLabel } from "../../ui/conversation-timestamps.ts";
 import { h, icon } from "../../ui/dom.ts";
 import { phrase, t } from "../../ui/preferences.ts";
+import { addressRefusal } from "../address-refusal.ts";
 import { clashLine, leftOutLine, threadClashWords } from "../surface-clashes.ts";
 import { claudeCannotStart } from "../surface-claude.ts";
 import { isExternallyHostedWebsite } from "../surface-kinds.ts";
@@ -41,7 +42,7 @@ import {
 	unpublishedChanges,
 } from "../surfaces-store.ts";
 import { toClipboard } from "./site-shared.ts";
-import { addressRefusal, type SurfaceSiteHosting } from "./surface-address-sheet.ts";
+import type { SurfaceSiteHosting } from "./surface-address-sheet.ts";
 import { LayerProposalPicker } from "./surface-layer-proposals.ts";
 import { publishReviewControls } from "./surface-publish-sheet.ts";
 import { sessionMark } from "./surface-session-drawer.ts";

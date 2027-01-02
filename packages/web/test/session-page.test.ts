@@ -182,7 +182,7 @@ describe("a session in words", () => {
 	it("calls live only what somebody outside can open", () => {
 		const merged = made({ status: "merged", liveAt: back(20), yes: true });
 		expect(madeState(merged, facts(), NOW, true)).toBe("Live since 11:40 AM");
-		expect(madeState(merged, facts({ seen: false }), NOW, true)).toBe("On the page, but the page is not public");
+		expect(madeState(merged, facts({ seen: false }), NOW, true)).toBe("Live, for you in the company only");
 		expect(madeState(merged, facts({ seen: false, ownHost: true }), NOW, true)).toBe(
 			"Sent to the company's own host 11:40 AM",
 		);

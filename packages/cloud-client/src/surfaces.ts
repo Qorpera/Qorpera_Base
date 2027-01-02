@@ -658,6 +658,16 @@ export class CloudSurfacesClient {
 		await this.#rpc("qorpera_take_back_change", { p_change_id: changeId }, signal);
 	}
 
+	async yesPutsItLive(
+		sessionId: string,
+		shown: Readonly<Record<string, string | null>>,
+		signal?: AbortSignal,
+	): Promise<SurfaceSession> {
+		return sessionOf(
+			await this.#rpc("qorpera_yes_puts_it_live", { p_session_id: sessionId, p_shown: shown }, signal),
+		);
+	}
+
 	async answerShownWork(
 		sessionId: string,
 		shown: Readonly<Record<string, string | null>>,

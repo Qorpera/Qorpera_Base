@@ -370,7 +370,7 @@ export class ThreadTalk {
 		}
 	}
 
-	#result(entry: ThreadEntry, { thing, title, says, good, note, act, href }: ResultCard): HTMLElement {
+	#result(entry: ThreadEntry, { thing, title, says, good, note, acts, href }: ResultCard): HTMLElement {
 		return h(
 			"section",
 			{ class: "thread-outcome", "data-seq": String(entry.seq), "aria-label": `${thing}: ${title}` },
@@ -380,7 +380,7 @@ export class ThreadTalk {
 				"div",
 				{ class: "thread-yes-state" },
 				h("b", { class: good ? "is-good" : "", role: "status" }, says),
-				act ? surePress(act, { small: true }) : null,
+				...(acts ?? []).map((act) => surePress(act, { small: true })),
 			),
 			note ? h("p", { class: "thread-yes-note", role: "status" }, note) : null,
 		);

@@ -4285,6 +4285,14 @@ export function mountApplication(
 							? new loaded.AgentThread(controller, threads, id, {
 									live,
 									isOwner: () => controller.store.get().team?.role === "owner",
+									mayOpen: () => ["owner", "admin"].includes(controller.store.get().team?.role ?? ""),
+									openToEverybody: async (siteId) => {
+										await hostingNotingPublic(
+											controller.store,
+											createWebSiteHosting(cloud, controller.profile),
+										).setPublic(siteId, true, controller.signal);
+										await companySessionsOf(controller)?.refresh();
+									},
 									canWrite: () => controller.store.get().team?.capabilities.write === true,
 									gone: left,
 									hasLive,

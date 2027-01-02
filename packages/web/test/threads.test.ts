@@ -181,6 +181,7 @@ function fakeSurfaces(open: Open = shownOnly) {
 	const shown = new Map<string, readonly string[]>();
 	return {
 		answerShownWork: vi.fn(async (_session: string, _shown: object, _yes: boolean, _why?: string) => ({}) as never),
+		yesPutsItLive: vi.fn(async (_session: string, _shown: object) => ({}) as never),
 		publishSurface: vi.fn(async () => ({}) as never),
 		undoSurfaceChange: vi.fn(async () => ({}) as never),
 		takeBackChange: vi.fn(async (_change: string) => undefined),
@@ -248,7 +249,7 @@ async function opened(
 ) {
 	const controller = await company(options.website);
 	if (options.state) {
-		const made = [{ id: SITE.thing.surfaceId, state: options.state }];
+		const made = [{ id: SITE.thing.surfaceId, state: options.state, site: { id: id(640), slug: "website" } }];
 		const before = new CompanySessions(async () => ({ made }) as unknown as CompanySessionsView, controller.signal);
 		attachCompanySessions(controller, before);
 		before.setActive(true);
@@ -269,6 +270,7 @@ async function opened(
 			askFirst: null,
 		}),
 	);
+	const openToEverybody = vi.fn(async (_site: string): Promise<void> => undefined);
 	const answerAgreement = vi.fn(
 		async (_agreement: Agreement, _answer: string, _says?: string): Promise<string | undefined> => undefined,
 	);
@@ -289,6 +291,8 @@ async function opened(
 		correctLetter: vi.fn(async () => undefined),
 		answerAgreement,
 		isOwner: () => options.owner === true,
+		mayOpen: () => options.owner === true,
+		openToEverybody,
 		canWrite: () => options.reader !== true,
 		gone,
 	});
@@ -313,6 +317,7 @@ async function opened(
 		letters,
 		answerLetter,
 		answerAgreement,
+		openToEverybody,
 		refresh,
 		room: threads.room(THREAD),
 	};
@@ -434,7 +439,7 @@ describe("the words of a thread", () => {
 		const event = (says: string) => ({ as: "event", says, good: true });
 		expect(both(website)).toEqual(["Live", event("Went live: Prices")]);
 		expect(both({ ...website, seen: false })).toEqual([
-			"On the page, but the page is not public",
+			"Live, for you in the company only",
 			event("On the page: Prices"),
 		]);
 		expect(both({ ...website, seen: undefined })).toEqual(["On the page", event("On the page: Prices")]);
@@ -1350,7 +1355,7 @@ describe("what needs a person", () => {
 
 	describe("waits for nothing without an end", () => {
 		const acts = () => all(".thread-yes-acts button").map((item) => item.textContent);
-		const hold = () => text(".thread-yes-acts > p");
+		const hold = () => text(".thread-yes-acts > .thread-yes-may");
 		const never = (() => new Promise(() => {})) as never;
 
 		it("says of a version without its change what is wrong, and never that a picture is on its way", async () => {
@@ -1601,7 +1606,7 @@ describe("what needs a person", () => {
 						],
 					})),
 			});
-			const hold = () => text(".thread-yes-acts > p");
+			const hold = () => text(".thread-yes-acts > .thread-yes-may");
 
 			it("starts nothing by being looked at, has no yes, and says which one comes first", async () => {
 				const { surfaces } = await opened(page({ handIns: [SITE] }), stands(["src/a.ts"]));
@@ -2370,9 +2375,12 @@ describe("what needs a person", () => {
 			return says;
 		};
 		expect(await receipt("landing", { state: "live" })).toEqual(["Approved. It goes live now.", true]);
-		expect(await receipt("landing", { state: "closed" })).toEqual(["Approved. It goes on the page now.", true]);
+		expect(await receipt("landing", { state: "closed" })).toEqual([
+			"Approved. It goes live now, for you in the company only.",
+			true,
+		]);
 		expect(await receipt("landed", { state: "live" }, { publishStatus: "failed" })).toEqual([
-			"Approved, but it could not be put on the page",
+			"Approved, but it could not be put live",
 			false,
 		]);
 	});
@@ -2656,11 +2664,13 @@ describe("what needs a person", () => {
 
 	it("asks for what a yes does: on a page nobody can open yet, and on a host of the company's own", async () => {
 		const closed = await opened(page({ handIns: [SITE] }), { state: "closed" });
-		expect(cardButtons()).toContain("Yes, put it on the page");
+		expect(cardButtons()).toContain("Yes, put it live");
+		expect(text(".thread-yes-reach")).toBe("Only you in the company can see the page so far.");
 		closed.view.el.remove();
 		const own = { publishTarget: "github_pr", autoPublish: false, unpublishedChangeCount: 1 } as const;
 		await opened(page({ handIns: [SITE, { ...SITE, handInId: id(91), state: "landed" }] }), { website: own });
-		expect(cardButtons()).toContain("Yes, use it");
+		expect(cardButtons()).toContain("Yes, approve it");
+		expect(text(".thread-yes-reach")).toBe("After that you look it through and send it to the company's own host.");
 		await press("Look it through and send it");
 		expect(location.hash).toBe(surfaceHash(profileA.profileId, "website"));
 	});
@@ -3067,6 +3077,110 @@ describe("the list", () => {
 		expect(old.made.el.querySelector(".session-new")!.textContent).toBe("New session");
 		await vi.advanceTimersByTimeAsync(10 * 60_000);
 		expect(old.client.list).toHaveBeenCalledOnce();
+	});
+
+	describe("a yes that puts a page live", () => {
+		const OURS = { autoPublish: false, yesPutsLive: true } as const;
+		const shown = { [SITE.changeId!]: "a".repeat(40) };
+
+		it("does what its button says: it goes live with the yes, and nothing else does", async () => {
+			const { surfaces } = await opened(page({ handIns: [SITE] }), { website: OURS, state: "live" });
+			expect([text(".thread-yes h3"), text(".thread-yes-reach")]).toEqual([
+				"May this go live?",
+				"The page is public, so everybody sees it at once.",
+			]);
+			await press("Yes, put it live");
+			expect(surfaces.yesPutsItLive.mock.calls).toEqual([[SITE.sessionId, shown]]);
+			expect(surfaces.answerShownWork).not.toHaveBeenCalled();
+		});
+
+		it("says no as ever, and leaves a page that publishes by itself to do so", async () => {
+			const first = await opened(page({ handIns: [SITE] }), { website: OURS });
+			await press("No");
+			await press("Say no to it");
+			expect([
+				first.surfaces.yesPutsItLive.mock.calls.length,
+				first.surfaces.answerShownWork.mock.calls[0]?.[2],
+			]).toEqual([0, false]);
+			first.view.el.remove();
+			const { surfaces } = await opened(page({ handIns: [SITE] }), {
+				website: { autoPublish: true, yesPutsLive: true },
+			});
+			await press("Yes, put it live");
+			expect([surfaces.yesPutsItLive.mock.calls.length, surfaces.answerShownWork.mock.calls[0]?.[2]]).toEqual([
+				0,
+				true,
+			]);
+		});
+
+		it("promises nothing where the database can not do it yet", async () => {
+			const { surfaces } = await opened(page({ handIns: [SITE] }), { website: { autoPublish: false } });
+			expect([text(".thread-yes h3"), text(".thread-yes-reach")]).toEqual([
+				"May this be approved?",
+				"It goes live only when somebody presses “Put it live” after that.",
+			]);
+			await press("Yes, approve it");
+			expect([surfaces.yesPutsItLive.mock.calls.length, surfaces.answerShownWork.mock.calls.length]).toEqual([0, 1]);
+		});
+
+		it("says that it could not be put live, and offers it again", async () => {
+			const { surfaces } = await opened(page({ handIns: [{ ...SITE, state: "landed", mayDecide: false }] }), {
+				website: { ...OURS, publishStatus: "failed", unpublishedChangeCount: 1 },
+			});
+			expect(text(".thread-thing li > span")).toBe("Approved, but it could not be put live");
+			expect(text(".thread-log .thread-outcome, .thread-thing .btn")).toContain("Put it live");
+			await press("Put it live");
+			expect(surfaces.publishSurface).toHaveBeenCalledWith(SITE.thing.surfaceId);
+		});
+
+		it("says that it goes live until it is there", async () => {
+			await opened(page({ handIns: [{ ...SITE, state: "landed", mayDecide: false }] }), { website: OURS });
+			expect(text(".thread-thing li > span")).toBe("Goes live now");
+		});
+
+		describe("that only the company can see", () => {
+			const live = entry(7, { kind: "live", from: PLATFORM, handInId: SITE.handInId, at: back(5) });
+			const lives = page({
+				entries: [live],
+				handIns: [{ ...SITE, state: "live", mayDecide: false, changedAt: back(5) }],
+			});
+			const buttons = () => all(".thread-outcome button").map((item) => item.textContent);
+
+			it("is opened to everybody by a press of its own, asked twice, and only by who may", async () => {
+				const member = await opened(lives, { website: OURS, state: "closed" });
+				expect(text(".thread-outcome b")).toMatch(/^Live since .*, for you in the company only$/);
+				expect(buttons()).not.toContain("Make it public for everybody");
+				member.view.el.remove();
+				const { openToEverybody } = await opened(lives, { website: OURS, state: "closed", owner: true });
+				await press("Make it public for everybody");
+				expect([openToEverybody.mock.calls.length, buttons()[0]]).toEqual([
+					0,
+					"Open it to everybody on the internet?",
+				]);
+				await press("Open it to everybody on the internet?");
+				expect(openToEverybody.mock.calls).toEqual([[id(640)]]);
+			});
+
+			it("offers it no more once it is public", async () => {
+				await opened(lives, { website: OURS, state: "live", owner: true });
+				expect(buttons()).not.toContain("Make it public for everybody");
+			});
+
+			it("says why it could not be opened", async () => {
+				const { openToEverybody } = await opened(lives, { website: OURS, state: "closed", owner: true });
+				openToEverybody.mockRejectedValueOnce(
+					new CloudRpcError("qorpera_set_company_site_public", {
+						message: "PUBLIC_SITES_DISABLED",
+						code: "42501",
+					}),
+				);
+				await press("Make it public for everybody");
+				await press("Open it to everybody on the internet?");
+				expect(document.querySelector(".thread-page")!.textContent).toContain(
+					"Sites cannot go live for everyone yet.",
+				);
+			});
+		});
 	});
 
 	describe("as a person meets it in a real browser", () => {

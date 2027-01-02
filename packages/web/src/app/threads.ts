@@ -21,6 +21,7 @@ const START_KEY = "qorpera.web.thread-start.v1";
 export type ThreadSurfaces = Pick<
 	CloudSurfacesClient,
 	| "answerShownWork"
+	| "yesPutsItLive"
 	| "publishSurface"
 	| "getSurfaceWorkspace"
 	| "setPreviewSelection"
@@ -376,6 +377,7 @@ export class ThreadRoom {
 		yes: boolean,
 		looked?: Looked,
 		no?: { readonly why?: string; readonly mayReturn: readonly string[] },
+		putsLive = false,
 	): Promise<string | undefined> {
 		const { sessionId, changeId } = handIn;
 		if (!sessionId || !changeId) return t("This can not be answered yet.");
@@ -397,6 +399,7 @@ export class ThreadRoom {
 			}
 			const shown = { [changeId]: change.headSha };
 			if (!yes && no?.mayReturn.length) await this.#client.refuse(handIn.handInId, shown, no.mayReturn, no.why);
+			else if (yes && putsLive) await this.#surfaces.yesPutsItLive(sessionId, shown);
 			else await this.#surfaces.answerShownWork(sessionId, shown, yes, no?.why);
 			await this.refresh();
 			this.#changed();

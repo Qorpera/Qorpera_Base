@@ -379,12 +379,12 @@ export class SessionThread implements ThreadSource {
 								? t("Approved, not live yet")
 								: page.seen
 									? t("Approved. It goes live now.")
-									: t("Approved. It goes on the page now.")
+									: t("Approved. It goes live now, for you in the company only.")
 							: page.ownHost
 								? t("Sent to the company's own host {time}", { time })
 								: page.seen
 									? t("Live since {time}", { time })
-									: t("On the page since {time}, but the page is not public", { time });
+									: t("Live since {time}, for you in the company only", { time });
 		return {
 			...rest,
 			...(surface && this.#host.hasLive(surface) && (live || !yes)

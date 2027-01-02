@@ -280,4 +280,20 @@ export const COMPANY_HOME: Record<string, string> = {
 	"It has not begun yet.": "Den er ikke gået i gang endnu.",
 	"written by “{name}”": "skrevet af »{name}«",
 	"written by “{name}”, sent by {sender}": "skrevet af »{name}«, sendt af {sender}",
+	"May this be approved?": "Må det godkendes?",
+	"Yes, approve it": "Ja, godkend det",
+	"After that you look it through and send it to the company's own host.":
+		"Bagefter ser I det igennem og sender det til virksomhedens egen udbyder.",
+	"It goes live only when somebody presses “Put it live” after that.":
+		"Det bliver først live, når nogen trykker på »Sæt live« bagefter.",
+	"Everybody who can open the page sees it at once.": "Alle, der kan åbne siden, ser det med det samme.",
+	"The page is public, so everybody sees it at once.": "Siden er offentlig, så alle ser det med det samme.",
+	"Only you in the company can see the page so far.": "Kun I i virksomheden kan se siden endnu.",
+	"Approved. It goes live now, for you in the company only.": "Godkendt. Det går live nu, kun for jer i virksomheden.",
+	"Approved, but it could not be put live": "Godkendt, men det kunne ikke sættes live",
+	"Live since {time}, for you in the company only": "Live siden {time}, kun for jer i virksomheden",
+	"Live, for you in the company only": "Live, kun for jer i virksomheden",
+	"Make it public for everybody": "Gør den offentlig for alle",
+	"Open it to everybody on the internet?": "Åbn den for alle på internettet?",
+	"It is not public yet. Try again.": "Den er ikke offentlig endnu. Prøv igen.",
 };

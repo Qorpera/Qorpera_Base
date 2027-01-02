@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- A yes to a page that is served here puts it live, and the button says so ("Yes, put it live"). The card says before the press who will see it. Where only the company can see the page, "Make it public for everybody" is a press of its own afterwards (`app/agent-thread.ts`). Where a yes alone can not put it live, the button says "Yes, approve it", and the card what comes after that.
 - What a person stumbled over in a real browser, in companies whose agents have goals:
   - One truth about who is at work (`app/company-now.ts`): an agent's work stands once, and the front page no longer says that the company stands still beside an agent that works or is next in line.
   - Nothing that the platform writes to an agent stands in its conversation (`app/agent-words.ts`). What a member pressed stands as what they did, never as words under their name.
