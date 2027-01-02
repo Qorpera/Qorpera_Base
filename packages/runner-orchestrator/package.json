@@ -59,7 +59,10 @@
 	},
 	"dependencies": {
 		"@qorpera/contracts": "^0.83.0",
-		"@whatwg-node/node-fetch": "0.8.6"
+		"@whatwg-node/node-fetch": "0.8.6",
+		"acorn": "8.19.2",
+		"css-tree": "3.2.1",
+		"parse5": "8.0.1"
 	},
 	"devDependencies": {
 		"vitest": "4.1.11"

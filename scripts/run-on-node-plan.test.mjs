@@ -162,6 +162,9 @@ test("deploy, function and SQL-input paths reach the tests that read them", () =
 	for (const file of ["packages/object-gateway/src/folder-service/server.ts", "packages/object-gateway/src/folder-service/cli.ts"])
 		assert.ok(!names([file]).includes("hosted-db"), file);
 	// The rolling update rehearsal and the packets it runs.
+	for (const file of ["built-file-words", "built-file-code", "built-file-page", "built-file-reader", "by-itself-facts-worker"])
+		assert.ok(names([`packages/runner-orchestrator/src/${file}.ts`]).includes("hosted-db"), file);
+	assert.ok(names(["packages/web/scripts/bundle.mjs"]).includes("hosted-db"));
 	for (const file of ["scripts/test-runtime-roll.mjs", "scripts/runtime-roll.mjs"]) assert.ok(names([file]).includes("hosted-db"), file);
 	// The folder key script and the key it checks against the core's (a contracts change runs every step).
 	for (const file of ["scripts/test-folder-key.mjs", "packages/contracts/src/folder-key.ts"])

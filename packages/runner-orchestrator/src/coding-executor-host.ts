@@ -23,6 +23,7 @@ import {
 } from "@qorpera/contracts";
 import { withAbortScope, withAbortScopes, withTimeoutScope } from "./abort-scope.ts";
 import type { AgentPlug } from "./agent-plug.ts";
+import type { BuiltFactsKeeper } from "./by-itself-facts-worker.ts";
 import { CodingChannelProxy, type CodingImageCodexMismatch } from "./coding-channel-proxy.ts";
 import { CodingChecksRunner } from "./coding-checks-runner.ts";
 import {
@@ -328,6 +329,7 @@ export interface LxdCodingExecutorHostOptions {
 	snapshotBuilder?: CodingSnapshotBuilder;
 	standbyPool?: CodingStandbyPool;
 	setupLifecycle?: CodingSetupLifecycle;
+	builtFacts?: Pick<BuiltFactsKeeper, "take">;
 	nativeEdge?: {
 		readonly routerInternalUrl: string;
 		readonly controlToken: string;
@@ -548,6 +550,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		this.#siteCollector = new CodingSiteCollector({
 			folder: this.#options.folder,
 			...(this.#options.nativeEdge ? { nativeEdge: this.#options.nativeEdge } : {}),
+			...(this.#options.builtFacts ? { builtFacts: this.#options.builtFacts } : {}),
 			...(execInstancePipe ? { execInstancePipe } : {}),
 			active: (claim) => this.#active(claim),
 			runChecks: (claim, input, signal) => this.#checksRunner.runChecks(claim, input, signal),

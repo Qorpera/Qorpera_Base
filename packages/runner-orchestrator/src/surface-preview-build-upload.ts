@@ -32,6 +32,7 @@ import {
 	parseRedirectsFile,
 	putBlobBatchToEdge,
 	putBlobToEdge,
+	type SiteManifestPayload,
 } from "./site-blob-upload.ts";
 import {
 	PREVIEW_BUILD_FAILED,
@@ -59,6 +60,10 @@ export interface CollectAndUploadPreviewBuildOptions {
 	readonly controlToken: string;
 	readonly fetchImpl?: BlobUploadFetch;
 	readonly concurrency?: number;
+	readonly onBuilt?: (built: {
+		readonly manifest: SiteManifestPayload;
+		readonly read: (paths: readonly string[]) => Promise<ReadonlyMap<string, Uint8Array>>;
+	}) => Promise<void>;
 	readonly signal: AbortSignal;
 }
 
@@ -763,6 +768,44 @@ export async function collectAndUploadPreviewBuildToEdge(
 				`The built preview could not be uploaded to the edge router. [code=PREVIEW_EDGE_UPLOAD_FAILED]`,
 			),
 		};
+	}
+
+	if (options.onBuilt) {
+		const readBuilt = async (paths: readonly string[]): Promise<ReadonlyMap<string, Uint8Array>> => {
+			const contents = new Map<string, Uint8Array>();
+			const wanted: { path: string; sha256: string; bytes: number }[] = [];
+			for (const path of paths) {
+				const entry = byPath.get(path);
+				const shared = sharedBlobs.get(path);
+				if (shared) contents.set(path, shared.content);
+				else if (entry) wanted.push({ path, sha256: entry.sha256, bytes: entry.bytes });
+			}
+			if (wanted.length === 0) return contents;
+			const streamed = await options.execPipe(
+				{
+					command: ["/usr/bin/python3", "-I", "-c", NATIVE_PREVIEW_STREAM_PY],
+					environment: { PATH: "/usr/bin:/bin", LC_ALL: "C" },
+					cwd: "/",
+					user: 0,
+					group: 0,
+					stdin: Buffer.from(
+						JSON.stringify({ uid: options.uid, gid: options.gid, outputDir: options.outputDir, files: wanted }),
+						"utf8",
+					),
+					maxStdoutBytes: wanted.reduce((sum, file) => sum + file.bytes + 80, 4096),
+					stderrTailBytes: 8192,
+				},
+				options.signal,
+			);
+			if (streamed.exitCode !== 0) throw new Error("PREVIEW_BUILT_FILES_UNREAD");
+			const byHash = parseStreamedBlobFrames(streamed.stdout, wanted, true);
+			for (const { path, sha256 } of wanted) {
+				const content = byHash.get(sha256);
+				if (content) contents.set(path, content);
+			}
+			return contents;
+		};
+		await options.onBuilt({ manifest, read: readBuilt });
 	}
 
 	return {

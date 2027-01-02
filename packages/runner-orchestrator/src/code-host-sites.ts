@@ -52,7 +52,7 @@ export class CodeSiteTreeInvalid extends CodeHostRefusal {
 const READ_FAILED = "CODE_HOST_SITE_READ_FAILED";
 
 // WHY: git cat-file never re-hashes returned objects, so verify each SHA-1 against its header+bytes to defeat planted loose/packed objects.
-async function readObjects(
+export async function readObjects(
 	run: Run,
 	kind: "tree" | "blob",
 	ids: readonly string[],
