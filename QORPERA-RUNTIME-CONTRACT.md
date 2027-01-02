@@ -737,12 +737,18 @@ The automatic review (2026-09-25 amendment) is unchanged:
   and `QorperaOS/rules/` are read-only.
 
   > **Amended 2027-01-02.** So are `QorperaOS/vision/`, `QorperaOS/skills/` and
-  > the files that tell an agent how to work (`CLAUDE.md`, `AGENTS.md`,
-  > `.mcp.json`, `.claude/`) in every folder that is no app's repository.
-  > Members decide over them. A session puts the whole new text in
-  > its question or its summary, and a member, or an agent a member asks in a
-  > conversation, saves it. Such a file inside an app's repository is the app's
-  > and changes with it. Migration `20261001551000`.
+  > the files that tell an agent how to work: `CLAUDE.md`, `CLAUDE.local.md`,
+  > `AGENTS.md`, `AGENTS.override.md`, `.mcp.json` and `.claude/`. Members
+  > decide over them. A session puts the whole new text in its question or its
+  > summary, and a member, or an agent a member asks in a conversation, saves
+  > it. Inside an app such a file is the app's own and changes with it. An app
+  > is a repository under `code/` (the session's own copy of it), or a folder in
+  > `apps/` or `surfaces/`; `company/desk` is a repository and no app.
+  >
+  > Still written by coding sessions: `QorperaOS/surfaces/<name>/lessons.md`,
+  > which later sessions on that page read; a file that a member's `CLAUDE.md`
+  > imports; and `GEMINI.md` and `.codex/`, which no harness reads from the
+  > company folder today. Migration `20261001551000`.
 
 - Everything else applies at once, and any change can be restored from the
   version history.

@@ -2781,7 +2781,8 @@ writes) and the folder service send them as structured entries. The runtime ship
 *Coding sessions* see `interfaces/` and table definitions read-only (contract 5.6, RUNTIME-INTERFACES.md §7).
 `qorpera_folder_coding_protected` adds `interfaces`, everything under it, and `tables/<name>/table.toml`. The
 callers already check each key of a new folder, a delete and a move, so a coding session never creates, moves or
-deletes a table folder either; it writes `rows.csv` under `[write]` and the rules below.
+deletes a table folder either; it writes `rows.csv` under `[write]` and the rules below. Since `20261001551000` the
+function also holds `vision`, `skills` and the company's instruction files (contract 5.6).
 
 *(1) The parse's shape* (`qorpera_company_state_parse_problems`; §6.1 rule 1). A parse it refuses is
 `structured_invalid` with the state files' `value` problem (the parser's own codes come from the client):
