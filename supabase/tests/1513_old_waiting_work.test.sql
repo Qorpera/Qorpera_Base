@@ -354,7 +354,7 @@ begin
 		for v_name in select p.oid::regprocedure::text from pg_catalog.pg_proc as p where p.pronamespace = 'public'::regnamespace and p.proname in (
 			'qorpera_surface_main_now', 'qorpera_surface_preview_authors', 'qorpera_surface_preview_focus', 'qorpera_surface_preview_stand_in',
 			'qorpera_surface_preview_as_shown', 'qorpera_surface_preview_left_out', 'qorpera_surface_preview_leave_out', 'qorpera_surface_note_clash',
-			'qorpera_surface_hold_unasked_repair', 'qorpera_surface_session_clashes', 'qorpera_surface_preview_part', 'qorpera_surface_preview_needs_stand_in',
+			'qorpera_surface_change_misfits', 'qorpera_surface_hold_unasked_repair', 'qorpera_surface_session_clashes', 'qorpera_surface_preview_part', 'qorpera_surface_preview_needs_stand_in',
 			'qorpera_surface_own_preview_failure', 'qorpera_surface_finish_again', 'qorpera_surface_preview_selected', 'qorpera_surface_preview_kept_frame',
 			'qorpera_surface_note_unpaid_repair', 'qorpera_surface_hold_unpaid_repair') loop
 			perform pg_temp.base_assert(not has_function_privilege(v_role, v_name, 'execute'), v_role || ' calls ' || v_name);
