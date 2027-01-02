@@ -22,6 +22,7 @@ import {
 	discardSurfaceSessionWorktree,
 	ensureSurfaceStarterRepository,
 	inspectChangeRange,
+	pathsNotAsCommitted,
 	rebaseSessionChanges,
 	restoreSurfaceHistoryCommit,
 	verifyStagedSurfaceBranch,
@@ -186,6 +187,37 @@ describe("code-host surfaces multi-change engine", () => {
 		expect(await exists(join(f.code, "main/hero.css"))).toBe(false);
 		expect(await readFile(join(f.code, "main/faq.html"), "utf8")).toBe("<section>Danish FAQ</section>\n");
 	}, 20_000);
+
+	it("names the files whose commit and checkout do not agree", async () => {
+		const f = await keptFixture();
+		const s = await f.startSession();
+		const files = {
+			"same.txt": "one\n",
+			"theirs.txt": "mine\n",
+			"gone.txt": "mine\n",
+			"dir/a b.txt": "mine\n",
+			"*.txt": "mine\n",
+		};
+		await s.commit({ ...files, "removed.txt": "theirs\n" }, "Mine");
+		await f.git(s.worktree, "rm", "-q", "removed.txt");
+		await f.git(s.worktree, "commit", "-q", "-m", "Without it");
+		const headSha = await f.git(s.worktree, "rev-parse", "HEAD");
+		for (const path of ["theirs.txt", "dir/a b.txt", "removed.txt"])
+			await writeFile(join(s.worktree, path), "theirs\n");
+		await rm(join(s.worktree, "gone.txt"));
+		const asked = (paths: string[]) =>
+			pathsNotAsCommitted(f.job, { repository: f.repository, workerId: s.workerId, headSha, paths });
+		expect(await asked(["same.txt", "theirs.txt", "gone.txt", "dir/a b.txt", "removed.txt", "never.txt"])).toEqual([
+			"theirs.txt",
+			"gone.txt",
+			"dir/a b.txt",
+			"removed.txt",
+		]);
+		expect(await asked(["*.txt"])).toEqual([]);
+		await f.git(s.worktree, "checkout", "-q", "HEAD", "--", "theirs.txt");
+		expect(await asked(["theirs.txt"])).toEqual([]);
+		await expect(asked([])).rejects.toThrow("INVALID_CODE_HOST_JOB");
+	});
 
 	it("rebases clean peer sessions and reports exact conflict paths on overlapping peer sessions", async () => {
 		const f = await keptFixture();

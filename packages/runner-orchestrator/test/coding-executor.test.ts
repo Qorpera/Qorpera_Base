@@ -39,6 +39,7 @@ import {
 	withinBytes,
 } from "../src/coding-executor.ts";
 import { CODING_VM_STOP_BUDGET_MS, codingHostId } from "../src/coding-executor-host.ts";
+import { CodingFilesUnsaved } from "../src/coding-unsaved-files.ts";
 import { watchAbortSignalAny } from "./helpers/abort-any.ts";
 
 // The executor's pauses (heartbeat, poll, busy retry) follow the fake clock too.
@@ -434,6 +435,31 @@ describe("the coding executor over a session turn", () => {
 			expect(w.host.endTurn).toHaveBeenCalledTimes(1);
 			expect(w.host.detachSession).not.toHaveBeenCalled();
 		}
+	});
+
+	it("a hand-in with a file that changed since it was read fails the turn once, with the words the session goes on from", async () => {
+		const w = world();
+		const unread = new CodingFilesUnsaved(headSha, {
+			committed: ["code/surfaces/shop/worktrees/one/a.txt"],
+			lost: [],
+		});
+		vi.mocked(w.host.publish).mockRejectedValueOnce(unread);
+		const finish = {
+			schema: "qorpera.coding-submission/v1",
+			workerId: w.world.claim.workerId,
+			sequence: 1,
+			kind: "finish",
+			state: "submitted",
+			summary: "Done",
+			headSha,
+			operationKey: "done",
+		};
+		const control = withHook(w.control, endTurnOnPoll(w.world, "completed", finish));
+		const executor = new CloudCodingExecutor({ control, host: w.host, owner: "exec-test", turnPollMs: 1 });
+		expect(await executor.runOnce(new AbortController().signal)).toBe("failed");
+		const completion = w.world.calls.find((c) => c.method === "qorpera_complete_coding_turn")!.args;
+		expect([completion.p_outcome, completion.p_summary]).toEqual(["failed", unread.summary]);
+		expect(w.host.detachSession).not.toHaveBeenCalled();
 	});
 
 	it("a commit landed in a repository kept in Qorpera completes the turn with where it landed, and no pull request", async () => {
@@ -3102,6 +3128,19 @@ describe("the coding executor over a thread's round", () => {
 			staged,
 		]);
 		expect(r.reported.map(([stage]) => stage)).toEqual(["publish", "publish"]);
+	});
+
+	it("gives a hand-in back with the files the thread has to read again", async () => {
+		const r = round({ after: [handIn()] });
+		const unread = new CodingFilesUnsaved(headSha, {
+			committed: ["code/surfaces/shop/worktrees/one/a.txt"],
+			lost: [],
+		});
+		r.check.mockRejectedValueOnce(unread);
+		expect(await r.run()).toBe("completed");
+		expect(r.calls("qorpera_thread_hand_in_checked").map((args) => args.p_checked)).toEqual([
+			{ outcome: "refused", says: unread.summary },
+		]);
 	});
 
 	it("refuses all when the folder refused to save, and looks at none", async () => {

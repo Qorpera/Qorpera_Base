@@ -36,6 +36,7 @@ import { codingCommandExecution } from "../../../packages/runner-orchestrator/sr
 import { CODING_FOLDER_CONTROL_SOCKET, CodingFolderControl } from "../../../packages/runner-orchestrator/src/coding-folder-control.ts";
 import { CodingFolderSecretKey } from "../../../packages/runner-orchestrator/src/coding-folder-secrets.ts";
 import { CodingFolderViews } from "../../../packages/runner-orchestrator/src/coding-folder-views.ts";
+import { CodingUnsavedFiles } from "../../../packages/runner-orchestrator/src/coding-unsaved-files.ts";
 import { createCodingNasStorage } from "../../../packages/runner-orchestrator/src/coding-storage.ts";
 import { LxdUnixClient } from "../../../packages/runner-orchestrator/src/lxd-client.ts";
 import { HttpCloudCodingCommandService } from "../../../packages/runtime/src/cloud-coding-command-http.ts";
@@ -306,8 +307,15 @@ async function main(): Promise<void> {
 		const records = { root: posix.join(journalRoot, "folder-views"), assert: (signal: AbortSignal) => storage.assertControl(signal) };
 		// Each boundary's answer goes to the log, so a CODING_FOLDER_BOUNDARY_HELD shows which view held and why: whole
 		// from the witness socket, and as the host reads it. The views ask theirs (a session's final boundary) the same way.
-		const witnessed = new CodingFolderControl({ path: await boundaryWitness(config.folder.controlSocket ?? CODING_FOLDER_CONTROL_SOCKET), secrets });
-		const boundaries: Pick<CodingFolderControl, "boundary" | "restarted" | "secrets"> = {
+		const unsaved = new CodingUnsavedFiles({ root: posix.join(journalRoot, "folder-unsaved"), assert: (signal) => storage.assertControl(signal), report: logCodeRecord });
+		await unsaved.load(AbortSignal.timeout(10_000)).catch(() => undefined);
+		const witnessed: CodingFolderControl = new CodingFolderControl({ path: await boundaryWitness(config.folder.controlSocket ?? CODING_FOLDER_CONTROL_SOCKET), secrets,
+			onPaths: (viewId, paths) => {
+				const workerId = views.workerOf(viewId);
+				if (workerId) unsaved.note(workerId, paths);
+			} });
+		const boundaries: Pick<CodingFolderControl, "boundary" | "releaseReads" | "restarted" | "secrets"> = {
+			releaseReads: (machine, signal) => witnessed.releaseReads(machine, signal),
 			restarted: (machine, signal) => witnessed.restarted(machine, signal),
 			secrets: (machine, signal) => witnessed.secrets(machine, signal),
 			async boundary(machine, final, signal) {
@@ -321,8 +329,9 @@ async function main(): Promise<void> {
 				}
 			},
 		};
+		const views = new CodingFolderViews({ control, folder: boundaries, client: lxd, agent, program, records });
 		folder = {
-			views: new CodingFolderViews({ control, folder: boundaries, client: lxd, agent, program, records }), control: boundaries, client: lxd,
+			views, control: boundaries, client: lxd, unsaved,
 			report: logCodeRecord,
 			...(codeHostJobs ? { repositories: new CodeHostRepositories(codeHostJobs, { report: logCodeRecord }) } : {}),
 			onMount: (mount) => console.log(JSON.stringify({ event: "coding-folder-mount", ...mount })),

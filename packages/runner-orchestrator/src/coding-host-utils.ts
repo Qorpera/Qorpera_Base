@@ -12,6 +12,7 @@ import type { CodingFolderControl } from "./coding-folder-control.ts";
 import type { CodingFolderRepositories, GitCodingSessionClaim } from "./coding-folder-repositories.ts";
 import type { CodingFolderViewEnd, CodingFolderViews } from "./coding-folder-views.ts";
 import type { LxdCodingMachineBinding } from "./coding-machine.ts";
+import type { CodingUnsavedFiles } from "./coding-unsaved-files.ts";
 import type { LxdInstanceExecStreamClient } from "./lxd-client.ts";
 
 export const CODING_LOAD_MAX_CPU_MILLIS = 999_999_999;
@@ -87,6 +88,7 @@ export interface CodingHostFolderOptions {
 		Partial<Pick<CodingFolderControl, "releaseReads">>;
 	client: LxdInstanceExecStreamClient;
 	repositories?: CodingFolderRepositories;
+	unsaved?: CodingUnsavedFiles;
 	onMount?(mount: {
 		workerId: string;
 		machineId: string;

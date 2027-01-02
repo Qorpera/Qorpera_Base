@@ -1237,6 +1237,38 @@ export interface VerifyStagedSurfaceBranchResult {
 	readonly restored: readonly string[];
 }
 
+export async function pathsNotAsCommitted(
+	job: CodeHostJob,
+	input: {
+		readonly repository: CloudCodingRepository;
+		readonly workerId: string;
+		readonly headSha: string;
+		readonly paths: readonly string[];
+	},
+): Promise<readonly string[]> {
+	if (!isUuid(input.workerId) || input.paths.length === 0) throw new Error("INVALID_CODE_HOST_JOB");
+	const headSha = assertSha(input.headSha);
+	return await withJob(job, input.repository, async (run) => {
+		await prepareKeptArea(run);
+		const names = async (args: readonly string[]) => {
+			const found = await run.gitOk(
+				`${run.repo}/worktrees/${input.workerId}`,
+				[`--work-tree=${run.code}/worktrees/${input.workerId}`, ...args, "--", ...input.paths],
+				"CODE_HOST_INSPECT_FAILED",
+				{ cwd: `${run.code}/worktrees/${input.workerId}` },
+			);
+			return found.toString("utf8").split("\0");
+		};
+		const how = ["--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"];
+		// WHY: a file the session removed is in neither its index nor its commit, so a comparison with the commit does not name it.
+		const differing = new Set([
+			...(await names(["diff", ...how, "-z", headSha])),
+			...(await names(["ls-files", "--others", "-z"])),
+		]);
+		return input.paths.filter((path) => differing.has(path));
+	});
+}
+
 export async function verifyStagedSurfaceBranch(
 	job: CodeHostJob,
 	input: VerifyStagedSurfaceBranchInput,

@@ -1,0 +1,261 @@
+import { randomUUID } from "node:crypto";
+import { chmod, mkdir, open, rename } from "node:fs/promises";
+import { posix } from "node:path";
+import { isUuid } from "@qorpera/contracts";
+import { withTimeoutScope } from "./abort-scope.ts";
+import { code, readRecord, syncDirectory } from "./lxd-office-journal-files.ts";
+
+// WHY: a boundary names a file it did not save once, to whoever asked for it, also where nobody waits for the answer. So the
+// folder control's client writes it down here, and the session hears it with its next command, or when it hands its work in.
+const SCHEMA = "qorpera.coding-unsaved-files/v1";
+const FILE = "unsaved.json";
+const STORE_MS = 5000;
+const STORE_BYTES = 4 * 1024 * 1024;
+const MAX_SESSIONS = 1000;
+const MAX_FILES = 200;
+const KEPT_MS = 30 * 24 * 60 * 60_000;
+const NAMED = 5;
+const NAMED_BYTES = 1200;
+const GIT_OWN = /^code\/[^/]+\/[^/]+\/repo\.git(?:\/|$)/;
+
+export interface CodingFolderReportPaths {
+	readonly conflicts: readonly string[];
+	readonly saved: readonly string[];
+}
+
+export interface CodingUnsavedFile {
+	readonly path: string;
+	readonly told: boolean;
+	readonly sentBack: boolean;
+}
+
+export interface CodingUnsavedWords {
+	readonly text: string;
+	said(): void;
+}
+
+export interface CodingUnsavedFilesOptions {
+	readonly root: string;
+	readonly assert?: (signal: AbortSignal) => Promise<void>;
+	readonly report?: (event: Record<string, unknown>) => void;
+	readonly now?: () => number;
+}
+
+// WHY: git's own files in a repository's storage are the platform's to keep right, nothing a session can read again.
+export function codingFileOfASession(path: string): boolean {
+	return !GIT_OWN.test(path);
+}
+
+function named(paths: readonly string[]): string {
+	const shown: string[] = [];
+	for (const path of paths.slice(0, NAMED)) {
+		const name = JSON.stringify(`/company/${path}`);
+		if (shown.length && Buffer.byteLength([...shown, name].join(", ")) > NAMED_BYTES) break;
+		shown.push(name);
+	}
+	return paths.length > shown.length
+		? `${shown.join(", ")} and ${paths.length - shown.length} more`
+		: shown.join(", ");
+}
+
+function commandWords(paths: readonly string[]): string {
+	const one = paths.length === 1;
+	return [
+		`Qorpera: ${one ? "a file" : `${paths.length} files`} you wrote ${one ? "was" : "were"} not saved: ${named(paths)}.`,
+		`${one ? "It had" : "They had"} been changed since you last read ${one ? "it" : "them"}, by another session, a person or a change that landed, and the folder keeps that text.`,
+		`If you have committed ${one ? "the file" : "them"}, your text is in your commit.`,
+		`Read ${one ? "the file" : "each file"} again, put both texts together, save and commit.`,
+		"Until then, do not commit everything that lies in the checkout: that would take your own change back.\n",
+	].join(" ");
+}
+
+export class CodingFilesUnsaved extends Error {
+	readonly summary: string;
+	constructor(headSha: string, files: { readonly committed: readonly string[]; readonly lost: readonly string[] }) {
+		super("CODING_FILES_UNSAVED");
+		this.name = "CodingFilesUnsaved";
+		const { committed, lost } = files;
+		const said = ["Not handed in yet: somebody else has changed files in it since you last read them."];
+		if (committed.length)
+			said.push(
+				`Your text of ${named(committed)} is in your commit ${headSha.slice(0, 12)} and would replace theirs; the checkout has theirs.`,
+			);
+		if (lost.length)
+			said.push(
+				`Your text of ${named(lost)} was not saved, and it is not in your commit either; the checkout has theirs.`,
+			);
+		// WHY: no [code=...] here. The database takes a failed turn's words with one for a fault of ours and replaces them.
+		said.push(
+			"Read each file in the checkout again, put both texts together, commit, and hand the work in again. For these files it comes back only this once.",
+		);
+		this.summary = said.join(" ");
+	}
+}
+
+interface Session {
+	at: number;
+	readonly files: Map<string, { told: boolean; sentBack: boolean }>;
+}
+
+export class CodingUnsavedFiles {
+	readonly #root: string;
+	readonly #assert: (signal: AbortSignal) => Promise<void>;
+	readonly #report: (event: Record<string, unknown>) => void;
+	readonly #now: () => number;
+	readonly #sessions = new Map<string, Session>();
+	#writing: Promise<void> | undefined;
+	#changed = false;
+	constructor(options: CodingUnsavedFilesOptions) {
+		const { root } = options;
+		if (!posix.isAbsolute(root) || posix.normalize(root) !== root || root.endsWith("/"))
+			throw new Error("Invalid coding unsaved files folder");
+		this.#root = root;
+		this.#assert = options.assert ?? (async () => undefined);
+		this.#report = options.report ?? (() => undefined);
+		this.#now = options.now ?? Date.now;
+	}
+
+	// WHY: without what an earlier executor wrote down a session may not hear of a file. That is said, and work goes on.
+	async load(signal: AbortSignal): Promise<void> {
+		try {
+			await withTimeoutScope(signal, STORE_MS, async (checked) => {
+				await this.#assert(checked);
+				const { value } = await readRecord(posix.join(this.#root, FILE), STORE_BYTES);
+				const kept = value as { schema?: unknown; sessions?: unknown };
+				if (kept?.schema !== SCHEMA || !Array.isArray(kept.sessions))
+					throw new Error("CODING_UNSAVED_FILES_INVALID");
+				for (const each of kept.sessions as { workerId?: unknown; at?: unknown; files?: unknown }[]) {
+					if (!isUuid(each?.workerId) || !Number.isSafeInteger(each.at) || !Array.isArray(each.files))
+						throw new Error("CODING_UNSAVED_FILES_INVALID");
+					if ((each.at as number) < this.#now() - KEPT_MS || this.#sessions.has(each.workerId)) continue;
+					const files = new Map<string, { told: boolean; sentBack: boolean }>();
+					for (const file of each.files as { path?: unknown; told?: unknown; sentBack?: unknown }[])
+						if (typeof file?.path === "string")
+							files.set(file.path, { told: file.told === true, sentBack: file.sentBack === true });
+					if (files.size) this.#sessions.set(each.workerId, { at: each.at as number, files });
+				}
+			});
+		} catch (error) {
+			signal.throwIfAborted();
+			if (!code(error, "ENOENT")) this.#failed("load", error);
+		}
+	}
+
+	note(workerId: string, paths: CodingFolderReportPaths): void {
+		const conflicts = paths.conflicts.filter(codingFileOfASession);
+		const session = this.#sessions.get(workerId);
+		if (!session && conflicts.length === 0) return;
+		const files = session?.files ?? new Map<string, { told: boolean; sentBack: boolean }>();
+		let changed = false;
+		for (const path of paths.saved) changed = files.delete(path) || changed;
+		for (const path of conflicts) {
+			if (files.size >= MAX_FILES && !files.has(path)) break;
+			files.set(path, { told: false, sentBack: false });
+			changed = true;
+		}
+		if (!changed) return;
+		this.#sessions.delete(workerId);
+		if (files.size) this.#sessions.set(workerId, { at: this.#now(), files });
+		while (this.#sessions.size > MAX_SESSIONS) this.#sessions.delete(this.#sessions.keys().next().value as string);
+		this.#write();
+	}
+
+	of(workerId: string): readonly CodingUnsavedFile[] {
+		return [...(this.#sessions.get(workerId)?.files ?? [])].map(([path, { told, sentBack }]) => ({
+			path,
+			told,
+			sentBack,
+		}));
+	}
+
+	words(workerId: string): CodingUnsavedWords | undefined {
+		const paths = this.of(workerId)
+			.filter((file) => !file.told)
+			.map((file) => file.path);
+		if (paths.length === 0) return undefined;
+		return {
+			text: commandWords(paths),
+			said: () => this.#mark(workerId, paths, (file) => ({ ...file, told: true })),
+		};
+	}
+
+	sentBack(workerId: string, paths: readonly string[]): void {
+		this.#mark(workerId, paths, () => ({ told: true, sentBack: true }));
+	}
+
+	settled(workerId: string, paths: readonly string[]): void {
+		this.#mark(workerId, paths, () => undefined);
+	}
+
+	async written(): Promise<void> {
+		while (this.#writing) await this.#writing;
+	}
+
+	#mark(
+		workerId: string,
+		paths: readonly string[],
+		next: (file: { told: boolean; sentBack: boolean }) => { told: boolean; sentBack: boolean } | undefined,
+	): void {
+		const session = this.#sessions.get(workerId);
+		if (!session || paths.length === 0) return;
+		for (const path of paths) {
+			const file = session.files.get(path);
+			if (!file) continue;
+			const marked = next(file);
+			if (marked) session.files.set(path, marked);
+			else session.files.delete(path);
+		}
+		if (session.files.size === 0) this.#sessions.delete(workerId);
+		this.#write();
+	}
+
+	#write(): void {
+		this.#changed = true;
+		this.#writing ??= (async () => {
+			while (this.#changed) {
+				this.#changed = false;
+				await withTimeoutScope(undefined, STORE_MS, (checked) => this.#store(checked)).catch((error: unknown) =>
+					this.#failed("store", error),
+				);
+			}
+		})().finally(() => {
+			this.#writing = undefined;
+		});
+	}
+
+	async #store(checked: AbortSignal): Promise<void> {
+		for (const [workerId, { at }] of this.#sessions) if (at < this.#now() - KEPT_MS) this.#sessions.delete(workerId);
+		const sessions = [...this.#sessions].map(([workerId, { at, files }]) => ({
+			workerId,
+			at,
+			files: [...files].map(([path, marks]) => ({ path, ...marks })),
+		}));
+		const bytes = Buffer.from(JSON.stringify({ schema: SCHEMA, sessions }));
+		if (bytes.length > STORE_BYTES) throw new Error("CODING_UNSAVED_FILES_TOO_MANY");
+		await this.#assert(checked);
+		await mkdir(this.#root, { mode: 0o700 }).catch((error: unknown) => {
+			if (!code(error, "EEXIST")) throw error;
+		});
+		await chmod(this.#root, 0o700);
+		const temporary = posix.join(this.#root, `.write-${randomUUID()}`);
+		const file = await open(temporary, "wx", 0o600);
+		try {
+			await file.writeFile(bytes);
+			await file.sync();
+		} finally {
+			await file.close();
+		}
+		checked.throwIfAborted();
+		await rename(temporary, posix.join(this.#root, FILE));
+		await syncDirectory(this.#root);
+	}
+
+	#failed(step: "load" | "store", error: unknown): void {
+		this.#report({
+			event: "coding-unsaved-files",
+			step,
+			state: "failed",
+			code: error instanceof Error && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.message) ? error.message : "UNAVAILABLE",
+		});
+	}
+}

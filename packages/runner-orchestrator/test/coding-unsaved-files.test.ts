@@ -1,0 +1,227 @@
+import { randomUUID } from "node:crypto";
+import { mkdtemp, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { withUnsavedWords } from "../src/coding-channel-proxy.ts";
+import { type CodingFolderBoundary, codingFolderOnlyConflicts } from "../src/coding-folder-control.ts";
+import { CodingFilesUnsaved, CodingUnsavedFiles } from "../src/coding-unsaved-files.ts";
+
+const made: string[] = [];
+const books: CodingUnsavedFiles[] = [];
+afterEach(async () => {
+	await Promise.all(books.splice(0).map((files) => files.written()));
+	await Promise.all(made.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+});
+const signal = () => AbortSignal.timeout(10_000);
+const WORKER = "3f0c6c1e-6b1c-4b52-9f56-2d6a3c8c1a01";
+const OTHER = "3f0c6c1e-6b1c-4b52-9f56-2d6a3c8c1a02";
+const A = `code/surfaces/shop/worktrees/${WORKER}/a.txt`;
+const B = `code/surfaces/shop/worktrees/${WORKER}/b.txt`;
+
+async function book(options: { root?: string; now?: () => number } = {}) {
+	const root = options.root ?? join(await realpath(await mkdtemp(join(tmpdir(), "unsaved-"))), "folder-unsaved");
+	if (!options.root) made.push(join(root, ".."));
+	const reports: Record<string, unknown>[] = [];
+	const files = new CodingUnsavedFiles({ root, report: (event) => reports.push(event), ...options });
+	books.push(files);
+	return { root, files, reports };
+}
+const note = (files: CodingUnsavedFiles, conflicts: string[], saved: string[] = [], worker = WORKER) =>
+	files.note(worker, { conflicts, saved });
+
+describe("files the company folder did not take from a session", () => {
+	it("says each once, by its path in the company folder, and that it is not lost to a commit", async () => {
+		const { files } = await book();
+		expect(files.words(WORKER)).toBeUndefined();
+		note(files, [A]);
+		const words = files.words(WORKER);
+		expect(words?.text).toBe(
+			`Qorpera: a file you wrote was not saved: "/company/${A}". It had been changed since you last read it, by another session, a person or a change that landed, and the folder keeps that text. If you have committed the file, your text is in your commit. Read the file again, put both texts together, save and commit. Until then, do not commit everything that lies in the checkout: that would take your own change back.\n`,
+		);
+		expect(files.words(WORKER)?.text).toBe(words?.text);
+		expect(files.words(OTHER)).toBeUndefined();
+		words?.said();
+		expect(files.words(WORKER)).toBeUndefined();
+		expect(files.of(WORKER)).toEqual([{ path: A, told: true, sentBack: false }]);
+		note(files, [B]);
+		expect(files.words(WORKER)?.text).toContain(`not saved: "/company/${B}".`);
+	});
+
+	it("names five files and counts the rest", async () => {
+		const { files } = await book();
+		note(
+			files,
+			Array.from({ length: 7 }, (_, n) => `${A}${n}`),
+		);
+		const text = files.words(WORKER)?.text ?? "";
+		expect(text).toContain(`7 files you wrote were not saved: "/company/${A}0", `);
+		expect(text).toContain(`"/company/${A}4" and 2 more. They had`);
+		expect(text).not.toContain(`${A}5`);
+	});
+
+	it("forgets a file once it was saved, and begins anew when it is refused again", async () => {
+		const { files } = await book();
+		note(files, [A, B]);
+		note(files, [], [A]);
+		expect(files.of(WORKER).map((file) => file.path)).toEqual([B]);
+		files.sentBack(WORKER, [B]);
+		expect(files.of(WORKER)).toEqual([{ path: B, told: true, sentBack: true }]);
+		note(files, [B]);
+		expect(files.of(WORKER)).toEqual([{ path: B, told: false, sentBack: false }]);
+		files.settled(WORKER, [B]);
+		expect(files.of(WORKER)).toEqual([]);
+	});
+
+	it("leaves out git's own files, and keeps no more than two hundred of one session", async () => {
+		const { files } = await book();
+		note(files, [`code/surfaces/shop/repo.git/worktrees/${WORKER}/logs/HEAD`, "code/surfaces/shop/repo.git"]);
+		expect(files.of(WORKER)).toEqual([]);
+		note(
+			files,
+			Array.from({ length: 250 }, (_, n) => `docs/${n}.md`),
+		);
+		expect(files.of(WORKER)).toHaveLength(200);
+	});
+
+	it("is read back by the next executor, with what was said, and not after thirty days", async () => {
+		const first = await book({ now: () => 1_000 });
+		note(first.files, [A, B]);
+		first.files.words(WORKER)?.said();
+		note(first.files, [A], [], OTHER);
+		first.files.sentBack(OTHER, [A]);
+		await first.files.written();
+		expect((await stat(first.root)).mode & 0o777).toBe(0o700);
+		expect(await readdir(first.root)).toEqual(["unsaved.json"]);
+
+		const second = await book({ root: first.root, now: () => 1_000 + 29 * 86_400_000 });
+		await second.files.load(signal());
+		expect(second.files.of(WORKER)).toEqual([
+			{ path: A, told: true, sentBack: false },
+			{ path: B, told: true, sentBack: false },
+		]);
+		expect(second.files.of(OTHER)).toEqual([{ path: A, told: true, sentBack: true }]);
+		const third = await book({ root: first.root, now: () => 2_000 + 30 * 86_400_000 });
+		await third.files.load(signal());
+		expect(third.files.of(WORKER)).toEqual([]);
+		expect([first.reports, second.reports, third.reports]).toEqual([[], [], []]);
+	});
+
+	it("drops a session nobody has heard of for thirty days while the executor runs on", async () => {
+		let now = 1_000;
+		const { files } = await book({ now: () => now });
+		note(files, [A], [], OTHER);
+		await files.written();
+		now += 31 * 86_400_000;
+		note(files, [B]);
+		await files.written();
+		expect([files.of(OTHER).length, files.of(WORKER).length]).toEqual([0, 1]);
+	});
+
+	it("goes on in memory when it cannot be kept or read, and says so without a path", async () => {
+		const fresh = await book();
+		await fresh.files.load(signal());
+		expect(fresh.reports).toEqual([]);
+		note(fresh.files, [A]);
+		await fresh.files.written();
+		await writeFile(join(fresh.root, "unsaved.json"), "{", { mode: 0o600 });
+		const broken = await book({ root: fresh.root });
+		await broken.files.load(signal());
+		const away = await book({ root: "/proc/nowhere/folder-unsaved" });
+		note(away.files, [A]);
+		await away.files.written();
+		expect(away.files.words(WORKER)?.text).toContain(A);
+		expect([...broken.reports, ...away.reports]).toEqual([
+			{ event: "coding-unsaved-files", step: "load", state: "failed", code: "UNAVAILABLE" },
+			{ event: "coding-unsaved-files", step: "store", state: "failed", code: "UNAVAILABLE" },
+		]);
+	});
+
+	it("tells work that comes back which text stands where", () => {
+		const head = "a".repeat(40);
+		const both = new CodingFilesUnsaved(head, { committed: [A], lost: [B] }).summary;
+		expect(both).toContain("Not handed in yet: somebody else has changed files in it since you last read them.");
+		expect(both).toContain(`Your text of "/company/${A}" is in your commit aaaaaaaaaaaa and would replace theirs`);
+		expect(both).toContain(`Your text of "/company/${B}" was not saved, and it is not in your commit either`);
+		expect(both).toContain("put both texts together, commit, and hand the work in again");
+		expect(new CodingFilesUnsaved(head, { committed: [A], lost: [] }).summary).not.toContain("either");
+		expect(both).not.toContain("[code=");
+	});
+
+	it("keeps room for what to do next, however long the paths are", () => {
+		const long = Array.from({ length: 5 }, (_, n) => `code/surfaces/shop/worktrees/${WORKER}/${n}${"x".repeat(700)}`);
+		const { summary } = new CodingFilesUnsaved("a".repeat(40), { committed: long, lost: long });
+		expect(Buffer.byteLength(summary)).toBeLessThan(3000);
+		expect(summary).toContain("and 4 more");
+		expect(summary).toContain("hand the work in again");
+	});
+});
+
+describe("the words in a command's output", () => {
+	const event = (method: string, processId: string, extra: Record<string, unknown> = {}) =>
+		JSON.stringify({ method, params: { processId, ...extra } });
+	async function shown(lines: string[], files: CodingUnsavedFiles) {
+		async function* given() {
+			yield* lines;
+		}
+		const out: string[] = [];
+		for await (const line of withUnsavedWords(given(), () => files.words(WORKER))) out.push(line);
+		return out;
+	}
+
+	it("come right before a command ends, once, and with no output of one that runs on", async () => {
+		const { files } = await book();
+		note(files, [A]);
+		const lines = [
+			event("process/output", "server", { stream: "stdout", chunk: "aGk=" }),
+			event("process/exited", "one", { exitCode: 0 }),
+			event("process/closed", "one"),
+			event("process/exited", "two", { exitCode: 0 }),
+		];
+		const out = await shown(lines, files);
+		expect(out.filter((line) => !lines.includes(line))).toHaveLength(1);
+		const { method, params } = JSON.parse(out[1] ?? "");
+		expect([method, params.processId, params.stream]).toEqual(["process/output", "one", "stderr"]);
+		expect(Buffer.from(params.chunk, "base64").toString()).toContain(`"/company/${A}"`);
+		expect(out.filter((_, at) => at !== 1)).toEqual(lines);
+		expect(files.of(WORKER)).toEqual([{ path: A, told: true, sentBack: false }]);
+	});
+
+	it("wait for a line that is a command's end, whatever a command prints", async () => {
+		const { files } = await book();
+		note(files, [A]);
+		const lines = [
+			'{"note":"process/exited"}',
+			'not json "process/exited"',
+			event("process/output", "process/exited", { stream: "stdout", chunk: "aGk=" }),
+			event("process/exited", "one").replace('"one"', "7"),
+		];
+		expect(await shown(lines, files)).toEqual(lines);
+		expect(files.words(WORKER)).toBeDefined();
+	});
+});
+
+describe("a boundary that left only such files", () => {
+	const viewId = randomUUID();
+	const of = (view: Record<string, unknown>, reads = "released") =>
+		({
+			machine: randomUUID(),
+			reads,
+			views: [
+				{ viewId: randomUUID(), unsaved: 4 },
+				{ viewId, ...view },
+			],
+		}) as CodingFolderBoundary;
+	it.each([
+		[of({ unsaved: 2, conflicts: 2 }), true],
+		[of({ unsaved: 2, conflicts: 1 }), false],
+		[of({ unsaved: 1 }), false],
+		[of({ unsaved: 0 }), false],
+		[of({ unsaved: 1, conflicts: 1, refused: "stopped" }), false],
+		[of({ error: "BUSY" }), false],
+		[of({ unsaved: 1, conflicts: 1 }, "unproven"), false],
+	])("%#", (boundary, only) => {
+		expect(codingFolderOnlyConflicts(boundary, viewId)).toBe(only);
+		expect(codingFolderOnlyConflicts(boundary, undefined)).toBe(false);
+	});
+});

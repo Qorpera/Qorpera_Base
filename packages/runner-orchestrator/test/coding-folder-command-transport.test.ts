@@ -1514,6 +1514,41 @@ describe("LxdCodingFolderCommandTransport", { timeout: 30_000 }, () => {
 		);
 	});
 
+	it("says with a command's end which files were not saved, masked like its output, and not before", async () => {
+		const at = await fixture({ secrets: maskedSecrets() });
+		const said = vi.fn();
+		const unsaved = vi.fn(() => ({ text: `Qorpera: ${SECRET} was not saved.\n`, said }));
+		const input = at.input();
+		at.guest.print(input.commandId, "working\n");
+		expect(await at.another({ unsaved }).start(at.scope, input, signal)).toMatchObject({
+			state: "running",
+			output: "working\n",
+		});
+		expect(unsaved).not.toHaveBeenCalled();
+		at.guest.end(input.commandId, "exited", { code: 0, signal: null });
+		const read = () => at.another({ unsaved }).read(at.scope, { commandId: input.commandId }, signal);
+		const ended = await read();
+		expect(ended).toMatchObject({ state: "succeeded", exitCode: 0 });
+		expect(ended.output).toMatch(/^working\n\nQorpera: .* was not saved\.\n$/);
+		expect(ended.output).not.toContain(SECRET);
+		expect(await read()).toStrictEqual(ended);
+		expect([unsaved.mock.calls.length, said.mock.calls.length]).toEqual([1, 1]);
+	});
+
+	it("leaves the files to the next command when a command's log is full", async () => {
+		const at = await fixture({ limitBytes: 1_048_576 });
+		const said = vi.fn();
+		const input = at.input();
+		at.guest.print(input.commandId, "x".repeat(1_048_570));
+		at.guest.end(input.commandId, "exited", { code: 0, signal: null });
+		const transport = at.another({ unsaved: () => ({ text: "Qorpera: a file you wrote was not saved.\n", said }) });
+		let last = await transport.start(at.scope, input, signal);
+		for (let pull = 0; last.state === "running" && pull < 50; pull++)
+			last = await transport.read(at.scope, { commandId: input.commandId }, signal);
+		expect(last).toMatchObject({ state: "succeeded", log: { limitReached: true } });
+		expect(said).not.toHaveBeenCalled();
+	});
+
 	it("pulls the guest's output a page at a time, and pages what it kept as the runtime pages a log", async () => {
 		const at = await fixture();
 		const input = at.input();

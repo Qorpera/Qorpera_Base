@@ -6,6 +6,7 @@ import {
 	CODING_FOLDER_SECRET_VALUES_MAX,
 	type CodingFolderSecretSet,
 } from "./coding-folder-secrets.ts";
+import { type CodingFolderReportPaths, codingFileOfASession } from "./coding-unsaved-files.ts";
 
 // The coding executor's side of the folder service's control socket (F3 step 5g-3b; the socket is 5c's,
 // object-gateway's folder-service/control.ts, the plan's "Boundaries"). It asks for a coding machine's boundary before
@@ -72,6 +73,7 @@ export interface CodingFolderBoundaryView {
 	readonly uncheckedRefused?: number;
 	readonly checking?: number;
 	readonly refused?: string;
+	readonly conflicts?: number;
 }
 
 /** Whether a view's boundary saved all it had: a report, with every changed path saved and nothing refused whole. */
@@ -119,6 +121,20 @@ export function codingFolderBoundarySaving(boundary: CodingFolderBoundary, viewI
 	if (boundary.reads !== "released") return false;
 	return boundary.views.some(
 		(view) => (viewIds === undefined || viewIds.includes(view.viewId)) && view.error === STILL_SAVING,
+	);
+}
+
+// WHY: a file the session has not read again is not lost to a hand-in: its commit has the text, and the session is asked to
+// put both together. Any other path that is not saved still holds the work back.
+export function codingFolderOnlyConflicts(boundary: CodingFolderBoundary, viewId: string | undefined): boolean {
+	const view = boundary.views.find((each) => each.viewId === viewId);
+	return (
+		boundary.reads === "released" &&
+		view !== undefined &&
+		view.error === undefined &&
+		view.refused === undefined &&
+		view.conflicts !== undefined &&
+		view.conflicts === view.unsaved
 	);
 }
 
@@ -212,6 +228,7 @@ export interface CodingFolderControlOptions {
 	/** A machine's secret values for the service's save check (5j-5 (a)), as keyed hashes, or undefined while they are
 	 * not known here. Sent before each boundary, so none saves under an older set. Absent, none is sent. */
 	readonly secrets?: (machine: string) => CodingFolderSecretSet | undefined;
+	readonly onPaths?: (viewId: string, paths: CodingFolderReportPaths) => void;
 }
 
 /** What a send of a machine's set came to (`CodingFolderControl.secrets`). */
@@ -226,6 +243,7 @@ export class CodingFolderControl {
 	readonly #path: string;
 	readonly #timeoutMs: number;
 	readonly #secrets: CodingFolderControlOptions["secrets"];
+	readonly #onPaths: CodingFolderControlOptions["onPaths"];
 	/** Each machine's send of its set in flight (`running`), and the one that starts once it has ended (`next`), which
 	 * every caller from then on waits for: a send takes the set when it starts, so the service never gets an older set
 	 * after a newer one. */
@@ -237,6 +255,7 @@ export class CodingFolderControl {
 		this.#path = options.path ?? CODING_FOLDER_CONTROL_SOCKET;
 		this.#timeoutMs = timeoutMs;
 		this.#secrets = options.secrets;
+		this.#onPaths = options.onPaths;
 	}
 
 	/** Releases the reads of every open view of the machine, publishes what each has pending, and answers once the reads
@@ -261,15 +280,21 @@ export class CodingFolderControl {
 			!Array.isArray(answer.views)
 		)
 			throw new Error(INVALID);
+		const told: [string, CodingFolderReportPaths][] = [];
 		const views = answer.views.map((value: unknown) => {
 			const view = objectOf(value);
 			const keys = view ? Object.keys(view).sort().join() : "";
 			if (!view || !isUuid(view.viewId)) throw new Error(INVALID);
-			if (keys === "report,viewId") return Object.freeze({ viewId: view.viewId, ...reportOf(view.report) });
+			if (keys === "report,viewId") {
+				const { paths, ...report } = reportOf(view.report);
+				told.push([view.viewId, paths]);
+				return Object.freeze({ viewId: view.viewId, ...report });
+			}
 			if (keys !== "error,viewId") throw new Error(INVALID);
 			return Object.freeze({ viewId: view.viewId, error: errorCode(view.error) });
 		});
 		if (new Set(views.map((view) => view.viewId)).size !== views.length) throw new Error(INVALID);
+		for (const [viewId, paths] of told) this.#onPaths?.(viewId, paths);
 		return Object.freeze({ machine, reads: answer.reads as CodingFolderReads, views: Object.freeze(views) });
 	}
 
@@ -486,6 +511,8 @@ function reportOf(value: unknown): {
 	uncheckedRefused?: number;
 	checking?: number;
 	refused?: string;
+	conflicts?: number;
+	paths: CodingFolderReportPaths;
 } {
 	const report = objectOf(value);
 	if (
@@ -503,6 +530,8 @@ function reportOf(value: unknown): {
 	let secretRefused = 0;
 	let uncheckedRefused = 0;
 	let checking = 0;
+	const conflicts: string[] = [];
+	const saved: string[] = [];
 	for (const value of report.paths) {
 		const entry = objectOf(value);
 		if (
@@ -516,7 +545,11 @@ function reportOf(value: unknown): {
 			!(entry.target === undefined || typeof entry.target === "string")
 		)
 			throw new Error(INVALID);
-		if (entry.outcome === "saved") continue;
+		if (entry.outcome === "saved") {
+			saved.push(entry.path);
+			continue;
+		}
+		if (entry.outcome === "conflict" && codingFileOfASession(entry.path)) conflicts.push(entry.path);
 		unsaved++;
 		unsavedOutcome ??= entry.outcome as string;
 		if (entry.outcome === "refused" && SECRET_CARRIED.includes(entry.reason as string)) secretRefused++;
@@ -530,6 +563,8 @@ function reportOf(value: unknown): {
 		...(uncheckedRefused === 0 ? {} : { uncheckedRefused }),
 		...(checking === 0 ? {} : { checking }),
 		...(report.refused === undefined ? {} : { refused: report.refused as string }),
+		...(conflicts.length === 0 ? {} : { conflicts: conflicts.length }),
+		paths: { conflicts, saved },
 	};
 }
 

@@ -23,6 +23,7 @@ import {
 } from "@qorpera/contracts";
 import { withAbortScope, withAbortScopes, withTimeoutScope } from "./abort-scope.ts";
 import type { AgentPlug } from "./agent-plug.ts";
+import { codeAreaPath } from "./code-host-jobs.ts";
 import { CodingChannelProxy, type CodingImageCodexMismatch } from "./coding-channel-proxy.ts";
 import { CodingChecksRunner } from "./coding-checks-runner.ts";
 import {
@@ -50,6 +51,7 @@ import {
 	CodingPushRefused,
 	CodingSaveRefused,
 	CodingWorkspaceFailed,
+	structuredFailureCode,
 } from "./coding-executor.ts";
 import {
 	codingFolderKeptCommand,
@@ -63,6 +65,7 @@ import {
 	codingFolderBoundaryHeld,
 	codingFolderBoundarySaving,
 	codingFolderBoundaryUnreadable,
+	codingFolderOnlyConflicts,
 	codingFolderSaveRefused,
 	codingFolderViewSaved,
 } from "./coding-folder-control.ts";
@@ -152,6 +155,7 @@ import type { CodingSnapshotBuilder } from "./coding-snapshots.ts";
 import type { CodingStandbyPool } from "./coding-standby-pool.ts";
 import { type CodingNasStorage, createCodingNasStorage } from "./coding-storage.ts";
 import { type CodingThreadRepositories, THREAD_HAND_IN_CHECK_ATTEMPTS } from "./coding-thread-repositories.ts";
+import { CodingFilesUnsaved, type CodingUnsavedFiles } from "./coding-unsaved-files.ts";
 import { type LxdCodingVmBinding, lxdCodingVmPlan, lxdLegacyCodingMachineJournalPlan } from "./coding-vm.ts";
 import { publishCloudCodingDraftPullRequest } from "./coding-workspace.ts";
 import type {
@@ -312,6 +316,7 @@ export interface LxdCodingExecutorHostOptions {
 			Partial<Pick<CodingFolderControl, "releaseReads">>;
 		client: LxdInstanceExecStreamClient;
 		repositories?: CodingFolderRepositories & Partial<CodingThreadRepositories>;
+		unsaved?: CodingUnsavedFiles;
 		onMount?(mount: {
 			workerId: string;
 			machineId: string;
@@ -2170,8 +2175,47 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 			});
 		const refusal = codingFolderSaveRefused(boundary, mine);
 		if (refusal) throw new CodingSaveRefused(refusal === "unchecked");
-		if (held !== undefined) throw new Error(`CODING_FOLDER_BOUNDARY_HELD:${held}`);
+		if (held !== undefined && !(folder.unsaved && codingFolderOnlyConflicts(boundary, own)))
+			throw new Error(`CODING_FOLDER_BOUNDARY_HELD:${held}`);
 		this.#current(ready);
+	}
+	async #readAgain(
+		folder: FolderOptions,
+		session: CodingFolderRepositorySession,
+		headSha: string,
+		signal: AbortSignal,
+	): Promise<void> {
+		const { workerId, repository } = session.claim;
+		const checkout = `${codeAreaPath(repository)}/worktrees/${workerId}/`;
+		const files = (folder.unsaved?.of(workerId) ?? []).filter((file) => file.path.startsWith(checkout));
+		if (!folder.unsaved || files.length === 0) return;
+		const inside = (path: string) => path.slice(checkout.length);
+		let differing: ReadonlySet<string>;
+		try {
+			if (!folder.repositories?.differing) throw new Error("CODING_REPOSITORY_NOT_HERE");
+			const paths = files.map((file) => inside(file.path));
+			differing = new Set(await folder.repositories.differing(session, headSha, paths, signal));
+		} catch (error) {
+			signal.throwIfAborted();
+			folder.report?.({
+				event: "coding-unsaved-files",
+				step: "compare",
+				state: "failed",
+				workerId,
+				code: structuredFailureCode(error, "UNAVAILABLE"),
+			});
+			differing = new Set(files.map((file) => inside(file.path)));
+		}
+		const committed = files.filter((file) => differing.has(inside(file.path)));
+		const back = files.filter((file) => !file.told || (committed.includes(file) && !file.sentBack));
+		const paths = (of: typeof files) => of.map((file) => file.path);
+		folder.unsaved.settled(workerId, paths(files.filter((file) => !back.includes(file))));
+		if (back.length === 0) return;
+		folder.unsaved.sentBack(workerId, paths(back));
+		throw new CodingFilesUnsaved(headSha, {
+			committed: paths(back.filter((file) => committed.includes(file))),
+			lost: paths(back.filter((file) => !committed.includes(file))),
+		});
 	}
 	async handInsSaved(claim: CodingSessionClaim, signal: AbortSignal): Promise<void> {
 		const ready = this.#active(claim);
@@ -2186,8 +2230,10 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		signal: AbortSignal,
 	): Promise<ThreadHandInChecked> {
 		const ready = this.#active(claim);
-		const repositories = this.#options.folder?.repositories;
-		if (!repositories?.checkHandIn || !ready.folder || !ready.baseSha) throw new Error("CODING_REPOSITORY_NOT_HERE");
+		const folder = this.#options.folder;
+		const repositories = folder?.repositories;
+		if (!folder || !repositories?.checkHandIn || !ready.folder || !ready.baseSha)
+			throw new Error("CODING_REPOSITORY_NOT_HERE");
 		const home = this.#repositorySession(
 			requireGitClaim(claim),
 			ready.machine,
@@ -2197,6 +2243,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 			await this.#directory("git", signal),
 		);
 		const named = { ...claim, repository: handIn.repository };
+		await this.#readAgain(folder, { ...home, claim: named }, handIn.headSha, signal);
 		return await repositories.checkHandIn(
 			{
 				...home,
@@ -2232,6 +2279,14 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		let bundle: Buffer;
 		if (folder && ready.folder) {
 			await this.#saved(folder, ready, signal);
+			// WHY: a thread's own home is not handed in to anybody. What was not saved there it hears with its next command.
+			if (!claim.thread)
+				await this.#readAgain(
+					folder,
+					this.#repositorySession(gitClaim, ready.machine, ready.storage, ready.folder.uid, baseSha, root),
+					headSha,
+					signal,
+				);
 			if (gitClaim.repository.host === "qorpera") {
 				const repositories = folder.repositories;
 				if (claim.surfaceSession) {
@@ -3633,6 +3688,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 				secretsPerCommand: ready.claim.thread !== undefined,
 				...(setupEnv ? { setupEnv } : {}),
 				packageCacheEnv: packageCacheEnvironment(ready),
+				unsaved: () => folder.unsaved?.words(ready.claim.workerId),
 				folderBoundary: (onUnreadable) => this.#folderBoundary(folder, ready.machine, onUnreadable),
 			},
 			signal,
@@ -3698,6 +3754,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 				),
 			authorize: session.authorize,
 			secrets: this.#sessionSecrets(ready),
+			unsaved: () => folder.unsaved?.words(ready.claim.workerId),
 			...(context?.vaultEnvVersion === undefined ? {} : { vaultEnvVersion: context.vaultEnvVersion }),
 		});
 	}

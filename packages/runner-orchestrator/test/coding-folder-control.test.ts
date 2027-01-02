@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	CODING_FOLDER_CONTROL_SOCKET,
 	type CodingFolderBoundaryView,
@@ -123,6 +123,44 @@ describe("the folder service's control socket", () => {
 		expect(f.connections()).toBe(2);
 	});
 
+	it("hands on which files a view's report saved and which had changed since they were read, also where nobody asked for them", async () => {
+		const [one, two] = [randomUUID(), randomUUID()];
+		const git = "code/surfaces/shop/repo.git/worktrees/one/logs/HEAD";
+		const views = [
+			{
+				viewId: one,
+				report: {
+					commitId: randomUUID(),
+					seq: 4,
+					paths: [
+						{ path: "a.txt", outcome: "conflict", reason: "version_changed", kept: true },
+						{ path: git, outcome: "conflict", reason: "version_changed" },
+						{ path: "b.txt", outcome: "saved" },
+						{ path: "c.txt", outcome: "refused", reason: "it carries a secret value", kept: true },
+					],
+				},
+			},
+			{ viewId: two, report: { commitId: null, seq: null, paths: [] } },
+			{ viewId: randomUUID(), error: { code: "BUSY", message: "The view is busy" } },
+		];
+		const onPaths = vi.fn();
+		const f = await control(reply(boundary({ views })));
+		const client = new CodingFolderControl({ path: f.path, onPaths });
+		const answer = await client.boundary(MACHINE, [], signal());
+		expect(onPaths.mock.calls).toEqual([
+			[one, { conflicts: ["a.txt"], saved: ["b.txt"] }],
+			[two, { conflicts: [], saved: [] }],
+		]);
+		expect(answer.views[0]).toEqual({
+			viewId: one,
+			unsaved: 3,
+			unsavedOutcome: "conflict",
+			conflicts: 1,
+			secretRefused: 1,
+		});
+		expect(JSON.stringify(answer)).not.toContain(".txt");
+	});
+
 	it("reads what each view's report says of the save: paths not saved, and a change set refused whole", async () => {
 		const views = [
 			// A final that closed the view with every path saved.
@@ -219,7 +257,7 @@ describe("the folder service's control socket", () => {
 		const answer = await f.client.boundary(MACHINE, [], signal());
 		expect(answer.views).toEqual([
 			{ viewId: views[0].viewId, unsaved: 0 },
-			{ viewId: views[1].viewId, unsaved: 3, unsavedOutcome: "conflict" },
+			{ viewId: views[1].viewId, unsaved: 3, unsavedOutcome: "conflict", conflicts: 1 },
 			{ viewId: views[2].viewId, unsaved: 2, unsavedOutcome: "not_applied" },
 			{ viewId: views[3].viewId, unsaved: 1, unsavedOutcome: "refused", refused: "stopped" },
 			{ viewId: views[4].viewId, unsaved: 0, refused: "unproven" },
