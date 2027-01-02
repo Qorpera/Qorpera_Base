@@ -450,6 +450,24 @@ export interface ThreadLetter {
 	readonly subject: string;
 }
 
+/** What somebody else here wrote to one of a letter's receivers, or has waiting for them. */
+export interface ThreadLetterOther {
+	readonly by: string;
+	readonly at: string;
+	readonly to: string;
+	readonly subject: string;
+	readonly says: string;
+	readonly state: "waits" | "allowed" | "on_its_way" | "sent" | "maybe_sent";
+}
+
+/** The answer before a thread's letter is reviewed: held, with the words for the thread, or not, with what the reviewer should know. */
+export interface ThreadLetterHeld {
+	readonly schema: "qorpera.thread-letter/v1";
+	readonly held: boolean;
+	readonly says: string | null;
+	readonly others: readonly ThreadLetterOther[];
+}
+
 export interface ThreadTurn {
 	readonly schema: "qorpera.thread-turn/v1";
 	readonly thread: {
@@ -798,6 +816,11 @@ export interface ThreadCalls {
 		{ readonly p_binding: ThreadRunBinding; readonly p_heard_to: number; readonly p_leaves: ThreadLeaves },
 		{ readonly recorded: true }
 	>;
+	readonly qorpera_thread_letter_asks: ThreadCall<
+		"turn",
+		{ readonly p_binding: ThreadRunBinding; readonly p_request: Readonly<Record<string, unknown>> },
+		ThreadLetterHeld
+	>;
 	readonly qorpera_company_threads: ThreadCall<
 		"turn",
 		{ readonly p_binding: ThreadRunBinding; readonly p_request: ThreadCompanyRequest },
@@ -898,6 +921,7 @@ export const THREAD_CALLS = {
 	qorpera_thread_hands_in: { by: "turn", args: { p_binding: "required", p_hand_in: "required" } },
 	qorpera_thread_found_false: { by: "turn", args: { p_binding: "required", p_found: "required" } },
 	qorpera_thread_leaves: { by: "turn", args: { p_binding: "required", p_heard_to: "required", p_leaves: "required" } },
+	qorpera_thread_letter_asks: { by: "turn", args: { p_binding: "required", p_request: "required" } },
 	qorpera_company_threads: { by: "turn", args: { p_binding: "required", p_request: "required" } },
 	qorpera_read_threads: { by: "web", args: { p_profile_id: "required" } },
 	qorpera_read_thread: {
@@ -1005,6 +1029,7 @@ export const THREAD_PROMISES = {
 		"What a thread has to ask a member (a letter to somebody new, a doubt of the reviewer, a rule of the company, money) gets a card in the conversation of the agent it belongs to, and waits like a hand-in: waits on the thread names it, and the thread is not taken back for it. A yes to a letter without files sends exactly the letter that was shown, in the same step and without a run of anybody's; when it cannot go out, the yes is refused with the reason and the card still waits. A yes to anything else wakes the thread, which may make that call again with the same arguments: approved in a turn lists each such call with tool, title, arguments, by, at and until, it counts once, and after 7 days it lapses and the thread is told. A no wakes the thread too; for a thread's card qorpera_answer_action_review takes the member's words with it in p_rule_text, up to 2000 characters. Who may answer is as for every card; when the member it waits for has left or may only read, the owners and admins may.",
 		"A letter that waits for a yes keeps which agreements of its thread could be promised when it was judged, as far as they are with one of its receivers or nobody knows by which address. Once one of them is changed, called off, over, or whoever had taken it cannot any more, a yes is refused with that reason, the card closes itself within a minute in nobody's name, and the thread is woken and may write a new letter. While nobody here is told of agreements by mail, no yes sends a letter of a thread, and the card waits. A promise made without an agreement is not caught by this: there the reviewer alone stands in between.",
 		"A thread's letter with the same receivers, subject and text as one that went out for it in the last 7 days, is on its way or may have gone out does not go out again. The call gets the receipt of that letter, with already saying when it went and how it stands. One that surely reached nobody may be sent again, and the same words may answer another letter of theirs.",
+		"A thread does not write to somebody outside without knowing that somebody else here (another thread, an agent, a member) has written to them from a mailbox of the company in the last 48 hours, or has a letter to them waiting for a yes. qorpera_thread_letter_asks is called before a letter is reviewed: held is true once, with says naming who wrote, when and what, and nobody is asked; the next try goes the ordinary way when knowsOf in the letter says what the thread knows of it. The sentence counts only after it was told, and for an hour whatever has come since; the receipt then names the newer letter under meanwhile. Recording the review and sending look again, and qorpera_send_agent_mail answers a letter that is held with qorpera.agent-mail-held/v1. The card shows the thread's sentence and who wrote. Not held are a letter to a member, and an answer to whoever wrote to this thread last, unless somebody else here has written to them since. What is sent through a member's or an agent's own connection to a mail account is in no mailbox of the company, so this does not see it.",
 		"resend on a letter in sentLetters stands only where a member corrected the letter and it is not_sent or maybe_sent: waits while that member is asked whether to send it again, left once they have decided not to.",
 		"Nothing of a thread is applied directly, whatever its thing allows: every hand-in waits for a yes.",
 		"What goes wrong with a hand-in is sent back with a word: a stranger who could not do it or could not try, a build or a check that failed, a clash when it lands. It starts no reconciliation and no run of the Co-Founder, and the thread's hand-ins start no run at all except a stranger. qorpera_reconcile_surface_changes refuses the change of a hand-in. The session of a hand-in has an origin_kind of its own, thread, which brings no check-in forward.",

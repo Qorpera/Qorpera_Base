@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1055,
-	lastMigration: "20261001540000_a_threads_question_gets_its_card.sql",
-	migrationsSha256: "9f4d548a358c7a2f7daa2ba8c30be9ca91361f396f682b97cf7ef71f9947940a",
-	rpcCount: 3766,
+	migrationCount: 1056,
+	lastMigration: "20261001541000_two_letters_to_one_person.sql",
+	migrationsSha256: "76a248701ab93d5946a262ae8fc4df50ad4e17b63d20c6dca4d2f9a94bc66c41",
+	rpcCount: 3771,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1781,11 +1781,13 @@ export const RPC_CATALOG = {
 	qorpera_letter_received: { overloads: [{ r: ["p_profile_id","p_delivery_id"], o: [] }], roles: [] },
 	qorpera_letter_review: { overloads: [{ r: ["p_mail"], o: [] }], roles: [] },
 	qorpera_letter_tells: { overloads: [{ r: ["p_review","p_user_id","p_says","p_wakes"], o: [] }], roles: [] },
+	qorpera_letter_thread: { overloads: [{ r: ["p_mail"], o: [] }], roles: [] },
 	qorpera_letter_to_name: { overloads: [{ r: ["p_profile_id","p_to"], o: [] }], roles: [] },
 	qorpera_letter_why: { overloads: [{ r: ["p_mail"], o: [] }], roles: [] },
 	qorpera_letters_ask_first: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_letters_asked_first: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_letters_pass: { overloads: [{ r: ["p_at"], o: [] }], roles: [] },
+	qorpera_letters_to: { overloads: [{ r: ["p_profile_id","p_address","p_since","p_all_waiting"], o: [] }], roles: [] },
 	qorpera_letters_waiting: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_light_ask_expires_at: { overloads: [{ r: ["p_created_at"], o: [] }], roles: [] },
 	qorpera_light_ask_input_valid: { overloads: [{ r: ["p_kind","p_input"], o: [] }], roles: [] },
@@ -3565,8 +3567,11 @@ export const RPC_CATALOG = {
 	qorpera_thread_lately: { overloads: [{ r: ["p_thread","p_heard","p_newest"], o: [] }], roles: [] },
 	qorpera_thread_leaves: { overloads: [{ r: ["p_binding","p_heard_to","p_leaves"], o: [] }], roles: ["service_role"] },
 	qorpera_thread_letter_already: { overloads: [{ r: ["p_run_id","p_receivers","p_request"], o: [] }], roles: [] },
+	qorpera_thread_letter_asks: { overloads: [{ r: ["p_binding","p_request"], o: [] }], roles: ["service_role"] },
 	qorpera_thread_letter_goes: { overloads: [{ r: ["p_review"], o: [] }], roles: [] },
+	qorpera_thread_letter_held: { overloads: [{ r: ["p_run_id","p_request"], o: [] }], roles: [] },
 	qorpera_thread_letter_subject: { overloads: [{ r: ["p_arguments"], o: [] }], roles: [] },
+	qorpera_thread_letters_lock: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_thread_line: { overloads: [{ r: ["p_text","p_key","p_chars"], o: ["p_needed"] }], roles: [] },
 	qorpera_thread_mails: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_thread_main_moved: { overloads: [{ r: [], o: [] }], roles: [] },
