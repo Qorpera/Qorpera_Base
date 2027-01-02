@@ -85,7 +85,7 @@ begin
 	perform pg_temp.base_assert(v -> 'waited' = 'true' and v #> '{first,askId}' is not null and v -> 'second' = v -> 'first', '1: and a question asked again has the first answer: ' || v::text);
 end $$;
 do $$
-declare v jsonb := pg_temp.tl_race('member', format('public.qorpera_approve_session_all(%L)', pg_temp.tl('shop')), 'run', format('public.qorpera_thread_hands_in(%L, %L)', pg_temp.tl('run'),
+declare v jsonb := pg_temp.tl_race('member', format('public.qorpera_answer_shown_work(%L, %L, true)', pg_temp.tl('shop'), pg_temp.tr_shown(pg_temp.tr_hand_in('shop'))), 'run', format('public.qorpera_thread_hands_in(%L, %L)', pg_temp.tl('run'),
 	jsonb_build_object('key', 'r1', 'thing', 'shop', 'headSha', repeat('5', 40), 'title', 'Work 5', 'summary', 'Newer.', 'says', 'The website shows another thing.', 'shownWhen', 'Open it.')));
 begin
 	perform pg_temp.base_assert(v -> 'waited' = 'true' and v #>> '{second,refused}' = 'landing_now' and (pg_temp.tr_hand_in('shop')).state = 'landing' and (pg_temp.tr_hand_in('shop')).head_sha = repeat('2', 40),
@@ -104,7 +104,7 @@ begin
 		'1: nor is anything handed in twice: ' || v::text);
 end $$;
 do $$
-declare v jsonb := pg_temp.tl_race('member', format('public.qorpera_approve_session_all(%L)', pg_temp.tl('portal')), 'other', format('public.qorpera_change_thread(%L, ''{"state":"ended"}'')', (pg_temp.tr_thread()).id));
+declare v jsonb := pg_temp.tl_race('member', format('public.qorpera_answer_shown_work(%L, %L, true)', pg_temp.tl('portal'), pg_temp.tr_shown(pg_temp.tr_hand_in('portal'))), 'other', format('public.qorpera_change_thread(%L, ''{"state":"ended"}'')', (pg_temp.tr_thread()).id));
 begin
 	perform pg_temp.base_assert(v -> 'waited' = 'true' and v -> 'error' = 'null' and v #>> '{second,state}' = 'ended' and (pg_temp.tr_hand_in('portal')).state = 'landing' and (pg_temp.tr_hand_in('shop')).state = 'dropped',
 		'3: who ends a thread while another says yes waits for the yes, and the two do not block each other: ' || v::text);

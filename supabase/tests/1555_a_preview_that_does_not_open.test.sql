@@ -34,7 +34,7 @@ $$;
 create function pg_temp.po_yes() returns text language plpgsql as $$
 declare v_hand_in constant public.qorpera_thread_hand_ins := pg_temp.tr_hand_in('shop'); v_way text; v text; v_said text[] := '{}';
 begin
-	foreach v_way in array array[format('select public.qorpera_ship_surface_track(%L)', v_hand_in.session_id), format('select public.qorpera_approve_surface_change(%L)', v_hand_in.change_id), format('select public.qorpera_approve_session_all(%L)', v_hand_in.session_id)] loop
+	foreach v_way in array array[format('select public.qorpera_answer_shown_work(%L, %L, true)', v_hand_in.session_id, jsonb_build_object(v_hand_in.change_id, v_hand_in.head_sha)), format('select public.qorpera_ship_surface_track(%L)', v_hand_in.session_id), format('select public.qorpera_approve_surface_change(%L)', v_hand_in.change_id), format('select public.qorpera_approve_session_all(%L)', v_hand_in.session_id)] loop
 		v := pg_temp.cis_member_error(pg_temp.cis_dana(), v_way);
 		if v = 'ok' then return v; end if;
 		if not v = any (v_said) then v_said := v_said || v; end if;
@@ -64,28 +64,31 @@ create function pg_temp.po_is(p_says text, p_is text, p_should text) returns voi
 savepoint po_ready;
 
 do $$
-declare v_hand_in public.qorpera_thread_hand_ins := pg_temp.po_waits('2'); v_preview uuid; v_last bigint;
+declare v_hand_in public.qorpera_thread_hand_ins := pg_temp.po_waits('2'); v_preview uuid; v_last bigint; v_binding jsonb; v jsonb;
 begin
 	v_preview := pg_temp.po_opens(array[v_hand_in.change_id]);
 	perform pg_temp.po_is('1: while it is made nothing is said of it', pg_temp.po_card(), 'opens');
 	v_last := pg_temp.tr_last();
 	perform pg_temp.po_ends(v_preview, 'failed', pg_temp.po_starts_not());
 	perform pg_temp.po_is('1: what does not start comes back', (pg_temp.tr_hand_in('shop')).state, 'sent_back');
-	perform pg_temp.po_is('1: the card then speaks of that and no longer of the preview', pg_temp.po_card(), 'opens');
-	perform pg_temp.po_is('1: and its thread reads why', pg_temp.po_reads(v_last), '"Work 2" comes back: Its preview was built and does not open, so nobody can see it. Nothing answered on the app''s address within the time. Mend it and hand it in again.');
+	perform pg_temp.po_is('1: the card says that it does not start', pg_temp.po_card(), '{"saw": "Nothing answered on the app''s address within the time.", "kind": "does_not_start"}');
+	perform pg_temp.po_is('1: and so does the refusal of a yes', pg_temp.po_yes(), pg_temp.po_no('Nothing answered on the app''s address within the time. Its agent has been told and is at it again.'));
+	perform pg_temp.po_is('1: and its thread reads why', pg_temp.po_reads(v_last), '"Work 2" comes back: Its preview was built and does not open, so nobody can see it. Nothing answered on the app''s address within the time. This version is over. Mend it and hand in a new one: the same commit is not taken again.');
 	update public.qorpera_threads set rests_until = null where rests_until is not null;
 	perform pg_temp.tr_pass();
 	perform pg_temp.po_is('1: and is woken for it', (pg_temp.tr_thread()).due, 'sent_back');
 
-	v_hand_in := pg_temp.po_waits('2');
-	perform pg_temp.po_is('2: the same version again is made and opened again', pg_temp.po_card() || ' ' || (select string_agg(preview.status, ' ') from public.qorpera_surface_previews as preview where preview.id = v_preview), 'opens composing');
-	v_preview := pg_temp.po_opens(array[v_hand_in.change_id]);
+	v_binding := pg_temp.tr_starts();
+	v := pg_temp.tr_hands(v_binding, 'shop', '2', 'One can book a time.', extensions.gen_random_uuid()::text);
+	perform pg_temp.base_assert(v ->> 'refused' = 'does_not_start' and v ->> 'says' = 'This commit was built and does not start, so nobody could open it. Mend it and hand in the commit that holds the mend.', '2: the same commit is not taken again: ' || v::text);
+	perform pg_temp.tr_over(v_binding);
+	-- WHY: what a member brought back waits again without having been handed in again.
+	set local session_replication_role = replica;
+	update public.qorpera_thread_hand_ins set state = 'waiting' where id = v_hand_in.id; update public.qorpera_surface_sessions set state = 'ready' where id = v_hand_in.session_id;
+	set local session_replication_role = origin;
 	v_last := pg_temp.tr_last();
-	perform pg_temp.po_ends(v_preview, 'failed', pg_temp.po_starts_not());
-	perform pg_temp.po_is('2: but does not come back for the same thing a second time', (pg_temp.tr_hand_in('shop')).state || ' ' || pg_temp.po_reads(v_last), 'waiting nothing');
-	perform pg_temp.po_is('2: the card says so, and what was seen', pg_temp.po_card(), '{"saw": "Nothing answered on the app''s address within the time.", "kind": "does_not_start"}');
-	perform pg_temp.po_is('2: and nobody says yes to what nobody has seen, whichever way', pg_temp.po_yes(), pg_temp.po_no('Nothing answered on the app''s address within the time. Its agent has been told.'));
-	perform pg_temp.base_assert((pg_temp.tr_hand_in('shop')).state = 'waiting', '2: so it still waits');
+	perform pg_temp.po_ends(pg_temp.po_opens(array[v_hand_in.change_id]), 'failed', pg_temp.po_starts_not());
+	perform pg_temp.po_is('2: if the same version waits once more, it goes back once more, and counts as one', (pg_temp.tr_hand_in('shop')).state || ' ' || (pg_temp.tr_hand_in('shop')).versions_not_started || ' ' || (pg_temp.po_reads(v_last) like '"Work 2" comes back: Its preview was built and does not open%')::text, 'sent_back 1 true');
 
 	v_hand_in := pg_temp.po_waits('3');
 	v_preview := pg_temp.po_opens(array[v_hand_in.change_id]);
@@ -125,6 +128,7 @@ begin
 		perform pg_temp.po_is('5: nor what stopped it before it was there to be opened: ' || v_said.error, pg_temp.po_card() || ' ' || (pg_temp.tr_hand_in('shop')).state, jsonb_build_object('kind', v_said.kind)::text || ' waiting');
 		if v_said.says is not null then perform pg_temp.po_is('5: and a yes waits for that too: ' || v_said.kind, pg_temp.po_yes(), pg_temp.po_no(v_said.says)); end if;
 	end loop;
+	perform pg_temp.base_assert(public.qorpera_thread_waits_for((pg_temp.tr_thread()).id) like 'Waits for a yes: "Work 2" since % UTC. Nobody has been able to open "Work 2" yet, and nobody can say yes to it until then.', '4: what it waits for says so: ' || public.qorpera_thread_waits_for((pg_temp.tr_thread()).id));
 	perform pg_temp.po_is('4: its thread is not told that it should mend it', pg_temp.po_reads(v_last), 'nothing');
 	v_preview := pg_temp.po_opens(array[v_hand_in.change_id]);
 	perform pg_temp.po_is('5: opened again it is made again', pg_temp.po_card(), 'opens');
@@ -241,11 +245,16 @@ begin
 	perform pg_temp.po_ends(pg_temp.po_opens(array[v_hand_in.change_id]), 'failed', pg_temp.po_starts_not());
 	perform pg_temp.po_is('15: after three in a row the thread stands, and says why', (pg_temp.tr_hand_in('shop')).state || ' ' || (pg_temp.tr_thread()).state || ' ' || (pg_temp.tr_thread()).why,
 		'sent_back back Three versions in a row of "Work 7" were built and do not start. The last time: Nothing answered on the app''s address within the time.');
+	perform pg_temp.po_is('15: with a code for the page', pg_temp.tr_dana(format('select public.qorpera_read_thread(%L)', (pg_temp.tr_thread()).id)) #>> '{thread,whyCode}', 'back_not_starting');
 	perform pg_temp.tr_pass(); update public.qorpera_threads set rests_until = null where rests_until is not null; perform pg_temp.tr_pass();
 	perform pg_temp.po_is('15: nothing begins by itself', coalesce((pg_temp.tr_thread()).due, 'nothing'), 'nothing');
 	perform pg_temp.tr_dana(format('select public.qorpera_write_in_thread(%L, %L, ''Leave the sign-in out for now.'')', (pg_temp.tr_thread()).id, extensions.gen_random_uuid()));
 	perform pg_temp.tr_pass();
-	perform pg_temp.po_is('15: until its member has spoken', (pg_temp.tr_thread()).due, 'words');
+	perform pg_temp.po_is('15: until its member has spoken', (pg_temp.tr_thread()).due || ' ' || (pg_temp.tr_thread()).state || ' ' || coalesce((pg_temp.tr_thread()).why, 'no reason'), 'words at_work no reason');
+	perform pg_temp.po_is('15: and what that round makes can be handed in', (pg_temp.po_waits('8')).state, 'waiting');
+	perform public.qorpera_thread_goes_back((pg_temp.tr_thread()).id, 'Three rounds moved nothing.', false, clock_timestamp());
+	perform pg_temp.tr_dana(format('select public.qorpera_write_in_thread(%L, %L, ''Why?'')', (pg_temp.tr_thread()).id, extensions.gen_random_uuid()));
+	perform pg_temp.po_is('15: for any other reason a word alone does not start it again', (pg_temp.tr_thread()).state, 'back');
 end $$;
 rollback to savepoint po_ready;
 
@@ -259,6 +268,15 @@ begin
 	perform pg_temp.po_ends(pg_temp.po_opens(array[v_hand_in.change_id]), 'failed', 'APP_HOST_NOT_AVAILABLE');
 	perform pg_temp.po_is('16: nor is it put in together with other work', pg_temp.cis_member_error(pg_temp.cis_dana(), format('select public.qorpera_combine_surface_tracks(%L, %L, true)', v_hand_in.surface_id, array[v_hand_in.session_id, v_session])), pg_temp.po_no('Our own server could not start it. That is not the work''s fault. Open it again in a while.'));
 	perform pg_temp.po_is('16: the page reads the same reason', (select public.qorpera_surface_session_json(session) ->> 'approvalBlock' from public.qorpera_surface_sessions as session where session.id = v_hand_in.session_id), 'cannot_open');
+end $$;
+rollback to savepoint po_ready;
+
+do $$
+declare v_hand_in public.qorpera_thread_hand_ins := pg_temp.po_waits('2', p_tried => false);
+begin
+	perform pg_temp.po_ends(pg_temp.po_opens(array[v_hand_in.change_id]), 'failed', 'APP_HOST_NOT_AVAILABLE');
+	perform pg_temp.tr_tries(v_hand_in.session_id, 'failed', 'The button does nothing.'); perform pg_temp.tr_committed();
+	perform pg_temp.po_is('17: what went back for another reason says only that', (pg_temp.tr_hand_in('shop')).state || ' ' || pg_temp.po_card(), 'sent_back opens');
 end $$;
 rollback to savepoint po_ready;
 

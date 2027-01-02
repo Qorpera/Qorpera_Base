@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1056,
-	lastMigration: "20261001539000_a_preview_that_does_not_open.sql",
-	migrationsSha256: "9a2848e2f1422a70e4d9ccb2997f12d517cdf2ecf5220ae4634b8e5c709f5554",
-	rpcCount: 3733,
+	migrationCount: 1057,
+	lastMigration: "20261001549500_a_yes_to_what_was_shown.sql",
+	migrationsSha256: "28b705dc1c0fc5394a2404aee1ead8451b0b404bba05c2ff95586c2f0920ffea",
+	rpcCount: 3734,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3750,6 +3750,7 @@ export const RPC_CATALOG = {
 	qorpera_works_for_member_left: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_works_for_move: { overloads: [{ r: ["p_profile_id","p_staff_agent_id","p_user_id"], o: [] }], roles: [] },
 	qorpera_write_in_thread: { overloads: [{ r: ["p_thread_id","p_client_id","p_says"], o: ["p_answers","p_hand_in_id"] }], roles: ["authenticated"] },
+	qorpera_yes_was_shown: { overloads: [{ r: ["p_change"], o: [] }], roles: [] },
 } as const satisfies Record<string, RpcCatalogEntry>;
 
 export type KnownRpcName = keyof typeof RPC_CATALOG;
