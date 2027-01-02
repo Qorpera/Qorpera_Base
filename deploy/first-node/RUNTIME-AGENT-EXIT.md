@@ -258,7 +258,7 @@ visible to the exit (they matter for the "only listed" mode, §10).
 - `name` comes from the exit's DNS log: the last name that resolved to `dst` for that client.
 - Never content, never full web addresses, never decrypted.
 - The log and the DNS record are kept 90 days on our storage (a platform folder on the NAS, per node and day), then
-  deleted.
+  deleted. A node set to keep them itself (`none`) does so for at most 90 days and under its cap.
 - A lookup script answers "who used address X at time T".
 - A company's owners and admins see their company's log, and a member sees the lines of their own coding machine,
   in a view that comes later with its own interfaces amendment (E10).
