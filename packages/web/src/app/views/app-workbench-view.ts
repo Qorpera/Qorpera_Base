@@ -28,6 +28,7 @@ import {
 	isRunningSession,
 	isVerifyingSession,
 	optionGroupId,
+	type Seen,
 	type SurfaceNote,
 	type SurfaceTeammate,
 } from "../surfaces-store.ts";
@@ -868,6 +869,8 @@ export class AppWorkbenchView {
 		this.#panelResizer.setAttribute("aria-valuemax", String(max));
 		this.#panelResizer.setAttribute("aria-valuenow", String(width));
 	}
+
+	#seenAtArm: Seen | undefined;
 
 	#arm(key: string): boolean {
 		if (this.#armedKey === key) {
@@ -2643,8 +2646,13 @@ export class AppWorkbenchView {
 			}
 			case "approve-session": {
 				const sessionId = target.dataset.session;
-				if (!sessionId || event.detail > 1 || !this.#arm(`approve:${sessionId}`)) return;
-				await store.shipTrack(sessionId, surface.autoPublish);
+				if (!sessionId || event.detail > 1) return;
+				const seen = this.#seenAtArm;
+				if (!this.#arm(`approve:${sessionId}`)) {
+					this.#seenAtArm = store.seen(sessionId);
+					return;
+				}
+				await store.shipTrack(sessionId, surface.autoPublish, seen);
 				if (!this.#isActiveSurface(surface.id)) return;
 				this.update(this.#surface!);
 				return;

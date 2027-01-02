@@ -376,6 +376,7 @@ export interface SurfaceChangeUnit {
 	readonly supersedeKey?: string | null;
 	readonly parentSha: string | null;
 	readonly headSha: string | null;
+	readonly version?: string | null;
 	readonly dependsOnChangeIds: readonly string[];
 	readonly previewBaseChangeIds?: readonly string[];
 	readonly affectedPaths: readonly string[];
@@ -1286,6 +1287,7 @@ export function parseSurfaceChangeUnit(value: unknown, label = "change"): Surfac
 		...(supersedeKey !== undefined ? { supersedeKey } : {}),
 		parentSha: parseOptionalText(raw.parentSha, `${label}.parentSha`, 64),
 		headSha: parseOptionalText(raw.headSha, `${label}.headSha`, 64),
+		...(raw.version === undefined ? {} : { version: parseOptionalText(raw.version, `${label}.version`, 128) }),
 		dependsOnChangeIds: parseUuidArray(raw.dependsOnChangeIds ?? [], `${label}.dependsOnChangeIds`, 64),
 		...(previewBaseChangeIds !== undefined ? { previewBaseChangeIds } : {}),
 		affectedPaths: parseStringArray(

@@ -32,6 +32,7 @@ import {
 	reportsOwnedBy,
 	runningSessionTotal,
 	SURFACE_UNDO_MS,
+	type SurfacesClient,
 	surfaceDocSlug,
 	surfaceHasDeliverables,
 	surfaceHasReports,
@@ -350,6 +351,101 @@ describe("SurfacesStore", () => {
 		expect(store.session(SESSION)?.changes.map((item) => item.status)).toEqual(["staged", "staged"]);
 		expect(store.session(OTHER)?.changes.map((item) => item.status)).toEqual(["staged"]);
 		store.dispose();
+	});
+
+	describe("a yes to what was shown", () => {
+		const refused = new CloudSurfacesError(
+			"This has changed since you saw it. Look at it again.",
+			"55000",
+			"changed",
+		);
+		const open = async (versions: readonly (string | null | undefined)[], more: Partial<SurfacesClient> = {}) => {
+			let now = versions;
+			const shown = () => {
+				const one = session(
+					now.map(() => "staged" as const),
+					{ state: "ready" },
+				);
+				return {
+					...one,
+					changes: one.changes.map((change, index) => ({
+						...change,
+						dependsOnChangeIds: index === 1 ? [one.changes[0]!.id] : [],
+						...(now[index] === undefined ? {} : { version: now[index] }),
+					})),
+				};
+			};
+			const client = fakeClient({
+				getSurfaceWorkspace: vi.fn(async () => workspace([shown()])),
+				approveSessionAll: vi.fn(async () => ({ ...shown(), state: "completed" as const })),
+				approveSurfaceChange: vi.fn(async () => shown()),
+				shipSurfaceTrack: vi.fn(async () => shown()),
+				...more,
+			});
+			const store = storeWith(client);
+			await store.load();
+			await store.openSurface("website");
+			const later = async (next: typeof versions) => {
+				now = next;
+				await store.refreshWorkspace(SURFACE);
+			};
+			return { client, store, later };
+		};
+		const changed = "It has changed since you saw it. Look at it again.";
+
+		it("names every change with its version, one change with what it depends on, and nothing to an older server", async () => {
+			const { client, store } = await open(["v1", "v2", null]);
+			await store.approveAll(SESSION);
+			expect(client.approveSessionAll).toHaveBeenLastCalledWith(SESSION, undefined, undefined, {
+				[CHANGES[0]]: "v1",
+				[CHANGES[1]]: "v2",
+				[CHANGES[2]]: null,
+			});
+			const two = await open(["v1", "v2", "v3"]);
+			await two.store.approveChange(SESSION, CHANGES[1]);
+			expect(two.client.approveSurfaceChange).toHaveBeenLastCalledWith(CHANGES[1], true, undefined, {
+				[CHANGES[0]]: "v1",
+				[CHANGES[1]]: "v2",
+			});
+			await two.store.shipTrack(SESSION, true);
+			expect(two.client.shipSurfaceTrack).toHaveBeenLastCalledWith(
+				SESSION,
+				true,
+				undefined,
+				expect.objectContaining({ [CHANGES[2]]: "v3" }),
+			);
+			const older = await open(["v1", undefined]);
+			await older.store.approveAll(SESSION);
+			expect(older.client.approveSessionAll).toHaveBeenLastCalledWith(SESSION);
+		});
+
+		it("refuses by itself what has changed between the two presses, and sends nothing", async () => {
+			for (const next of [["v1", "v3"], ["v1"], ["v1", "v2", "v3"]] as const) {
+				const { client, store, later } = await open(["v1", "v2"]);
+				const seen = store.seen(SESSION);
+				await later(next);
+				expect(await store.approveAll(SESSION, { seen })).toBe(false);
+				expect(await store.shipTrack(SESSION, false, seen)).toBeUndefined();
+				expect(store.state.error).toBe(changed);
+				expect(client.approveSessionAll).not.toHaveBeenCalled();
+				expect(client.shipSurfaceTrack).not.toHaveBeenCalled();
+			}
+			const { client, store } = await open(["v1", "v2"]);
+			expect(await store.approveAll(SESSION, { seen: store.seen(SESSION) })).toBe(true);
+			expect(client.approveSessionAll).toHaveBeenCalledOnce();
+		});
+
+		it("says so and reads the page anew when the server knows of something newer", async () => {
+			const { client, store } = await open(["v1"], { approveSessionAll: vi.fn().mockRejectedValue(refused) });
+			vi.mocked(client.getSurfaceWorkspace).mockClear();
+			expect(await store.approveAll(SESSION)).toBe(false);
+			expect(store.state.error).toBe(changed);
+			expect(client.getSurfaceWorkspace).toHaveBeenCalledOnce();
+			vi.mocked(client.approveSessionAll).mockRejectedValue(new CloudSurfacesError("No.", "55000"));
+			vi.mocked(client.getSurfaceWorkspace).mockClear();
+			expect(await store.approveAll(SESSION)).toBe(false);
+			expect([store.state.error, vi.mocked(client.getSurfaceWorkspace).mock.calls.length]).toEqual(["No.", 0]);
+		});
 	});
 
 	it("keeps what was approved when approving the next session fails", async () => {

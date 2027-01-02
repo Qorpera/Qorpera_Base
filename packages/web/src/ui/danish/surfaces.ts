@@ -1528,4 +1528,5 @@ export const SURFACES: Record<string, string> = {
 	"{titles} has to be fixed first.": "{titles} skal rettes først.",
 	"Answer what {titles} asks first.": "Svar først på det, {titles} spørger om.",
 	"It cannot be seen yet, because of {titles}.": "Den kan ikke ses endnu på grund af {titles}.",
+	"It has changed since you saw it. Look at it again.": "Det er ændret, siden du så det. Se det igen.",
 };

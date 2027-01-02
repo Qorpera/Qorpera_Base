@@ -28,6 +28,7 @@ import {
 	openExplorations,
 	optionGroupId,
 	reportsOwnedBy,
+	type Seen,
 	type SurfaceChangeDeliverable,
 	type SurfaceDeliverableKind,
 	type SurfaceNote,
@@ -466,6 +467,7 @@ export class SurfaceSessionDrawer {
 	#messages = 0;
 	#quotedChange: QuotedChangeRef | undefined;
 	#armedApprove: string | undefined;
+	#seenAtArm: Seen | undefined;
 	#armTimer: ReturnType<typeof setTimeout> | undefined;
 	#openedByPress = false;
 	#outputsShutBy: Event | undefined;
@@ -2417,11 +2419,20 @@ export class SurfaceSessionDrawer {
 				}
 				return;
 			case "approve":
-				if (sessionId && change && this.#confirmOrArm(`approve:${sessionId}:${change}`))
-					void store.approveChange(sessionId, change);
+				if (sessionId && change) {
+					const seen = this.#seenAtArm;
+					if (this.#confirmOrArm(`approve:${sessionId}:${change}`))
+						void store.approveChange(sessionId, change, seen);
+					else this.#seenAtArm = store.seen(sessionId, change);
+				}
 				return;
 			case "approve-all":
-				if (sessionId && this.#confirmOrArm(`approve-all:${sessionId}`)) void store.approveAll(sessionId);
+				if (sessionId) {
+					const seen = this.#seenAtArm;
+					if (this.#confirmOrArm(`approve-all:${sessionId}`))
+						void store.approveAll(sessionId, seen ? { seen } : {});
+					else this.#seenAtArm = store.seen(sessionId);
+				}
 				return;
 			case "open-publish": {
 				const targetSurface = store.state.surfaces.find((item) => item.id === surfaceId);
