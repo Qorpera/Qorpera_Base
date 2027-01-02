@@ -102,10 +102,13 @@ begin
 
 	v_ask := pg_temp.mw_asks(v_binding, 'b', 'And on Sundays?');
 	perform pg_temp.mw_later('2 hours');
-	perform pg_temp.mw_is('7: she has switched it off', pg_temp.cis_member(pg_temp.cis_dana(), 'select public.qorpera_set_mail_choice(''waiting'', false)')::text || ' ' || pg_temp.mw_look(), '{"schema": "qorpera.mail-choices/v1", "waiting": false} nobody');
+	perform pg_temp.mw_is('7: she has switched it off', pg_temp.cis_member(pg_temp.cis_dana(), 'select public.qorpera_set_mail_choice(''waiting'', false)')::text || ' ' || pg_temp.mw_look(), '{"sends": true, "schema": "qorpera.mail-choices/v1", "waiting": false} nobody');
 	perform pg_temp.cis_member(pg_temp.cis_dana(), 'select public.qorpera_set_mail_choice(''waiting'', true)');
 	perform pg_temp.mw_later('10 minutes');
 	perform pg_temp.mw_is('7: and on again', (pg_temp.cis_member(pg_temp.cis_dana(), 'select public.qorpera_read_mail_choices()') ->> 'waiting') || ' ' || pg_temp.mw_look(), 'true Dana');
+	update public.qorpera_login_mail_settings set waiting_from = null;
+	perform pg_temp.mw_is('7: the answer says when nobody is sent any', pg_temp.cis_member(pg_temp.cis_dana(), 'select public.qorpera_read_mail_choices()') ->> 'sends', 'false');
+	perform pg_temp.mw_on();
 	perform pg_temp.cis_member(pg_temp.cis_dana(), 'select public.qorpera_set_mail_choice(''waiting'', false)');
 	perform pg_temp.mw_is('7: off also after the look', pg_temp.mw_to(pg_temp.mw_claims()), 'nobody');
 	perform pg_temp.cis_member(pg_temp.cis_dana(), 'select public.qorpera_set_mail_choice(''waiting'', true)');

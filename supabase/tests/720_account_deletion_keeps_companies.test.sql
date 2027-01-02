@@ -71,6 +71,8 @@ select pg_temp.acct_assert(not exists (
 		'qorpera_login_outcomes', 'qorpera_login_troubles_left',
 		-- WHY: when a member was mailed about their own login, and the language of their app (20261001507000), nothing of a company.
 		'qorpera_login_mails', 'qorpera_member_app_languages',
+		-- WHY: whether and when a person wants the mail about what waits, and the mails they got (20261001548000), nothing of a company.
+		'qorpera_waiting_mail_people', 'qorpera_waiting_mails',
 		'qorpera_mail_thread_reads', 'qorpera_member_default_models', 'qorpera_member_email_actions', 'qorpera_member_email_drafts',
 		-- The pages a member hid from their own rail (20260930697000).
 		'qorpera_member_hidden_interface_pages', 'qorpera_member_notifications', 'qorpera_member_phone_settings',

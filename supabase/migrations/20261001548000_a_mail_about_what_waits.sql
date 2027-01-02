@@ -47,7 +47,8 @@ create function public.qorpera_read_mail_choices()
 returns jsonb language plpgsql stable security definer set search_path = '' as $$
 begin
 	if auth.role() is distinct from 'authenticated' or auth.uid() is null then raise exception 'Sign in to choose your mails' using errcode = '42501'; end if;
-	return jsonb_build_object('schema', 'qorpera.mail-choices/v1', 'waiting', coalesce((select person.wants from public.qorpera_waiting_mail_people as person where person.user_id = auth.uid()), true));
+	return jsonb_build_object('schema', 'qorpera.mail-choices/v1', 'waiting', coalesce((select person.wants from public.qorpera_waiting_mail_people as person where person.user_id = auth.uid()), true),
+		'sends', exists (select 1 from public.qorpera_login_mail_settings as settings where settings.waiting_from is not null));
 end $$;
 create function public.qorpera_set_mail_choice(p_mail text, p_on boolean)
 returns jsonb language plpgsql security definer set search_path = '' as $$
