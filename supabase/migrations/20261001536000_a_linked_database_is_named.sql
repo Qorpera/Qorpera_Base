@@ -1,6 +1,3 @@
--- The preview of a thread's hand-in reads a linked company database only when somebody has named that database for agents:
--- when threads were switched on, or later. Any other is left out and told on the preview and to the thread.
-
 do $$
 begin
 	if to_regprocedure('public.qorpera_runs_a_threads_work(uuid,uuid)') is null then
