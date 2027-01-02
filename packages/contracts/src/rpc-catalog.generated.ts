@@ -9,9 +9,9 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1042,
-	lastMigration: "20261001546000_work_its_agent_gave_up_on.sql",
-	migrationsSha256: "717eb7a12d2d38a22dd7147f1d17d8d810d2ac437f045026075b2c33aeb7f554",
+	migrationCount: 1043,
+	lastMigration: "20261001547000_build_the_newest_change_alone.sql",
+	migrationsSha256: "4bce08cd0d768fdb789ed433c80f237f4c207f06f20abe90f9c9310efbfdcf06",
 	rpcCount: 3539,
 } as const;
 
@@ -3221,7 +3221,6 @@ export const RPC_CATALOG = {
 	qorpera_surface_build_waiter_fail: { overloads: [{ r: ["p_kind","p_id","p_detail"], o: [] }], roles: [] },
 	qorpera_surface_cancel_coding_workers: { overloads: [{ r: ["p_session_ids"], o: ["p_reason"] }], roles: [] },
 	qorpera_surface_change_file_company_path: { overloads: [{ r: ["p_folder_root","p_op_path"], o: [] }], roles: [] },
-	qorpera_surface_change_misfits: { overloads: [{ r: ["p_change","p_main"], o: [] }], roles: [] },
 	qorpera_surface_changes_release_files_trigger: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_changes_sync_files_trigger: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_checks_failure: { overloads: [{ r: ["p_session"], o: [] }], roles: [] },
@@ -3267,6 +3266,7 @@ export const RPC_CATALOG = {
 	qorpera_surface_guard_track_approval: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_history_json: { overloads: [{ r: ["p_surface"], o: [] }], roles: [] },
 	qorpera_surface_hold_for_usage: { overloads: [{ r: ["p_session_id","p_wait","p_requeue"], o: [] }], roles: [] },
+	qorpera_surface_hold_unasked_repair: { overloads: [{ r: ["p_preview","p_paths"], o: [] }], roles: [] },
 	qorpera_surface_hold_unpaid_repair: { overloads: [{ r: ["p_surface_id","p_change_ids","p_conflict_paths"], o: [] }], roles: [] },
 	qorpera_surface_image_begin: { overloads: [{ r: ["p_surface_id","p_client_input_id","p_sha256","p_bytes","p_media_type"], o: [] }], roles: ["authenticated"] },
 	qorpera_surface_image_commit: { overloads: [{ r: ["p_user_id","p_surface_id","p_client_input_id","p_file"], o: [] }], roles: ["service_role"] },

@@ -512,6 +512,16 @@ begin
 	);
 	reset role;
 
+	perform pg_temp.ssr_assert(
+		(select status = 'failed' and conflict_report is null from public.qorpera_surface_previews where id = v_preview_id)
+		and (select status = 'failed' and session_id is null from public.qorpera_surface_reconciliations where surface_id = v_code_surface_id),
+		'code_repo preview conflict between two sessions starts nothing until a member asks for it'
+	);
+	perform pg_temp.ssr_as(v_owner);
+	set local role authenticated;
+	perform public.qorpera_ensure_surface_reconciliation(v_code_surface_id, array[v_cc1, v_cc2], array['src/pricing.tsx'], true);
+	reset role;
+
 	select id, session_id into strict v_code_rec_id, v_code_hidden_sess
 	from public.qorpera_surface_reconciliations
 	where surface_id = v_code_surface_id;
@@ -519,8 +529,8 @@ begin
 	perform pg_temp.ssr_assert(
 		(select status = 'reconciling' and conflict_report is null from public.qorpera_surface_previews where id = v_preview_id)
 		and (select status = 'queued' from public.qorpera_surface_reconciliations where id = v_code_rec_id)
-		and (select origin_kind = 'cofounder' from public.qorpera_surface_sessions where id = v_code_hidden_sess),
-		'code_repo preview conflict transitions preview to reconciling and enqueues system-triggered cofounder reconciliation'
+		and (select origin_kind = 'member' from public.qorpera_surface_sessions where id = v_code_hidden_sess),
+		'asking for it transitions the preview to reconciling and enqueues one member reconciliation'
 	);
 
 	update public.qorpera_surface_sessions set state = 'ready' where id in (v_cs1, v_cs2);
