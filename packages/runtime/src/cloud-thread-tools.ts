@@ -366,6 +366,10 @@ export function createThreadTools(options: {
 			movedWhen: line(THREAD_LIMITS.signChars, "One thing somebody outside does or sees when it has moved."),
 			is: { type: "string", enum: [...THREAD_GOAL_CALLS] },
 			why: line(THREAD_LIMITS.calledWhyChars, "With `is`: what you saw that makes it so."),
+			name: line(
+				THREAD_LIMITS.ownNameChars,
+				"Your name, once, while you have none. A name somebody here gave you stays.",
+			),
 			read: line(40, "What to read whole, by the name your prompt gives it."),
 		},
 		parse: (input): Record<string, JsonValue> => {
@@ -373,8 +377,8 @@ export function createThreadTools(options: {
 				if (Object.keys(input).length > 1) throw new Error("read goes alone");
 				return { read: parseBoundedText(input.read, "read", 40).trim() };
 			}
-			if (input.movedWhen === undefined && input.is === undefined)
-				throw new Error("my_goal takes movedWhen, or is with why");
+			if (input.movedWhen === undefined && input.is === undefined && input.name === undefined)
+				throw new Error("my_goal takes movedWhen, is with why, or name");
 			if (input.is !== undefined && !(THREAD_GOAL_CALLS as readonly unknown[]).includes(input.is))
 				throw new Error(`is is one of: ${THREAD_GOAL_CALLS.join(", ")}`);
 			if ((input.is === undefined) !== (input.why === undefined)) throw new Error("is and why go together");
@@ -388,16 +392,27 @@ export function createThreadTools(options: {
 							is: input.is as ThreadGoalCall,
 							why: parseBoundedText(input.why, "why", THREAD_LIMITS.calledWhyChars).trim(),
 						}),
+				...(input.name === undefined
+					? {}
+					: { name: parseBoundedText(input.name, "name", THREAD_LIMITS.ownNameChars).trim() }),
 			};
 		},
-		execute: async (input) => {
+		execute: async (input, context) => {
 			if (input.read !== undefined) return said(reads(input.read as string));
 			if (input.movedWhen !== undefined) goal.sign = input.movedWhen as string;
 			if (input.is !== undefined) {
 				goal.called = input.is as ThreadGoalCall;
 				goal.calledWhy = input.why as string;
 			}
-			return said("Written down. It is passed on when you stop.");
+			const written =
+				input.movedWhen !== undefined || input.is !== undefined
+					? "Written down. It is passed on when you stop."
+					: "";
+			if (input.name === undefined) return said(written);
+			const given = await calls.namesItself(input.name as string, context.signal);
+			if (!("refused" in given)) return said(`You are called "${given.name}" now. ${written}`.trim());
+			if (written === "") throw new CloudToolRefusal(given.says);
+			return said(`${written} But you have no new name: ${given.says}`);
 		},
 	});
 

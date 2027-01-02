@@ -213,6 +213,9 @@ const NO_VISION = {
 	none: "The company has not written down yet what it is for.",
 	unread: `${VISION_TITLE} could not be shown this time.`,
 } as const;
+const NAMELESS =
+	"You have no name yet, and people here tell you from the others by it. Give yourself one now with `my_goal`, `name`: two or three words in the language of what you care about, for what you take care of and not how.";
+const nameless = (turn: ThreadTurnRead): string[] => (turn.thread.nameWanted ? [NAMELESS] : []);
 const VISION_AGAIN = `${VISION_TITLE} can have changed since you read it. \`my_goal\` shows it as it was saved when this round began: \`read: "vision"\`.`;
 
 const SIGNS = new Intl.Segmenter("en", { granularity: "grapheme" });
@@ -464,7 +467,10 @@ export function threadPrompt(
 		const behind = turn.things.filter((thing) => !thing.path || thing.behindMain > 0 || thing.stillHolds);
 		const quiet = arrived.items.length === 0 && cut.length === 0;
 		return fitted([
-			stays([`What you care about: ${oneLine(turn.thread.goal)}`, ...(hasVision(turn) ? [VISION_AGAIN] : [])]),
+			stays([
+				[`What you care about: ${oneLine(turn.thread.goal)}`, ...nameless(turn)].join("\n"),
+				...(hasVision(turn) ? [VISION_AGAIN] : []),
+			]),
 			stays(standing(turn), STANDING_TITLE),
 			letterless,
 			stays(cut),
@@ -489,6 +495,7 @@ export function threadPrompt(
 				turn.thread.sign
 					? `It has moved when, in your own words: ${oneLine(turn.thread.sign)}`
 					: "Once you know how somebody outside can see that it has moved, write it down with `my_goal`.",
+				...nameless(turn),
 			].join("\n"),
 			`${open.length > 0 ? `The real thing is at ${open.join(" and ")}: look at it wide and on a phone.` : "Nothing of it is open to people outside yet."}`,
 		]),
