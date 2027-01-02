@@ -28,9 +28,12 @@ const listed = (live: readonly LiveAddress[]): string =>
 		)
 		.join("\n");
 
-export function liveLinksForStranger(live: readonly LiveAddress[]): string {
+export function liveLinksForStranger(live: readonly LiveAddress[], mayStayUntried: boolean): string {
 	if (live.length === 0) return "";
-	return `- A link to what the company already has live, at one of the addresses below. ${SHUT_FROM_HERE} That says nothing about the work, so do not try again. Read where the link leads, letter by letter: if it is one of these addresses or a page below one, it leads where it should. What is behind it you cannot see, and then you begin your summary with "Not opened from here:" and the address. But whatever "You would see it like this" describes behind such a link you have not seen, and then it is \`failed\`.
+	const unseen = mayStayUntried
+		? "so never call it `passed`. If that alone kept you from seeing the sentence come true, and everything you could try works, then `status` is `skipped`, and a person decides. Anything you could try that does not work makes it `failed`"
+		: "and then it is `failed`";
+	return `- A link to what the company already has live, at one of the addresses below. ${SHUT_FROM_HERE} That says nothing about the work, so do not try again. Read where the link leads, letter by letter: if it is one of these addresses or a page below one, it leads where it should. What is behind it you cannot see, and then you begin your summary with "Not opened from here:" and the address. But whatever "You would see it like this" describes behind such a link you have not seen, ${unseen}.
 ${listed(live)}
   Any other address that does not open is a fault like any other, also one that looks like these.
 `;
@@ -55,17 +58,30 @@ function standsIn(text: string, host: string): boolean {
 	return whole.test(text.toLowerCase());
 }
 
+export const SKIPPED_NEEDS_AN_ADDRESS =
+	'`skipped` is only for what one of the company\'s live addresses kept from you. Begin your summary with "Not opened from here:" and that address, as it stands in the list, and then say what you saw. Otherwise it is `failed`.';
+
+export function staysUntried(
+	report: { readonly status: string; readonly summary?: string | null } | null | undefined,
+	live: readonly LiveAddress[],
+): boolean {
+	return (
+		report?.status === "skipped" && live.some(({ address }) => standsIn(report.summary ?? "", new URL(address).host))
+	);
+}
+
 export function doubtAboutLiveLink(
 	report: { readonly status: string; readonly summary?: string | null } | null | undefined,
 	looksAt: boolean,
 	live: readonly LiveAddress[],
+	mayStayUntried = false,
 ): string | undefined {
 	if (report?.status !== (looksAt ? "passed" : "failed")) return undefined;
 	const named = live.find(({ address }) => standsIn(report.summary ?? "", new URL(address).host));
 	if (!named) return undefined;
 	const shut = `You name ${named.address}. Your machine cannot open it, because the platform keeps agents' machines off its own servers, so a refused connection there says nothing.`;
-	const begin = `Begin your summary with "Not opened from here: ${named.address}" in either case`;
+	const begin = `Begin your summary with "Not opened from here: ${named.address}" in any case`;
 	return looksAt
 		? `${shut} If that is all you saw, you have not seen the same: report \`failed\`. If you saw it in another way, report \`passed\` once more. ${begin}, and then say what you saw.`
-		: `${shut} If "You would see it like this" asks only where the link leads, and you saw the rest, report \`passed\`. If it describes what is behind the link, or something else stopped you, report \`failed\` once more. ${begin}, and then name the one thing that stopped you.`;
+		: `${shut} If "You would see it like this" asks only where the link leads, and you saw the rest, report \`passed\`. ${mayStayUntried ? "If it describes what is behind the link, and everything you could try works, report `skipped`. If something else stopped you, report `failed` once more." : "If it describes what is behind the link, or something else stopped you, report `failed` once more."} ${begin}, and then name the one thing that stopped you.`;
 }

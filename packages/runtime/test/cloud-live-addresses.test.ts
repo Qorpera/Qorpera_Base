@@ -6,6 +6,7 @@ import {
 	liveLinksForReviewer,
 	liveLinksForStranger,
 	parseLiveAddresses,
+	staysUntried,
 } from "../src/cloud-live-addresses.ts";
 import { buildSurfaceCriticPrompt, parseSurfaceVerificationInspection } from "../src/cloud-surface-verifier.ts";
 import { strangerBrief } from "../src/cloud-to-prove.ts";
@@ -46,7 +47,13 @@ it("tells a stranger what cannot be opened from there, and that any other dead l
 	expect(brief).toContain("Any other address that does not open is a fault like any other");
 	expect(brief).toContain("describes behind such a link you have not seen, and then it is `failed`");
 	expect(strangerBrief(STRANGER, "Website")).not.toContain("Not opened from here");
-	expect(liveLinksForStranger([])).toBe("");
+	expect(liveLinksForStranger([], true)).toBe("");
+	const untried = strangerBrief(STRANGER, "Website", LIVE, true);
+	expect(untried).toContain("you have not seen, so never call it `passed`");
+	expect(untried).toContain("The one exception is `skipped`, for what only one of the live addresses kept from you.");
+	expect(untried).not.toContain("and then it is `failed`.\n  https://");
+	expect(brief).not.toContain("`skipped`");
+	expect(strangerBrief(STRANGER, "Website", [], true)).not.toContain("`skipped`");
 });
 
 it("tells whoever looks at a finding, whoever makes and whoever reviews the same", () => {
@@ -107,4 +114,20 @@ it("asks back when an answer that would send the work back names a live address"
 			"Not opened from here: https://shop.example.test/",
 		);
 	expect(doubtAboutLiveLink(null, false, LIVE)).toBeUndefined();
+});
+
+it("takes skipped as an answer only where a live address of the company stands whole in it", () => {
+	const skipped = {
+		status: "skipped",
+		summary: "Not opened from here: https://shop.example.test/ The button leads there.",
+	};
+	expect(staysUntried(skipped, LIVE)).toBe(true);
+	expect(staysUntried(skipped, [])).toBe(false);
+	expect(staysUntried({ ...skipped, status: "failed" }, LIVE)).toBe(false);
+	expect(staysUntried({ status: "skipped", summary: "https://shop.example.test.evil.test/" }, LIVE)).toBe(false);
+	expect(staysUntried({ status: "skipped" }, LIVE)).toBe(false);
+	const failed = { status: "failed", summary: "https://shop.example.test/ refused" };
+	expect(doubtAboutLiveLink(failed, false, LIVE, true)).toContain("report `skipped`");
+	expect(doubtAboutLiveLink(failed, false, LIVE)).not.toContain("`skipped`");
+	expect(doubtAboutLiveLink(skipped, false, LIVE, true)).toBeUndefined();
 });

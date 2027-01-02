@@ -1998,7 +1998,18 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 					"You name https://shop.example.test/",
 				);
 				await expect(call("coding_finish", finish)).rejects.toThrow("Report first");
-				await call("coding_report_progress", refused);
+				await expect(
+					call("coding_report_progress", {
+						checksSummary: { status: "skipped", summary: "I could not open it." },
+					}),
+				).rejects.toThrow("Begin your summary");
+				await expect(call("coding_finish", finish)).rejects.toThrow("Report first");
+				await call("coding_report_progress", {
+					checksSummary: {
+						status: "skipped",
+						summary: "Not opened from here: https://shop.example.test/ It leads there.",
+					},
+				});
 				await call("coding_finish", finish);
 				return { providerSessionId: "stranger", toolCalls: 5, codexVersion: "pinned", fencedRequests: 2 };
 			} finally {
@@ -2023,6 +2034,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				configureSurfaceRuntime: unused,
 				reportProgress,
 				liveAddresses: [{ address: "https://shop.example.test/", open: true }],
+				liveMayStayUntried: true,
 				toProve: {
 					kind: "stranger",
 					says: "A visitor sees the price.",

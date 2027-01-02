@@ -624,6 +624,7 @@ export interface SurfaceTurnBriefInput {
 	readonly missionId?: string | null;
 	readonly toProve?: ToProveTurn;
 	readonly liveAddresses?: readonly LiveAddress[];
+	readonly liveMayStayUntried?: boolean;
 	readonly appliesDirectly?: boolean;
 	readonly reviewPolicy?: SurfaceReviewPolicy;
 	readonly surfaceLessons?: readonly string[] | null;
@@ -764,7 +765,7 @@ export function surfaceVisitorsWriteSection(mailboxes: CompanyMailboxes | null |
 // WHY: Injects global company Identity assets, Surface domain taste (brief.md), Point-to-Change DOM context, and conflict paths directly into scoped coding turns.
 export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 	if (binding.toProve?.kind === "stranger")
-		return strangerBrief(binding.toProve, binding.surfaceTitle, binding.liveAddresses);
+		return strangerBrief(binding.toProve, binding.surfaceTitle, binding.liveAddresses, binding.liveMayStayUntried);
 	if (binding.toProve?.kind === "finding")
 		return findingBrief(binding.toProve, binding.surfaceTitle, binding.liveAddresses);
 	const headerLines = [`# Surface Context: ${binding.surfaceTitle} (${binding.surfaceSlug})`];

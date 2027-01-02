@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1042,
-	lastMigration: "20261001556000_what_is_live_cannot_be_opened_from_here.sql",
-	migrationsSha256: "5ecbef44ab51786be6a2a97168b509387ffafdc3b483ef8dc5279dc15a27d61f",
-	rpcCount: 3539,
+	migrationCount: 1043,
+	lastMigration: "20261001560000_what_a_stranger_could_not_open.sql",
+	migrationsSha256: "b046f7da3fdcef3fbee830153c8a061265ae0bef349c2a09e6b9fee5e2210440",
+	rpcCount: 3541,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3182,6 +3182,7 @@ export const RPC_CATALOG = {
 	qorpera_stop_company_work: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_stop_run_chain: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
 	qorpera_stranger_ended: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_stranger_shut_out: { overloads: [{ r: ["p_stranger"], o: [] }], roles: [] },
 	qorpera_stranger_unneeded: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_structured_folder_names: { overloads: [{ r: ["p_key"], o: [] }], roles: [] },
 	qorpera_structured_path_kind: { overloads: [{ r: ["p_key"], o: [] }], roles: [] },
@@ -3445,6 +3446,7 @@ export const RPC_CATALOG = {
 	qorpera_to_prove_owed: { overloads: [{ r: ["p_session"], o: [] }], roles: [] },
 	qorpera_to_prove_session_moves: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_to_prove_session_turns: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_to_prove_shut_out: { overloads: [{ r: ["p_session","p_stranger","p_saw"], o: [] }], roles: [] },
 	qorpera_to_prove_stop: { overloads: [{ r: ["p_session","p_why"], o: [] }], roles: [] },
 	qorpera_to_prove_take: { overloads: [{ r: ["p_profile_id","p_number","p_session_id"], o: [] }], roles: [] },
 	qorpera_to_prove_taker: { overloads: [{ r: ["p_entry_id"], o: [] }], roles: [] },

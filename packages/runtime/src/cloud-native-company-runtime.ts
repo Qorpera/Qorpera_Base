@@ -2734,6 +2734,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			...(missionId ? { missionId } : {}),
 			...(toProveTurn ? { toProve: toProveTurn } : {}),
 			...(liveAddresses.length ? { liveAddresses } : {}),
+			...(sessionTurnRaw.liveMayStayUntried === true ? { liveMayStayUntried: true } : {}),
 			...(toProveTurn && "verdict" in toProveTurn && toProveTurn.verdict
 				? {
 						writeVerdict: async (verdict: SentenceVerdict, writeSignal: AbortSignal) => {
