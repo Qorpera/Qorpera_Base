@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { type CloudCodingRepository, isRecord, isUuid } from "@qorpera/contracts";
 import {
 	type BuiltDifference,
@@ -19,6 +20,7 @@ import type { SiteManifestPayload } from "./site-blob-upload.ts";
 import { parseSurfaceRepositoryKey } from "./surface-execution-bridge.ts";
 
 export const BY_ITSELF_FACTS_RPCS = [
+	"qorpera_by_itself_upkeep",
 	"qorpera_by_itself_to_ask",
 	"qorpera_by_itself_says",
 	"qorpera_by_itself_to_read",
@@ -39,6 +41,8 @@ const FILES_READ_MAX = 1_500;
 const ALL_BYTES_MAX = 32 * 1024 * 1024;
 const PIECE_CHARACTERS = 300_000;
 const PIECES_MAX = 64;
+const BUILDS_WAITING_MAX = 4;
+const MEMORY_FOR_A_READING = 1_610_612_736;
 const READS_MAX = 4;
 const WAITS_FOR_THE_READER_SECONDS = 900;
 
@@ -46,6 +50,7 @@ const fieldsOf = (value: unknown): Record<string, unknown> => (isRecord(value) ?
 
 export interface BuiltFilesAtHand {
 	readonly buildId: string;
+	readonly companyId: string;
 	readonly manifest: SiteManifestPayload;
 	readonly read: (paths: readonly string[]) => Promise<ReadonlyMap<string, Uint8Array>>;
 }
@@ -96,63 +101,98 @@ function loadsOf(piece: unknown): BuiltLoads {
 	return { loads: Array.isArray(loads) ? loads.map(String) : [ANYTHING], loose: loose === true };
 }
 
+export async function memoryLeftForAReading(
+	read: (path: string) => Promise<string> = (path) => readFile(path, "utf8"),
+): Promise<boolean> {
+	try {
+		const own = /^0::(\/\S*)$/m.exec(await read("/proc/self/cgroup"))?.[1] ?? "/";
+		const limit = (await read(`/sys/fs/cgroup${own}/memory.max`)).trim();
+		if (limit === "max") return true;
+		const cached = Number(/^inactive_file (\d+)$/m.exec(await read(`/sys/fs/cgroup${own}/memory.stat`))?.[1] ?? 0);
+		const used = Number((await read(`/sys/fs/cgroup${own}/memory.current`)).trim()) - cached;
+		return Number(limit) - used >= MEMORY_FOR_A_READING;
+	} catch {
+		return true;
+	}
+}
+
 export class BuiltFactsKeeper {
 	readonly #control: ByItselfControl;
 	readonly #reader: BuiltFileReader;
 	readonly #report: Report;
 	readonly #stop = new AbortController();
 	readonly #working = new Set<Promise<void>>();
+	readonly #held = new Map<string, Set<string>>();
+	readonly #hasRoom: () => Promise<boolean>;
+	#bytesWaiting = 0;
 	#last: Promise<void> = Promise.resolve();
 
 	constructor(options: {
 		readonly control: ByItselfControl;
 		readonly reader: BuiltFileReader;
 		readonly report: Report;
+		readonly hasRoom?: () => Promise<boolean>;
 	}) {
+		this.#hasRoom = options.hasRoom ?? (() => memoryLeftForAReading());
 		this.#control = options.control;
 		this.#reader = options.reader;
 		this.#report = options.report;
 	}
 
+	async upkeep(signal: AbortSignal): Promise<void> {
+		const { companies } = fieldsOf(
+			await this.#control.call("qorpera_by_itself_upkeep", { p_reader: BUILT_FILE_READER_VERSION }, signal),
+		);
+		const named = new Set(Array.isArray(companies) ? companies.map(String) : []);
+		for (const companyId of this.#held.keys()) if (!named.has(companyId)) this.#held.delete(companyId);
+		for (const companyId of named) if (!this.#held.has(companyId)) this.#held.set(companyId, new Set());
+	}
+
 	async take(built: BuiltFilesAtHand, signal: AbortSignal): Promise<void> {
+		const held = this.#held.get(built.companyId);
+		if (!held) return;
 		try {
 			const files = Object.entries(built.manifest.files).filter(([path]) => isReadBuiltFile(path));
 			if (files.length === 0 || files.length > FILES_READ_MAX) return;
-			const asked = fieldsOf(
-				await this.#control.call(
-					"qorpera_by_itself_to_read",
-					{
-						p_build_id: built.buildId,
-						p_reader: BUILT_FILE_READER_VERSION,
-						p_sha256: [...new Set(files.map(([, file]) => file.sha256))],
-					},
-					signal,
-				),
-			);
-			const wanted = new Set(
-				Array.isArray(asked.read) ? asked.read.filter((one): one is string => typeof one === "string") : [],
-			);
-			if (wanted.size === 0) return;
 			const known = new Map<string, BuiltFileReading>();
-			const taken: { path: string; sha256: string }[] = [];
-			let room = ALL_BYTES_MAX;
+			const taken = new Map<string, string>();
+			let bytesTaken = 0;
 			for (const [path, { sha256, bytes }] of files) {
-				if (!wanted.delete(sha256)) continue;
+				if (held.has(sha256) || known.has(sha256) || taken.has(sha256)) continue;
 				if (bytes > BUILT_FILE_BYTES_MAX) known.set(sha256, { unread: "The file is too large to read" });
-				else if (bytes <= room) {
-					room -= bytes;
-					taken.push({ path, sha256 });
+				else if (bytesTaken + bytes <= ALL_BYTES_MAX) {
+					bytesTaken += bytes;
+					taken.set(sha256, path);
 				}
 			}
-			const contents = await built.read(taken.map((one) => one.path));
-			const toRead = taken.flatMap(({ path, sha256 }) => {
-				const content = contents.get(path);
-				return content ? [{ path, sha256, content }] : [];
-			});
-			const work = this.#last.then(() => this.#keep(built.buildId, toRead, known));
+			if (this.#working.size >= BUILDS_WAITING_MAX || this.#bytesWaiting + bytesTaken > ALL_BYTES_MAX) {
+				this.#report({ event: "by-itself-facts-full", buildId: built.buildId, waiting: this.#working.size });
+				return;
+			}
+			this.#bytesWaiting += bytesTaken;
+			const contents =
+				taken.size > 0 ? built.read([...taken.values()]) : Promise.resolve(new Map<string, Uint8Array>());
+			const all = [...new Set(files.map(([, { sha256 }]) => sha256))];
+			const work = Promise.all([contents.catch(() => null), this.#last])
+				.then(async ([read]) => {
+					if (!read) return;
+					const atHand = [...taken].flatMap(([sha256, path]) => {
+						const content = read.get(path);
+						return content ? [{ path, sha256, content }] : [];
+					});
+					await this.#keep(built.buildId, held, all, atHand, known);
+				})
+				.catch((error) => {
+					if (!this.#stop.signal.aborted)
+						this.#report({ event: "by-itself-facts-error", step: "keep", buildId: built.buildId, error });
+				})
+				.finally(() => {
+					this.#bytesWaiting -= bytesTaken;
+					this.#working.delete(work);
+				});
 			this.#last = work;
 			this.#working.add(work);
-			void work.finally(() => this.#working.delete(work));
+			await contents;
 		} catch (error) {
 			if (!signal.aborted)
 				this.#report({ event: "by-itself-facts-error", step: "take", buildId: built.buildId, error });
@@ -161,32 +201,48 @@ export class BuiltFactsKeeper {
 
 	async #keep(
 		buildId: string,
+		held: Set<string>,
+		all: readonly string[],
 		files: readonly { readonly path: string; readonly sha256: string; readonly content: Uint8Array }[],
 		known: ReadonlyMap<string, BuiltFileReading>,
 	): Promise<void> {
-		try {
-			const read = new Map<string, BuiltFileReading>();
-			for (let left = files, tries = 0; left.length > 0 && tries < READS_MAX; tries += 1) {
-				for (const [sha256, reading] of await this.#reader(left, this.#stop.signal)) read.set(sha256, reading);
-				left = files.filter((file) => !read.has(file.sha256));
-			}
-			for (const [sha256, reading] of [...known, ...read])
-				try {
-					await this.#keepOne(buildId, sha256, reading);
-				} catch (error) {
-					this.#stop.signal.throwIfAborted();
-					await this.#keepOne(buildId, sha256, { unread: COULD_NOT_BE_KEPT });
-					this.#report({ event: "by-itself-facts-error", step: "keep", buildId, sha256, error });
-				}
-		} catch (error) {
-			if (!this.#stop.signal.aborted) this.#report({ event: "by-itself-facts-error", step: "keep", buildId, error });
+		const asked = fieldsOf(
+			await this.#control.call(
+				"qorpera_by_itself_to_read",
+				{ p_build_id: buildId, p_reader: BUILT_FILE_READER_VERSION, p_sha256: all },
+				this.#stop.signal,
+			),
+		);
+		if (!Array.isArray(asked.read)) return;
+		const wanted = new Set(asked.read.map(String));
+		for (const sha256 of all) {
+			if (wanted.has(sha256)) held.delete(sha256);
+			else held.add(sha256);
 		}
+		const toRead = files.filter((file) => wanted.has(file.sha256));
+		if (toRead.length > 0 && !(await this.#hasRoom())) {
+			this.#report({ event: "by-itself-facts-full", buildId, memory: true });
+			return;
+		}
+		const read = new Map<string, BuiltFileReading>([...known].filter(([sha256]) => wanted.has(sha256)));
+		for (let left = toRead, tries = 0; left.length > 0 && tries < READS_MAX; tries += 1) {
+			for (const [sha256, reading] of await this.#reader(left, this.#stop.signal)) read.set(sha256, reading);
+			left = toRead.filter((file) => !read.has(file.sha256));
+		}
+		for (const [sha256, reading] of read)
+			try {
+				if (await this.#keepOne(buildId, sha256, reading)) held.add(sha256);
+			} catch (error) {
+				this.#stop.signal.throwIfAborted();
+				await this.#keepOne(buildId, sha256, { unread: COULD_NOT_BE_KEPT });
+				this.#report({ event: "by-itself-facts-error", step: "keep", buildId, sha256, error });
+			}
 	}
 
-	async #keepOne(buildId: string, sha256: string, reading: BuiltFileReading): Promise<void> {
+	async #keepOne(buildId: string, sha256: string, reading: BuiltFileReading): Promise<boolean> {
 		const pieces = piecesOf(reading);
-		for (const [index, held] of pieces.entries())
-			await this.#control.call(
+		for (const [index, held] of pieces.entries()) {
+			const answer = await this.#control.call(
 				"qorpera_by_itself_keeps",
 				{
 					p_build_id: buildId,
@@ -198,6 +254,9 @@ export class BuiltFactsKeeper {
 				},
 				this.#stop.signal,
 			);
+			if (fieldsOf(answer).kept !== true) return false;
+		}
+		return true;
 	}
 
 	async settled(): Promise<void> {

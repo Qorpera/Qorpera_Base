@@ -298,6 +298,8 @@ export const STEPS = [
 			/^packages\/object-gateway\/src\/folder-service\/(core|view-tree|https-request|service|staging|mounts|machines|plan|pending|protocol|objects|search)\.ts$/,
 			/^packages\/object-gateway\/src\/(connection-files|company-folder-creation|platform-folder-writer|object-store|native-objects|dependency|service|supabase-authority|supabase-headers|folder-service-objects|folder-objects|member-folder-commits)\.ts$/,
 			/^packages\/cloud-client\/src\/company-state-files\.ts$/,
+			/^packages\/runner-orchestrator\/src\/(built-file-[a-z]+|by-itself-facts-worker)\.ts$/,
+			/^packages\/web\/scripts\/bundle\.mjs$/,
 			/^scripts\/runtime-roll\.mjs$/,
 			/^deploy\/agent-exit\/undo-\d{14}\.sql$/,
 			...HOSTED_DB_SCRIPTS.map(regex),

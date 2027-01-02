@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1060,
 	lastMigration: "20261001561000_what_a_built_page_holds.sql",
-	migrationsSha256: "f0904e7fb02d9d8c0c9f10aceecdf227fcaada63f48dedbf78f1d2282eb641b0",
-	rpcCount: 3759,
+	migrationsSha256: "d590d8c3d03e89c57c7a414985ab5d40819c197346268785ec03ebcb5d725b16",
+	rpcCount: 3760,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -268,6 +268,7 @@ export const RPC_CATALOG = {
 	qorpera_by_itself_says: { overloads: [{ r: ["p_verdict_id","p_part","p_head_sha","p_answer"], o: [] }], roles: ["service_role"] },
 	qorpera_by_itself_to_ask: { overloads: [{ r: ["p_part"], o: ["p_limit"] }], roles: ["service_role"] },
 	qorpera_by_itself_to_read: { overloads: [{ r: ["p_build_id","p_reader","p_sha256"], o: [] }], roles: ["service_role"] },
+	qorpera_by_itself_upkeep: { overloads: [{ r: ["p_reader"], o: [] }], roles: ["service_role"] },
 	qorpera_call_mail_function: { overloads: [{ r: ["p_mail"], o: [] }], roles: [] },
 	qorpera_can_authorize_profile: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["anon","authenticated","service_role"] },
 	qorpera_can_delete_member_chat_image: { overloads: [{ r: ["p_object_name"], o: [] }], roles: ["authenticated"] },

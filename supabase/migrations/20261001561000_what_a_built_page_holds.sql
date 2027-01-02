@@ -42,11 +42,21 @@ begin
 	if auth.role() is distinct from 'service_role' then raise exception 'Only the platform writes here' using errcode = '42501'; end if;
 	select build.profile_id into v_profile from public.qorpera_surface_preview_builds as build join public.qorpera_by_itself_companies as company on company.profile_id = build.profile_id
 	where build.id = p_build_id and build.state in ('running', 'built');
-	if v_profile is null then return '{"kept":false}'; end if;
-	delete from public.qorpera_by_itself_file_facts as old where old.profile_id = v_profile and (old.read_at < clock_timestamp() - interval '14 days'
-		or old.reader = p_reader and old.sha256 = p_sha256 and (old.pieces is distinct from p_pieces or old.held ? 'unread'));
+	if v_profile is null or (select count(*) from public.qorpera_by_itself_file_facts as known where known.profile_id = v_profile) >= 10000 then return '{"kept":false}'; end if;
+	delete from public.qorpera_by_itself_file_facts as old where old.profile_id = v_profile and old.reader = p_reader and old.sha256 = p_sha256 and (old.pieces is distinct from p_pieces or old.held ? 'unread');
 	insert into public.qorpera_by_itself_file_facts(profile_id, reader, sha256, piece, pieces, held) values (v_profile, p_reader, p_sha256, p_piece, p_pieces, p_held) on conflict do nothing;
 	return '{"kept":true}';
+end $$;
+
+create function public.qorpera_by_itself_upkeep(p_reader text)
+returns jsonb language plpgsql security definer set search_path = '' set lock_timeout = '5s' as $$
+begin
+	if auth.role() is distinct from 'service_role' then raise exception 'Only the platform looks after this' using errcode = '42501'; end if;
+	delete from public.qorpera_by_itself_file_facts as old where old.read_at < clock_timestamp() - interval '14 days' or old.reader <> p_reader and old.read_at < clock_timestamp() - interval '1 day';
+	delete from public.qorpera_by_itself_file_facts as old using (select kept.profile_id, kept.reader, kept.sha256, kept.piece, row_number() over (partition by kept.profile_id order by kept.read_at desc, kept.sha256, kept.piece) as place
+			from public.qorpera_by_itself_file_facts as kept) as ranked
+	where ranked.place > 8000 and (old.profile_id, old.reader, old.sha256, old.piece) = (ranked.profile_id, ranked.reader, ranked.sha256, ranked.piece);
+	return jsonb_build_object('companies', (select coalesce(jsonb_agg(company.profile_id order by company.profile_id), '[]') from public.qorpera_by_itself_companies as company));
 end $$;
 
 create function public.qorpera_by_itself_built(p_verdict_id uuid, p_reader text)
@@ -101,6 +111,6 @@ begin
 			and known.pieces = (select count(*) from public.qorpera_by_itself_file_facts as other where other.profile_id = known.profile_id and other.reader = known.reader and other.sha256 = known.sha256)), '{}');
 end $$;
 
-revoke all on function public.qorpera_by_itself_to_read(uuid, text, text[]), public.qorpera_by_itself_keeps(uuid, text, text, integer, integer, jsonb), public.qorpera_by_itself_built(uuid, text), public.qorpera_by_itself_facts(uuid, text, text, integer)
+revoke all on function public.qorpera_by_itself_upkeep(text), public.qorpera_by_itself_to_read(uuid, text, text[]), public.qorpera_by_itself_keeps(uuid, text, text, integer, integer, jsonb), public.qorpera_by_itself_built(uuid, text), public.qorpera_by_itself_facts(uuid, text, text, integer)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
-grant execute on function public.qorpera_by_itself_to_read(uuid, text, text[]), public.qorpera_by_itself_keeps(uuid, text, text, integer, integer, jsonb), public.qorpera_by_itself_built(uuid, text), public.qorpera_by_itself_facts(uuid, text, text, integer) to service_role;
+grant execute on function public.qorpera_by_itself_upkeep(text), public.qorpera_by_itself_to_read(uuid, text, text[]), public.qorpera_by_itself_keeps(uuid, text, text, integer, integer, jsonb), public.qorpera_by_itself_built(uuid, text), public.qorpera_by_itself_facts(uuid, text, text, integer) to service_role;

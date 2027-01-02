@@ -37,7 +37,12 @@ export const BUILT_FINDINGS = [
 ] as const;
 export type BuiltFinding = (typeof BUILT_FINDINGS)[number];
 
-const SPEAKS_WHEN_THERE_IS = { "+": "more than before", "-": "less than before", "=": "more or less" } as const;
+const SPEAKS_WHEN_THERE_IS = {
+	"+": "more than before",
+	"-": "less than before",
+	"=": "more or less",
+	"~": "the same in another order",
+} as const;
 export type BuiltFactWhen = keyof typeof SPEAKS_WHEN_THERE_IS;
 export type BuiltFact = readonly [count: number, sample: string];
 export interface BuiltFileFacts {
@@ -72,7 +77,10 @@ export class BuiltFacts {
 	#loose = false;
 
 	add(when: BuiltFactWhen, finding: BuiltFinding, key: string, sample: string = key): void {
-		const id = `${when}${finding}:${createHash("sha256").update(key).digest("base64url").slice(0, 24)}`;
+		this.#put(`${when}${finding}:${createHash("sha256").update(key).digest("base64url").slice(0, 24)}`, sample);
+	}
+
+	#put(id: string, sample: string): void {
 		const known = this.#facts.get(id);
 		if (known) known[0] += 1;
 		else if (this.#facts.size >= BUILT_FACTS_MAX) throw new BuiltFileUnreadable("More facts than can be compared");
@@ -87,6 +95,15 @@ export class BuiltFacts {
 						.slice(0, SAMPLE_CHARACTERS),
 				),
 			]);
+	}
+
+	order(items: readonly string[]): void {
+		if (items.length < 2) return;
+		const marks = items.map((item) => createHash("sha256").update(item).digest("base64url").slice(0, 16));
+		const [same, ordered] = [[...marks].sort(), marks].map((list) =>
+			createHash("sha256").update(list.join()).digest("base64url").slice(0, 16),
+		);
+		this.#put(`~chooses_for_them:${same}:${ordered}`, `in this order: ${items.slice(0, 3).join(" | ")}`);
 	}
 
 	wears(names: string): void {
@@ -187,6 +204,12 @@ const MEANING_WORDS = new Set(
 		"ikke ingen intet uden hverken ej naeppe skal maa kun bare alle hver enhver nogle nogen fleste mange faa begge undtagen medmindre indtil foer efter mindre mindst hoejst under over halv halvt dobbelt"
 	).split(" "),
 );
+const TIME_WORDS = new Set(
+	(
+		"minute minutes hour hours hourly day days daily week weeks weekly weekend weekends month months monthly year years yearly today tomorrow tonight overnight immediately instantly soon monday tuesday wednesday thursday friday saturday sunday " +
+		"minut minutter timer dag dage dagen dagene dagligt doegn doegnet uge uger ugen ugentligt weekenden maaned maaneder aar aaret morgen aften formiddag eftermiddag hverdag hverdage straks snart omgaaende mandag tirsdag onsdag torsdag fredag loerdag soendag"
+	).split(" "),
+);
 const NUMBER_WORDS = new Set(
 	(
 		"two three four five six seven eight nine ten eleven twelve twenty thirty forty fifty hundred hundreds thousand thousands million millions billion " +
@@ -275,6 +298,7 @@ export function findingsInWords(long: string, options: { readonly looks?: boolea
 	if (!options.looks && A_NUMBER.test(folded)) found.add("a_number");
 	if (list.length > 1 && list.some((word) => NUMBER_WORDS.has(word))) found.add("a_number");
 	if (list.length > 2 && list.some((word) => MEANING_WORDS.has(word))) found.add("turns_a_meaning");
+	if (!options.looks && list.some((word) => TIME_WORDS.has(word))) found.add("a_promise");
 	return [...found];
 }
 

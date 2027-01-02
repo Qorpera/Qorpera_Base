@@ -196,7 +196,12 @@ export class CodingSiteCollector {
 			routerInternalUrl: nativeEdge.routerInternalUrl,
 			controlToken: nativeEdge.controlToken,
 			fetchImpl: nativeEdge.fetchImpl,
-			...(builtFacts ? { onBuilt: (built) => builtFacts.take({ buildId: build.buildId, ...built }, signal) } : {}),
+			...(builtFacts
+				? {
+						onBuilt: (built) =>
+							builtFacts.take({ buildId: build.buildId, companyId: claim.profileId, ...built }, signal),
+					}
+				: {}),
 			signal,
 		});
 	}

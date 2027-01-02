@@ -7,6 +7,7 @@ import {
 	BuiltFactsKeeper,
 	BY_ITSELF_FACTS_RPCS,
 	ByItselfFactsWorker,
+	memoryLeftForAReading,
 	piecesOf,
 	readingOf,
 } from "../src/by-itself-facts-worker.ts";
@@ -18,6 +19,16 @@ const bytes = (text: string) => new TextEncoder().encode(text);
 const signal = new AbortController().signal;
 const PAGE =
 	'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Bikes</title><link rel="stylesheet" href="/style.css"></head><body><p>Bikes for the city</p></body></html>';
+
+const COMPANY = randomUUID();
+
+function gate() {
+	let resolve: () => void = () => undefined;
+	const promise = new Promise<void>((done) => {
+		resolve = done;
+	});
+	return { promise, resolve: () => resolve() };
+}
 
 function store(options: { named?: boolean } = {}) {
 	const kept = new Map<string, unknown[]>();
@@ -32,6 +43,7 @@ function store(options: { named?: boolean } = {}) {
 		calls.push({ method, args });
 		expect(BY_ITSELF_FACTS_RPCS).toContain(method);
 		if (state.fails === method) throw new Error("the line is down");
+		if (method === "qorpera_by_itself_upkeep") return { companies: options.named === false ? [] : [COMPANY] };
 		if (method === "qorpera_by_itself_to_read")
 			return { read: options.named === false ? [] : (args.p_sha256 as string[]).filter((one) => !kept.has(one)) };
 		if (method === "qorpera_by_itself_keeps") {
@@ -70,21 +82,44 @@ const site = (files: Record<string, string>) => ({
 	not_found_page: null,
 });
 
-async function built(at: ReturnType<typeof store>, files: Record<string, string>, reader = plainReader) {
+function keeperOf(at: Pick<ReturnType<typeof store>, "control">, reader = plainReader, hasRoom = async () => true) {
 	const events: Record<string, unknown>[] = [];
 	const asked: string[][] = [];
-	const keeper = new BuiltFactsKeeper({ control: at.control, reader, report: (event) => events.push(event) });
-	await keeper.take(
-		{
-			buildId: randomUUID(),
-			manifest: site(files),
-			read: async (paths) => {
-				asked.push([...paths]);
-				return new Map(paths.map((path) => [path, bytes(files[path] ?? "")]));
+	const keeper = new BuiltFactsKeeper({ control: at.control, reader, report: (event) => events.push(event), hasRoom });
+	const builds = (files: Record<string, string>, over: { bytes?: number; companyId?: string } = {}) => {
+		const manifest = site(files);
+		return keeper.take(
+			{
+				buildId: randomUUID(),
+				companyId: over.companyId ?? COMPANY,
+				manifest: {
+					...manifest,
+					files: Object.fromEntries(
+						Object.entries(manifest.files).map(([path, one]) => [
+							path,
+							{ ...one, bytes: over.bytes ?? one.bytes },
+						]),
+					),
+				},
+				read: async (paths) => {
+					asked.push([...paths]);
+					return new Map(paths.map((path) => [path, bytes(files[path] ?? "")]));
+				},
 			},
-		},
-		signal,
-	);
+			signal,
+		);
+	};
+	return { keeper, events, asked, builds };
+}
+
+async function built(
+	at: Pick<ReturnType<typeof store>, "control">,
+	files: Record<string, string>,
+	reader = plainReader,
+) {
+	const { keeper, events, asked, builds } = keeperOf(at, reader);
+	await keeper.upkeep(signal);
+	await builds(files);
 	await keeper.settled();
 	return { events, asked };
 }
@@ -92,16 +127,188 @@ async function built(at: ReturnType<typeof store>, files: Record<string, string>
 describe("what is kept of a built page", () => {
 	it("reads each file once, and no picture", async () => {
 		const at = store();
-		const files = { "index.html": PAGE, "style.css": "p{color:#123}", "bike.png": "picture" };
-		expect((await built(at, files)).asked).toEqual([["index.html", "style.css"]]);
+		const files = { "index.html": PAGE, "style.css": "p{color:#123}", "bike.png": "picture", "again.html": PAGE };
+		const { keeper, asked, builds } = keeperOf(at);
+		await keeper.upkeep(signal);
+		await builds(files);
+		await keeper.settled();
 		expect([...at.kept.keys()].sort()).toEqual([shaOf(PAGE), shaOf("p{color:#123}")].sort());
-		expect((await built(at, { ...files, "style.css": "p{color:#456}" })).asked).toEqual([["style.css"]]);
+		await builds({ ...files, "style.css": "p{color:#456}" });
+		await keeper.settled();
+		await builds(files);
+		await keeper.settled();
+		expect(asked).toEqual([["index.html", "style.css"], ["style.css"]]);
+		expect(at.calls.filter((call) => call.method === "qorpera_by_itself_to_read")).toHaveLength(3);
+		at.kept.delete(shaOf(PAGE));
+		for (let build = 0; build < 2; build += 1) {
+			await builds(files);
+			await keeper.settled();
+		}
+		expect(asked[2]).toEqual(["index.html"]);
+		expect(at.kept.has(shaOf(PAGE))).toBe(true);
 	});
 
-	it("reads nothing of a company that is not named", async () => {
+	it("does not ask, or read, for a company that is not named", async () => {
 		const at = store({ named: false });
-		expect((await built(at, { "index.html": PAGE })).asked).toEqual([]);
-		expect(at.calls.map((call) => call.method)).toEqual(["qorpera_by_itself_to_read"]);
+		const { keeper, asked, events, builds } = keeperOf(at);
+		await builds({ "index.html": PAGE });
+		await keeper.upkeep(signal);
+		await builds({ "index.html": PAGE });
+		const named = keeperOf(store());
+		await named.keeper.upkeep(signal);
+		await named.builds({ "index.html": PAGE }, { companyId: randomUUID() });
+		expect([asked, named.asked, events, named.events]).toEqual([[], [], [], []]);
+		expect(at.calls.map((call) => call.method)).toEqual(["qorpera_by_itself_upkeep"]);
+	});
+
+	it("after a new start takes everything once, and reads only what is missing", async () => {
+		const at = store();
+		await built(at, { "a.js": "a(1)" });
+		const read: string[][] = [];
+		const { keeper, asked, builds } = keeperOf(at, (files, stop) => {
+			read.push(files.map((one) => one.path));
+			return plainReader(files, stop);
+		});
+		await keeper.upkeep(signal);
+		for (let build = 0; build < 2; build += 1) {
+			await builds({ "a.js": "a(1)", "b.js": "a(2)" });
+			await keeper.settled();
+		}
+		expect(asked).toEqual([["a.js", "b.js"]]);
+		expect(read).toEqual([["b.js"]]);
+	});
+
+	it("lets the machine go only when it has the files", async () => {
+		const given = gate();
+		const { keeper } = keeperOf(store());
+		await keeper.upkeep(signal);
+		let gone = false;
+		const taken = keeper
+			.take(
+				{
+					buildId: randomUUID(),
+					companyId: COMPANY,
+					manifest: site({ "a.js": "a(1)" }),
+					read: () => given.promise.then(() => new Map([["a.js", bytes("a(1)")]])),
+				},
+				signal,
+			)
+			.then(() => {
+				gone = true;
+			});
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(gone).toBe(false);
+		given.resolve();
+		await taken;
+		await keeper.settled();
+	});
+
+	it("forgets a company that is no longer named", async () => {
+		const options = { named: true };
+		const at = store(options);
+		const { keeper, asked, builds } = keeperOf(at);
+		await keeper.upkeep(signal);
+		options.named = false;
+		await keeper.upkeep(signal);
+		await builds({ "index.html": PAGE });
+		expect(asked).toEqual([]);
+	});
+
+	it("lets the build go on while the database takes its time", async () => {
+		const at = store();
+		let answer: () => void = () => undefined;
+		const slow = new Promise<void>((resolve) => {
+			answer = resolve;
+		});
+		const call: typeof at.control.call = async (method, args) => {
+			if (method === "qorpera_by_itself_to_read") await slow;
+			return await at.control.call(method, args);
+		};
+		const { keeper, builds } = keeperOf({ control: { call } });
+		await keeper.upkeep(signal);
+		await builds({ "index.html": PAGE });
+		expect(at.kept.size).toBe(0);
+		answer();
+		await keeper.settled();
+		expect(at.kept.size).toBe(1);
+	});
+
+	it("takes no more than it can hold, and says so", async () => {
+		const at = store();
+		const waiting = gate();
+		const { keeper, events, asked, builds } = keeperOf(at, async (files, stop) => {
+			await waiting.promise;
+			return plainReader(files, stop);
+		});
+		await keeper.upkeep(signal);
+		for (let build = 0; build < 6; build += 1) await builds({ "a.js": `a(${build})` });
+		expect(asked).toHaveLength(4);
+		expect(events).toMatchObject([
+			{ event: "by-itself-facts-full", waiting: 4 },
+			{ event: "by-itself-facts-full", waiting: 4 },
+		]);
+		waiting.resolve();
+		await keeper.settled();
+		await builds({ "a.js": "a(9)" }, { bytes: 5_000_000 });
+		await keeper.settled();
+		expect(at.kept.size).toBe(5);
+	});
+
+	it("counts what waits by its size", async () => {
+		const waiting = gate();
+		const { keeper, events, asked, builds } = keeperOf(store(), async () => {
+			await waiting.promise;
+			return new Map();
+		});
+		await keeper.upkeep(signal);
+		const large = (name: string) =>
+			Object.fromEntries(Array.from({ length: 4 }, (_, index) => [`${index}.js`, `${name}(${index})`]));
+		await builds(large("a"), { bytes: 5_000_000 });
+		await builds(large("b"), { bytes: 5_000_000 });
+		expect([asked.length, events.length]).toEqual([1, 1]);
+		waiting.resolve();
+		await keeper.settled();
+	});
+
+	it("does not begin to read when the executor has little memory left", async () => {
+		const at = store();
+		const { keeper, events, builds } = keeperOf(at, plainReader, async () => false);
+		await keeper.upkeep(signal);
+		await builds({ "a.js": "a(1)" });
+		await keeper.settled();
+		expect(at.kept.size).toBe(0);
+		expect(events).toMatchObject([{ event: "by-itself-facts-full", memory: true }]);
+	});
+
+	it("knows how much memory is left from the limit it runs under", async () => {
+		const gigabyte = 1_073_741_824;
+		const machine = (max: string, current: number, cached: number) => async (path: string) => {
+			if (path === "/proc/self/cgroup") return "0::/system.slice/executor.service\n";
+			if (path === "/sys/fs/cgroup/system.slice/executor.service/memory.max") return `${max}\n`;
+			if (path === "/sys/fs/cgroup/system.slice/executor.service/memory.current") return `${current}\n`;
+			if (path === "/sys/fs/cgroup/system.slice/executor.service/memory.stat")
+				return `anon 1\ninactive_file ${cached}\n`;
+			throw new Error(path);
+		};
+		const four = String(4 * gigabyte);
+		expect(await memoryLeftForAReading(machine(four, 2 * gigabyte, 0))).toBe(true);
+		expect(await memoryLeftForAReading(machine(four, 3 * gigabyte, 0))).toBe(false);
+		expect(await memoryLeftForAReading(machine(four, 3 * gigabyte, gigabyte))).toBe(true);
+		expect(await memoryLeftForAReading(machine("max", 90 * gigabyte, 0))).toBe(true);
+		expect(await memoryLeftForAReading(async () => Promise.reject(new Error("no such file")))).toBe(true);
+	});
+
+	it("keeps nothing more once the company has all it may have", async () => {
+		const at = store();
+		const call: typeof at.control.call = async (method, args) =>
+			method === "qorpera_by_itself_keeps" ? { kept: false } : at.control.call(method, args);
+		const { keeper, asked, builds } = keeperOf({ control: { call } });
+		await keeper.upkeep(signal);
+		for (let build = 0; build < 2; build += 1) {
+			await builds({ "a.js": "a(1)" });
+			await keeper.settled();
+		}
+		expect(asked).toEqual([["a.js"], ["a.js"]]);
 	});
 
 	it("never stands in the way of the build", async () => {
@@ -122,11 +329,13 @@ describe("what is kept of a built page", () => {
 
 	it("says of a file that is too large that nobody has read it", async () => {
 		const at = store();
-		const keeper = new BuiltFactsKeeper({ control: at.control, reader: plainReader, report: () => undefined });
+		const { keeper } = keeperOf(at);
+		await keeper.upkeep(signal);
 		const manifest = site({ "index.html": PAGE, "app.js": "a" });
 		await keeper.take(
 			{
 				buildId: randomUUID(),
+				companyId: COMPANY,
 				manifest: {
 					...manifest,
 					files: {
@@ -145,25 +354,13 @@ describe("what is kept of a built page", () => {
 	it("leaves a file for the next build when this one has no room for it", async () => {
 		const at = store();
 		const large = Object.fromEntries(Array.from({ length: 9 }, (_, index) => [`${index}.js`, `a(${index})`]));
-		const manifest = site(large);
-		const files = Object.fromEntries(
-			Object.entries(manifest.files).map(([path, one]) => [path, { ...one, bytes: 4_000_000 }]),
-		);
-		const keeper = new BuiltFactsKeeper({ control: at.control, reader: plainReader, report: () => undefined });
-		const take = () =>
-			keeper.take(
-				{
-					buildId: randomUUID(),
-					manifest: { ...manifest, files },
-					read: async (paths) => new Map(paths.map((path) => [path, bytes(large[path] ?? "")])),
-				},
-				signal,
-			);
-		await take();
+		const { keeper, builds } = keeperOf(at);
+		await keeper.upkeep(signal);
+		await builds(large, { bytes: 4_000_000 });
 		await keeper.settled();
 		expect(at.kept.size).toBe(8);
 		expect(at.kept.has(shaOf("a(8)"))).toBe(false);
-		await take();
+		await builds(large, { bytes: 4_000_000 });
 		await keeper.settled();
 		expect(at.kept.size).toBe(9);
 		expect(JSON.stringify([...at.kept.values()])).not.toContain("unread");

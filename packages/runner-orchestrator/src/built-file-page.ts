@@ -261,6 +261,7 @@ export function readPage(
 		: parse(source, { scriptingEnabled: false });
 	const lines: { text: string; readonly at: PageNode }[] = [{ text: "", at: root }];
 	const open: (PageNode | { readonly after: PageNode })[] = [root];
+	const choices = new Map<string, string[]>();
 	while (open.length > 0) {
 		const node = open.pop();
 		if (!node) break;
@@ -279,6 +280,8 @@ export function readPage(
 				.map((child) => (child.nodeName === "#text" ? (child as DefaultTreeAdapterTypes.TextNode).value : ""))
 				.join("");
 			readElement(facts, element, text, inner);
+			const group = groupOf(element);
+			if (group) choices.set(group, [...(choices.get(group) ?? []), choiceOf(element)]);
 			if (element.tagName === "script" || element.tagName === "style") children = [];
 			if (element.tagName === "template") children = [(element as DefaultTreeAdapterTypes.Template).content];
 			if (LINES.has(element.tagName)) {
@@ -288,11 +291,40 @@ export function readPage(
 		}
 		for (let index = children.length - 1; index >= 0; index -= 1) open.push(children[index] as PageNode);
 	}
+	for (const [group, items] of choices) {
+		facts.order(items);
+		if (group !== PRESSED && items.length > 1)
+			facts.add("=", "chooses_for_them", `first|${group}|${items[0]}`, `first: ${items[0]}`);
+	}
 	let beside = "";
 	for (const line of lines) {
 		if (readWords(facts, line.text, { beside })) readSurroundings(facts, line.at);
 		if (line.text.trim() !== "") beside = line.text.replace(/\s+/g, " ").trim();
 	}
+}
+
+const PRESSED = "pressed";
+
+function groupOf(element: PageElement): string | null {
+	const given = (name: string) => element.attrs.find((one) => one.name === name)?.value ?? "";
+	if (element.tagName === "a" || element.tagName === "button") return PRESSED;
+	if (element.tagName === "input" && given("type").toLowerCase() === "radio") return `radio ${given("name")}`;
+	if (element.tagName !== "option") return null;
+	let at: PageNode | null = element.parentNode;
+	while (at && "tagName" in at && (at as PageElement).tagName !== "select") at = (at as PageElement).parentNode;
+	return `select ${at && "attrs" in at ? (at as PageElement).attrs.map((one) => `${one.name}=${one.value}`).join(" ") : ""}`;
+}
+
+function choiceOf(element: PageElement): string {
+	const words: string[] = element.attrs
+		.filter((one) => /^(?:value|href|id|name)$/.test(one.name))
+		.map((one) => one.value);
+	const open: PageNode[] = [element];
+	for (let node = open.pop(); node; node = open.pop()) {
+		if (node.nodeName === "#text") words.push((node as DefaultTreeAdapterTypes.TextNode).value.trim());
+		else if ("childNodes" in node) open.push(...[...node.childNodes].reverse());
+	}
+	return words.filter(Boolean).join(" ");
 }
 
 function readSurroundings(facts: BuiltFacts, from: PageNode): void {

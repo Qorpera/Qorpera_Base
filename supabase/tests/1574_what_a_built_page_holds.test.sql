@@ -68,12 +68,21 @@ begin
 	perform pg_temp.po_is('6: with all its pieces', (select count(*)::text from public.qorpera_by_itself_file_facts where read_at > clock_timestamp() - interval '1 minute'), '3');
 	update public.qorpera_by_itself_file_facts set read_at = clock_timestamp() - interval '15 days' where sha256 = repeat('1', 64);
 	perform pg_temp.bf_keeps(v_build, 'b', '{"unread":"too large"}');
+	perform pg_temp.po_is('6: the platform looks after it every minute, and hears which companies are named', pg_temp.cis_service('select public.qorpera_by_itself_upkeep(''built-files/1'')') #>> '{companies}', jsonb_build_array(pg_temp.clp_company())::text);
 	perform pg_temp.po_is('6: what was read long ago goes', (select string_agg(distinct left(sha256, 1), '' order by left(sha256, 1)) from public.qorpera_by_itself_file_facts), '2b');
 	perform pg_temp.po_is('6: one nobody could read is not tried again the same day', pg_temp.bf_to_read(v_build, 'b'), 'nothing');
 	update public.qorpera_by_itself_file_facts set read_at = clock_timestamp() - interval '25 hours' where sha256 = repeat('b', 64);
 	perform pg_temp.po_is('6: but a day later', pg_temp.bf_to_read(v_build, 'b'), 'b');
 	perform pg_temp.bf_keeps(v_build, 'b', '{"facts":{}}');
 	perform pg_temp.po_is('6: and then it is read', pg_temp.bf_facts('b')::text || ' ' || (select count(*) from public.qorpera_by_itself_file_facts where sha256 = repeat('b', 64)), '{"held": {"facts": {}}, "pieces": 1} 1');
+	insert into public.qorpera_by_itself_file_facts(profile_id, reader, sha256, piece, pieces, held, read_at) select pg_temp.clp_company(), 'built-files/2', repeat('e', 64), 1, 1, '{}', clock_timestamp() - make_interval(hours => one.hours) from unnest(array[23]) as one(hours);
+	insert into public.qorpera_by_itself_file_facts(profile_id, reader, sha256, piece, pieces, held, read_at) select pg_temp.clp_company(), 'built-files/2', repeat('f', 64), 1, 1, '{}', clock_timestamp() - interval '25 hours';
+	perform pg_temp.cis_service('select public.qorpera_by_itself_upkeep(''built-files/1'')');
+	perform pg_temp.po_is('6: what another reader read goes after a day', (select string_agg(distinct left(sha256, 1), '' order by left(sha256, 1)) from public.qorpera_by_itself_file_facts), '2be');
+	insert into public.qorpera_by_itself_file_facts(profile_id, reader, sha256, piece, pieces, held, read_at) select pg_temp.clp_company(), 'built-files/1', encode(extensions.digest(n::text, 'sha256'), 'hex'), 1, 1, '{}', clock_timestamp() - make_interval(secs => n) from generate_series(1, 9996) as n;
+	perform pg_temp.po_is('6: a company has room for so much and no more', pg_temp.bf_keeps(v_build, 'c', '{}') || ' ' || (select count(*) from public.qorpera_by_itself_file_facts), 'false 10000');
+	perform pg_temp.cis_service('select public.qorpera_by_itself_upkeep(''built-files/1'')');
+	perform pg_temp.po_is('6: then the oldest go', (select count(*) || ' ' || exists (select 1 from public.qorpera_by_itself_file_facts where sha256 = encode(extensions.digest('1', 'sha256'), 'hex')) || ' ' || exists (select 1 from public.qorpera_by_itself_file_facts where sha256 = encode(extensions.digest('9996', 'sha256'), 'hex')) from public.qorpera_by_itself_file_facts) || ' ' || pg_temp.bf_keeps(v_build, 'c', '{}'), '8000 true false true');
 	perform public.qorpera_name_by_itself_company(pg_temp.clp_company(), null);
 	perform pg_temp.po_is('7: a company that is not named any more leaves nothing behind', (select count(*)::text from public.qorpera_by_itself_file_facts), '0');
 	perform pg_temp.po_is('7: and nothing is read or kept there', pg_temp.bf_to_read(v_build, '12') || ' ' || pg_temp.bf_keeps(v_build, '1', '{}'), 'nothing false');
@@ -108,7 +117,7 @@ rollback to savepoint bf_ready;
 do $$
 declare v_call text; v_role text;
 begin
-	foreach v_call in array array['qorpera_by_itself_to_read(null, null, null)', 'qorpera_by_itself_keeps(null, null, null, null, null, null)', 'qorpera_by_itself_built(null, null)', 'qorpera_by_itself_facts(null, null, null)'] loop
+	foreach v_call in array array['qorpera_by_itself_upkeep(null)', 'qorpera_by_itself_to_read(null, null, null)', 'qorpera_by_itself_keeps(null, null, null, null, null, null)', 'qorpera_by_itself_built(null, null)', 'qorpera_by_itself_facts(null, null, null)'] loop
 		perform pg_temp.po_is('10: only the platform calls ' || v_call, left(pg_temp.cis_member_error(pg_temp.cis_dana(), 'select public.' || v_call), 5), '42501');
 	end loop;
 	perform pg_temp.base_assert(not exists (select 1 from public.qorpera_native_host_calls where name ~ 'by_itself'), '10: and no agent');

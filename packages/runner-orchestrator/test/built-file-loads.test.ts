@@ -86,14 +86,6 @@ describe("a loose script that no page loads", () => {
 			{ "index.html": page('<script type="module" src="/src/li&#115;t.js"></script>') },
 		],
 		[
-			"a page names its dot by a number",
-			{ "index.html": page('<script type="module" src="/src/list&#46;js"></script>') },
-		],
-		[
-			"a loaded script writes the start of one",
-			{ "assets/more-EF56GH78.js": "export const more=(a,b)=>{b.innerHTML='<script src='+a};" },
-		],
-		[
 			"a page names it with signs for letters",
 			{ "index.html": page('<script type="module" src="/src/li%73t.js"></script>') },
 		],

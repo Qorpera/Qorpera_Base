@@ -152,6 +152,9 @@ const ADDRESS_KEYS = new Set(
 		"href src srcset srcSet action formAction formaction poster ping xlinkHref imageSrcSet imagesrcset cite manifest codebase background",
 	),
 );
+const ONE_CAN_PRESS =
+	/"(?:a|button|option|input|select|label|summary|radio|checkbox)"|href|[Cc]lick|on(?:Change|Select|Press|Submit)/;
+const PUTS_IN_ORDER = new Set(list("append prepend replaceChildren before after replaceWith"));
 const CHOICE_KEYS = new Set(list("checked defaultChecked selected defaultSelected required readOnly noValidate"));
 const HIDING_KEYS = new Set(
 	list(
@@ -606,6 +609,9 @@ class Reading {
 			case "WithStatement":
 				this.#finds("hidden_way", node, "with");
 				return;
+			case "ArrayExpression":
+				this.#inOrder(partList(node, "elements"));
+				return;
 			case "TemplateElement":
 				this.#facts.names((node.value as { cooked?: string | null }).cooked ?? ".js", false);
 				return;
@@ -873,6 +879,12 @@ class Reading {
 		void node;
 	}
 
+	#inOrder(items: readonly Code[]): void {
+		if (items.length < 2) return;
+		const shapes = items.map((one) => this.#shape(one, 4));
+		this.#facts.order(items.every(plainData) ? shapes : shapes.filter((shape) => ONE_CAN_PRESS.test(shape)));
+	}
+
 	#call(node: Code): void {
 		const callee = part(node, "callee");
 		const given = partList(node, "arguments");
@@ -884,6 +896,8 @@ class Reading {
 					? text(callee, "name")
 					: null;
 		const tag = foldText(first)?.toLowerCase() ?? null;
+		if (key !== null && PUTS_IN_ORDER.has(key)) this.#inOrder(given);
+		else if (key === "createElement") this.#inOrder(given.slice(2));
 		if (key === "createElement" || key === "createElementNS") {
 			const made = key === "createElement" ? first : (given[1] ?? null);
 			if (

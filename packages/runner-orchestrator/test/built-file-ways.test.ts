@@ -105,6 +105,57 @@ describe("each way a script can do more than it says", () => {
 		for (const more of ["quiet();", "page();"]) expect(why(more), more).toEqual([]);
 	});
 
+	it.each<[string, string, string, boolean]>([
+		["a list of plain things", "draw(['Small','Large'])", "draw(['Large','Small'])", true],
+		[
+			"a list of choices with more to them",
+			"draw([{id:'a',label:'Small'},{id:'b',label:'Large'}])",
+			"draw([{id:'b',label:'Large'},{id:'a',label:'Small'}])",
+			true,
+		],
+		[
+			"two buttons put on the page",
+			"const y=document.createElement('button'),n=document.createElement('button');y.textContent='Yes';n.textContent='Later';box.append(y,n)",
+			"const y=document.createElement('button'),n=document.createElement('button');y.textContent='Yes';n.textContent='Later';box.append(n,y)",
+			false,
+		],
+		[
+			"two buttons of a library",
+			"draw(it.e('div',null,[it.e('button',{onClick:draw},'Yes'),it.e('button',{onClick:draw},'Later')]))",
+			"draw(it.e('div',null,[it.e('button',{onClick:draw},'Later'),it.e('button',{onClick:draw},'Yes')]))",
+			true,
+		],
+		[
+			"two children of a library",
+			"draw(it.createElement('div',null,it.b('a',{href:'#x'}),it.b('a',{href:'#y'})))",
+			"draw(it.createElement('div',null,it.b('a',{href:'#y'}),it.b('a',{href:'#x'})))",
+			true,
+		],
+		[
+			"two links put on the page",
+			"box.append(it.b('a',{href:'#x'}),it.b('a',{href:'#y'}))",
+			"box.append(it.b('a',{href:'#y'}),it.b('a',{href:'#x'}))",
+			true,
+		],
+		[
+			"a heading and its text",
+			"draw([it.e('h2',null,'Bikes'),it.e('p',null,'Light')])",
+			"draw([it.e('p',null,'Light'),it.e('h2',null,'Bikes')])",
+			false,
+		],
+		["the same thing twice", "draw(['Small','Small'])", "draw(['Small','Small']);", false],
+	])("another order: %s", (_what, before, after, noticed) => {
+		expect(compared("js", APP + before, APP + after).why).toEqual(noticed ? ["chooses_for_them"] : []);
+	});
+
+	it("more in a list, or less, is no other order", () => {
+		for (const [before, after] of [
+			["draw(['Small','Large'])", "draw(['Small','Medium','Large'])"],
+			["draw(['Small','Medium','Large'])", "draw(['Small','Large'])"],
+		] as const)
+			expect(compared("js", APP + before, APP + after).why).toEqual([]);
+	});
+
 	it("misses a field that had to be filled in", () => {
 		expect(compared("js", `${APP}draw({required:!0});`, APP).why).toContain("chooses_for_them");
 		expect(compared("js", APP, `${APP}draw({required:!0});`).why).toEqual([]);
@@ -189,6 +240,51 @@ describe("each way a page can", () => {
 		],
 		["a script no browser could read", "cannot_read", "html", PAGE("<p>Hi"), PAGE("<p>Hi<script>const = 1</script>")],
 		["one more script", "which_code_runs", "html", PAGE("<p>Hi"), PAGE('<p>Hi<script src="/b.js"></script>')],
+		[
+			"choices in another order",
+			"chooses_for_them",
+			"html",
+			PAGE('<select name="a"><option>Small<option>Large</select>'),
+			PAGE('<select name="a"><option>Large<option>Small</select>'),
+		],
+		[
+			"another first choice",
+			"chooses_for_them",
+			"html",
+			PAGE('<select name="a"><option>Small<option>Large</select>'),
+			PAGE('<select name="a"><option>Large</select>').replace(
+				"<option>Large",
+				"<option>Medium<option>Large<option>Small",
+			),
+		],
+		[
+			"choices in a group in another order",
+			"chooses_for_them",
+			"html",
+			PAGE('<select><optgroup label="a"><option>Small</optgroup><option>Large</select>'),
+			PAGE('<select><option>Large<optgroup label="a"><option>Small</optgroup></select>'),
+		],
+		[
+			"round buttons in another order",
+			"chooses_for_them",
+			"html",
+			PAGE('<input type="radio" name="a" value="1"><input type="radio" name="a" value="2">'),
+			PAGE('<input type="radio" name="a" value="2"><input type="radio" name="a" value="1">'),
+		],
+		[
+			"two links that change places",
+			"chooses_for_them",
+			"html",
+			PAGE('<a href="#x">Keep</a> <a href="#y">Leave</a>'),
+			PAGE('<a href="#y">Leave</a> <a href="#x">Keep</a>'),
+		],
+		[
+			"a link and a button that change places",
+			"chooses_for_them",
+			"html",
+			PAGE('<a href="#x">Keep</a> <button>Leave</button>'),
+			PAGE('<button>Leave</button> <a href="#x">Keep</a>'),
+		],
 		["a script without an ending", "which_code_runs", "html", PAGE("<p>Hi"), PAGE('<p>Hi<script src="/b"></script>')],
 		["a style brought in without an ending", "which_code_runs", "css", "p{color:red}", '@import "b";p{color:red}'],
 		["a part nobody sees", "hides_something", "html", PAGE("<p>Hi"), PAGE("<p hidden>Hi")],
@@ -334,7 +430,7 @@ describe("the word lists", () => {
 		["personal_data", "Din e-mail | Phone | Your address | CPR | Telefonnummer"],
 		[
 			"a_promise",
-			"Garanteret frisk | Certified | Altid åbent | Leveres i morgen | Only 3 left | Kun 2 tilbage | Danmarks bedste | Sidste chance | CO2-neutral",
+			"Garanteret frisk | Certified | Altid åbent | Leveres i morgen | Only 3 left | Kun 2 tilbage | Danmarks bedste | We answer the same day | Within the week | Svar i løbet af ugen | Samme dag | Åben mandag | Klar i morgen | Sidste chance | CO2-neutral",
 		],
 		["about_customers", "Kunderne elsker os | Five stars | Anmeldelser | Our customers | Brugerne siger"],
 		["a_number", "14 dage | Åben til 17 | Ring 12345678 | tusind tak for det | (2) ting"],

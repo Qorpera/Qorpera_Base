@@ -26,8 +26,8 @@ export interface BuiltFileReaderLimits {
 }
 
 export const BUILT_FILE_READER_LIMITS: BuiltFileReaderLimits = {
-	heapMegabytes: 1_024,
-	dataBytes: 2_684_354_560,
+	heapMegabytes: 640,
+	dataBytes: 1_342_177_280,
 	cpuSeconds: 60,
 	wallMs: 90_000,
 	answerBytes: 64 * 1024 * 1024,

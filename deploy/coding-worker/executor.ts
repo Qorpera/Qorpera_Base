@@ -1213,18 +1213,25 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				await codeSites.wait(60_000, stop.signal);
 			}
 		})();
-		const judging = (async () => {
-			if (!byItselfFacts) return;
+		const everyMinute = async (step: string, work: () => Promise<void>) => {
 			while (!stop.signal.aborted) {
 				try {
-					const passed = await byItselfFacts.pass(stop.signal);
-					if (passed.answered + passed.left > 0) console.log(JSON.stringify({ event: "by-itself-facts", step: "pass", ...passed }));
+					await work();
 				} catch (error) {
-					if (!stop.signal.aborted) console.error(JSON.stringify({ event: "by-itself-facts-error", step: "pass", ...loggedError(error) }));
+					if (!stop.signal.aborted) console.error(JSON.stringify({ event: "by-itself-facts-error", step, ...loggedError(error) }));
 				}
 				await setTimeout(60_000, undefined, { signal: stop.signal }).catch(() => undefined);
 			}
-		})();
+		};
+		const judging = Promise.all([
+			builtFacts ? everyMinute("upkeep", () => builtFacts.upkeep(stop.signal)) : undefined,
+			byItselfFacts
+				? everyMinute("pass", async () => {
+						const passed = await byItselfFacts.pass(stop.signal);
+						if (passed.answered + passed.left > 0) console.log(JSON.stringify({ event: "by-itself-facts", step: "pass", ...passed }));
+					})
+				: undefined,
+		]);
 		const surfacing = (async () => {
 			if (!surfaceCodeHost) return;
 			const surfaceWait = wakeableWait();

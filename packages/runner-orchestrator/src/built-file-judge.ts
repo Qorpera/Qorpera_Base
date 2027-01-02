@@ -314,8 +314,17 @@ function judgeBuilt(found: Found, evidence: ByItselfEvidence): void {
 		}
 	}
 	if (!whole) return;
+	const orders = new Map<string, { more: boolean; less: boolean }>();
 	for (const [id, [change, sample]] of counts) {
 		const when = id[0];
+		if (when === "~") {
+			const list = id.slice(0, id.lastIndexOf(":"));
+			const known = orders.get(list) ?? { more: false, less: false };
+			const now = { more: known.more || change > 0, less: known.less || change < 0 };
+			orders.set(list, now);
+			if (now.more && now.less) found.add("chooses_for_them", sample);
+			continue;
+		}
 		if (change === 0 || (when === "+" && change < 0) || (when === "-" && change > 0)) continue;
 		found.add(id.slice(1, id.indexOf(":")), sample);
 	}

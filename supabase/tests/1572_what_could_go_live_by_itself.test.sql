@@ -349,7 +349,7 @@ begin
 	foreach v_role in array array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker'] loop
 		for v_call in select proc.oid::regprocedure::text from pg_proc as proc where proc.pronamespace = 'public'::regnamespace and (proc.proname ~ 'by_itself' or proc.proname in ('qorpera_network_list_held', 'qorpera_thread_marks', 'qorpera_thread_heard', 'qorpera_threads_heard_outside')) loop
 			perform pg_temp.po_is('22: ' || v_role || ' calls ' || v_call, has_function_privilege(v_role, v_call, 'execute')::text,
-				(v_role = 'service_role' and v_call ~ 'to_ask|itself_says|itself_to_read|itself_keeps|itself_built|itself_facts|thread_heard\(' or v_role = 'authenticated' and v_call ~ 'read_by_itself|set_by_itself')::text); end loop;
+				(v_role = 'service_role' and v_call ~ 'to_ask|itself_says|itself_upkeep|itself_to_read|itself_keeps|itself_built|itself_facts|thread_heard\(' or v_role = 'authenticated' and v_call ~ 'read_by_itself|set_by_itself')::text); end loop;
 		perform pg_temp.base_assert(not has_table_privilege(v_role, 'public.qorpera_by_itself_verdicts', 'select, insert, update, delete'), '22: ' || v_role || ' touches the verdicts');
 	end loop;
 end $$;
