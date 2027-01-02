@@ -376,6 +376,7 @@ export interface SurfaceChangeUnit {
 	readonly supersedeKey?: string | null;
 	readonly parentSha: string | null;
 	readonly headSha: string | null;
+	readonly version?: string | null;
 	readonly dependsOnChangeIds: readonly string[];
 	readonly previewBaseChangeIds?: readonly string[];
 	readonly affectedPaths: readonly string[];
@@ -547,6 +548,7 @@ export interface SurfaceSession {
 	readonly question: SurfaceSessionQuestion | null;
 	readonly notePaths?: readonly string[];
 	readonly changes: readonly SurfaceChangeUnit[];
+	readonly shownBy?: string;
 	readonly messages: readonly SurfaceSessionMessage[];
 	readonly openChangeCount: number;
 	readonly createdAt: string;
@@ -1280,6 +1282,7 @@ export function parseSurfaceChangeUnit(value: unknown, label = "change"): Surfac
 		...(supersedeKey !== undefined ? { supersedeKey } : {}),
 		parentSha: parseOptionalText(raw.parentSha, `${label}.parentSha`, 64),
 		headSha: parseOptionalText(raw.headSha, `${label}.headSha`, 64),
+		...(raw.version === undefined ? {} : { version: parseOptionalText(raw.version, `${label}.version`, 128) }),
 		dependsOnChangeIds: parseUuidArray(raw.dependsOnChangeIds ?? [], `${label}.dependsOnChangeIds`, 64),
 		...(previewBaseChangeIds !== undefined ? { previewBaseChangeIds } : {}),
 		affectedPaths: parseStringArray(
@@ -1660,6 +1663,7 @@ export function parseSurfaceSession(value: unknown, label = "session"): SurfaceS
 		question,
 		...(notePaths !== undefined ? { notePaths } : {}),
 		changes,
+		...(typeof raw.shownBy === "string" ? { shownBy: raw.shownBy } : {}),
 		messages,
 		openChangeCount: parseInteger(
 			raw.openChangeCount ?? countOpenSurfaceChanges(changes),

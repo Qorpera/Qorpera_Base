@@ -444,6 +444,35 @@ describe("surfaces contracts", () => {
 			{ sessionId: other, title: "Blue header" },
 		];
 		expect("clashes" in parseSurfaceSession(waiting)).toBe(false);
+		const change = {
+			id: randomUUID(),
+			sessionId: waiting.id,
+			surfaceId: waiting.surfaceId,
+			seq: 1,
+			title: "The offer",
+			summary: "",
+			kind: "folder_patch",
+			status: "staged",
+			parentSha: null,
+			headSha: null,
+			dependsOnChangeIds: [],
+			affectedPaths: ["offer.md"],
+			canUndo: false,
+			createdAt: at,
+			resolvedAt: null,
+		};
+		const signed = parseSurfaceSession({
+			...waiting,
+			shownBy: "version",
+			changes: [
+				change,
+				{ ...change, id: randomUUID(), version: "d1" },
+				{ ...change, id: randomUUID(), version: null },
+			],
+		});
+		expect(signed.shownBy).toBe("version");
+		expect(signed.changes.map((one) => ("version" in one ? one.version : "none"))).toEqual(["none", "d1", null]);
+		expect("shownBy" in parseSurfaceSession({ ...waiting, shownBy: 7 })).toBe(false);
 		expect(
 			parseSurfaceSession({ ...waiting, clashes: clashes.map((clash) => ({ ...clash, paths: ["src/a.ts"] })) })
 				.clashes,

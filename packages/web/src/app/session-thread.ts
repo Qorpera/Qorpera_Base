@@ -10,12 +10,14 @@ import { decidedWords } from "./decided-words.ts";
 import { thingHash } from "./router.ts";
 import { madeState, sentenceWords, sessionState, startedWords } from "./session-words.ts";
 import {
+	answeredTo,
 	approvalBlockOf,
 	isOpenChange,
 	isRunningSession,
 	openExplorations,
 	type SurfacesStore,
 	showsAlone,
+	stampOf,
 } from "./surfaces-store.ts";
 import { takeBackRefused, takeBackState, takesBackNow } from "./take-back.ts";
 import type {
@@ -201,7 +203,7 @@ export class SessionThread implements ThreadSource {
 		const readFor = JSON.stringify([
 			session?.state,
 			session?.updatedAt,
-			session?.changes.map((change) => [change.id, change.status, change.headSha]),
+			session?.changes.map((change) => [change.id, change.status, stampOf(change)]),
 		]);
 		if (this.#opened && readFor !== this.#readFor) {
 			const first = this.#readFor === "";
@@ -230,7 +232,7 @@ export class SessionThread implements ThreadSource {
 		const sentence = sentenceWords(page, now);
 		const receipt = this.#receipt(page, now);
 		const asked = receipt ?? this.#yes(page, session, choice);
-		const open = (session?.changes ?? []).filter(isOpenChange).map((change) => [change.id, change.headSha]);
+		const open = (session?.changes ?? []).filter(isOpenChange).map((change) => [change.id, stampOf(change)]);
 		const yes = this.#answering.shown(asked ? [{ version: JSON.stringify(open), ask: asked }] : []);
 		const found = this.#found(page);
 		const surface = this.#store.state.surfaces.find((item) => item.id === page.surfaceId);
@@ -328,7 +330,7 @@ export class SessionThread implements ThreadSource {
 		if (!card) return;
 		this.#refused = undefined;
 		const options = {
-			shown: Object.fromEntries(waiting.map((change) => [change.id, change.headSha])),
+			shown: answeredTo(session, waiting),
 			refused: (error: unknown) => {
 				this.#refused = { key: card.key, ...answerRefused(error) };
 			},

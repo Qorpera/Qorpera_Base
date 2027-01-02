@@ -7,7 +7,7 @@ import type { CompanyNames } from "../src/app/company-words.ts";
 import { parseRoute, routeHash } from "../src/app/router.ts";
 import { SessionThread, type SessionThreadHost } from "../src/app/session-thread.ts";
 import { madeState, sentenceWords, sessionState, startedWords } from "../src/app/session-words.ts";
-import { attachSurfaces, showsAlone } from "../src/app/surfaces-store.ts";
+import { answeredTo, attachSurfaces, showsAlone } from "../src/app/surfaces-store.ts";
 import { attachThreads, type Threads } from "../src/app/threads.ts";
 import { OldList } from "../src/app/views/old-list.ts";
 import { SessionList } from "../src/app/views/session-list.ts";
@@ -365,6 +365,39 @@ describe("the session's page", () => {
 		const offers = { ...own, changes: [own.changes[0]!, ...versions] };
 		expect([alone([CHANGES[0], "day"], {}, offers), alone([CHANGES[0]], {}, offers)]).toEqual([true, false]);
 		expect(alone([CHANGES[0], "day", "night"], {}, offers)).toBe(false);
+	});
+
+	it("answers by version where the database asks for it, all of them or none", () => {
+		const one = (id: string, more: object) => ({ ...session(["staged"]).changes[0]!, id, ...more });
+		const text = one("a", { headSha: null, version: "d1" });
+		const code = one("b", { headSha: "c1", version: "c1" });
+		const old = one("c", { headSha: "c2" });
+		expect(answeredTo({ shownBy: "version" }, [text, code])).toEqual({ a: "d1", b: "c1" });
+		expect(answeredTo({ shownBy: "version" }, [text, old])).toEqual({ a: null, c: "c2" });
+		expect(answeredTo({ shownBy: "version" }, [one("a", { headSha: "c1", version: null })])).toEqual({ a: null });
+		expect(answeredTo({}, [text, code])).toEqual({ a: null, b: "c1" });
+		expect(answeredTo(undefined, [code])).toEqual({ b: "c1" });
+	});
+
+	it("names the version of a document in the answer on a session's page", async () => {
+		const ready = session(["staged"], { state: "ready" });
+		const written = {
+			...ready,
+			shownBy: "version",
+			changes: ready.changes.map((change) => ({ ...change, headSha: null, version: "d1" })),
+		};
+		const { client, view } = await opened(
+			facts({ made: [made()], goesLive: "after_yes", seen: true }),
+			workspace([written]),
+		);
+		await vi.advanceTimersByTimeAsync(61_000);
+		button("Yes, put it live")!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(vi.mocked(client.answerShownWork).mock.calls[0]!.slice(0, 2)).toEqual([
+			SESSION,
+			{ [ready.changes[0]!.id]: "d1" },
+		]);
+		view.dispose();
 	});
 
 	it("holds the yes as long as the picture is being built, and a minute where nothing is", async () => {

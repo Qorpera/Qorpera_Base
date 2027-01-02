@@ -563,6 +563,21 @@ export function isRunningSession(session: Pick<SurfaceSession, "state">): boolea
 	return RUNNING_SURFACE_SESSION_STATES.has(session.state);
 }
 
+export function stampOf({ version, headSha }: Pick<SurfaceChangeUnit, "version" | "headSha">): string | null {
+	return version ?? headSha;
+}
+
+// WHY: a database without the sign knows an answer only by the commits, and it takes all of them one way or all the other.
+export function answeredTo(
+	session: Pick<SurfaceSession, "shownBy"> | undefined,
+	changes: readonly SurfaceChangeUnit[],
+): Readonly<Record<string, string | null>> {
+	const byVersion = session?.shownBy === "version" && changes.every(({ version }) => version !== undefined);
+	return Object.fromEntries(
+		changes.map((change) => [change.id, byVersion ? (change.version ?? null) : change.headSha]),
+	);
+}
+
 export type ApprovalBlock = NonNullable<SurfaceSession["approvalBlock"]> | "own_page";
 
 export function approvalBlockOf(
