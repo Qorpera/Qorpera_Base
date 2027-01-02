@@ -328,6 +328,7 @@ export interface ThreadHandInBrief {
 	readonly lastWord: string | null;
 	readonly previewWithout?: readonly string[];
 	readonly previewWithoutDatabase?: string;
+	readonly cannotOpen?: ThreadCannotOpen;
 }
 
 export interface ThreadOther {
@@ -610,6 +611,12 @@ export interface ThreadEntry {
 		readonly saw: string;
 		readonly looked: { readonly same: boolean; readonly saw: string } | null;
 	} | null;
+}
+
+export interface ThreadCannotOpen {
+	readonly kind: "does_not_start" | "no_hours" | "no_machine" | "our_upload" | "our_server" | "unknown";
+	readonly saw?: string;
+	readonly since: string;
 }
 
 export interface ThreadHandIn {

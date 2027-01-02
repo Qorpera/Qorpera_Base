@@ -238,6 +238,36 @@ describe("the secrets of its things", () => {
 	});
 });
 
+describe("what the database refuses", () => {
+	const hears = async (answer: object) => {
+		let heard = "";
+		const f = await threadTurnFixture({
+			claude: [
+				async (claude) => {
+					f.database.answers.qorpera_thread_tells = [answer];
+					heard = JSON.parse(await claude.uses("tell_thread", { number: 2, says: "The price is there." })).content
+						.text;
+					return "Done.";
+				},
+			],
+		});
+		expect((await f.run()).error).toBeUndefined();
+		return heard;
+	};
+
+	it.each([
+		"Give the number of another thread: 2 (People nearby find us by themselves, without an advert and\u2026)",
+		`Somebody asked for this: "\u81ea\u884c\u8f66 \u{1F6B2}". ${"Say what you did about it. ".repeat(60)}`,
+	])("reaches the thread whole, in any script and at any length (%#)", async (says) => {
+		expect(await hears({ refused: "no_such_thread", says })).toBe(`REFUSED: ${says}`);
+	});
+
+	it("reaches it also for a reason that is new", async () => {
+		const says = "This commit was built and does not start.";
+		expect(await hears({ refused: "the_moon", says })).toBe(`REFUSED: ${says}`);
+	});
+});
+
 describe("a turn with more in it than this runtime knows", () => {
 	it("is read all the same, with what the preview of a hand-in runs without", async () => {
 		const [handIn] = exampleTurn.handIns;
@@ -264,13 +294,30 @@ describe("a turn with more in it than this runtime knows", () => {
 		expect(f.claudes[0]?.heard[0]).toContain(word!.says);
 	});
 
+	it("reads why nobody can open a hand-in, also for a reason that is new", async () => {
+		const [handIn] = exampleTurn.handIns;
+		const heard = async (cannotOpen: unknown) => {
+			const f = await threadTurnFixture({
+				turn: { handIns: [{ ...handIn!, state: "waiting", cannotOpen }] } as never,
+			});
+			expect((await f.run()).error).toBeUndefined();
+			return f.claudes[0]!.heard[0]!;
+		};
+		const since = "2027-01-06T07:00:00.000Z";
+		expect(await heard({ kind: "our_server", since })).toContain("Qorpera's own server could not start it");
+		expect(await heard({ kind: "the_moon", since, later: 1 })).toContain("Nobody knows why yet");
+		expect(await heard(null)).not.toContain("nobody could open it");
+	});
+
 	it.each([
 		{ previewWithout: "MAP_KEY" },
 		{ previewWithout: [1] },
 		{ previewWithout: [""] },
 		{ previewWithoutDatabase: "" },
 		{ previewWithoutDatabase: ["till_db"] },
-	])("is refused with names that are none (%#)", async (without) => {
+		{ cannotOpen: "our_server" },
+		{ cannotOpen: { kind: "our_server" } },
+	])("is refused with what cannot be read (%#)", async (without) => {
 		const [handIn] = exampleTurn.handIns;
 		const f = await threadTurnFixture({ turn: { handIns: [{ ...handIn!, ...without }] } as never });
 		expect((await f.run()).error).toBeDefined();

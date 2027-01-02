@@ -1,4 +1,10 @@
-import type { ThreadAgreement, ThreadHandInBrief, ThreadSecretNotReleased, ThreadWord } from "@qorpera/contracts";
+import type {
+	ThreadAgreement,
+	ThreadCannotOpen,
+	ThreadHandInBrief,
+	ThreadSecretNotReleased,
+	ThreadWord,
+} from "@qorpera/contracts";
 import { CLOUD_AGENT_VISION_PATH } from "./cloud-agent-head.ts";
 import type { ThreadTurnRead } from "./cloud-thread-calls.ts";
 
@@ -133,6 +139,29 @@ const ONLY_OFFERS =
 
 const LAST_WORD_CHARS = 1_000;
 
+const CANNOT_OPEN: Readonly<Record<Exclude<ThreadCannotOpen["kind"], "does_not_start" | "unknown">, string>> = {
+	no_hours: "the company has no computer hours left for its preview",
+	no_machine: "no machine could be had for its preview",
+	our_upload: "Qorpera's own server could not take what was built",
+	our_server: "Qorpera's own server could not start it",
+};
+
+const isItsToLookAt = (cannot: ThreadCannotOpen | undefined): boolean =>
+	cannot?.kind === "does_not_start" || cannot?.kind === "unknown";
+
+function cannotOpen({ cannotOpen: cannot, lastWord }: ThreadHandInBrief): string {
+	if (cannot === undefined) return "";
+	if (cannot.kind === "does_not_start") {
+		if (cannot.saw && oneLine(lastWord ?? "").includes(oneLine(cannot.saw))) return "";
+		const saw = cannot.saw ? ` What was seen: ${inQuotes(short(oneLine(cannot.saw), LAST_WORD_CHARS))}` : "";
+		return ` This version does not start, so nobody can say yes to it.${saw} It is not done: mend it and hand in a new one.`;
+	}
+	const yet = " Nobody can say yes to it yet, because nobody could open it";
+	if (cannot.kind === "unknown")
+		return `${yet}. Nobody knows why yet. Look whether it starts for you; if it does not, mend it; if it does, do not hand it in again for this. A member can open it again.`;
+	return `${yet}: ${CANNOT_OPEN[cannot.kind]}. That is no fault in your work, so mend nothing for it, and do not hand it in again for it. A member can open it again.`;
+}
+
 function handIns(turn: ThreadTurnRead, whole = false): string[] {
 	return turn.handIns.flatMap((handIn) => {
 		const words = HAND_IN_WORDS[handIn.state];
@@ -149,7 +178,11 @@ function handIns(turn: ThreadTurnRead, whole = false): string[] {
 		const database = handIn.previewWithoutDatabase
 			? ` Its preview was built without the company's database ${inQuotes(handIn.previewWithoutDatabase)}, because nobody had named it for agents then. What needs it does not work there, and that is no fault in your work.`
 			: "";
-		const preview = `${secrets}${database}`;
+		const allTheSame =
+			secrets || database
+				? " It has to open without that all the same: nobody can say yes to what nobody could open."
+				: "";
+		const preview = `${cannotOpen(handIn)}${secrets}${database}${allTheSame}`;
 		if (last.startsWith(named)) return [`- ${title} (${thing})${last.slice(named.length)}${preview}`];
 		return [`- ${title} (${thing}) ${words}.${last ? ` The last word on it: ${last}` : ""}${preview}`];
 	});
@@ -351,7 +384,9 @@ export function threadPrompt(
 	const work: Part = {
 		title: "Where your work stands",
 		items: handIns(turn).map((text) => ({ text, first: LEAVES_FIRST["hand-ins"], name: "hand-ins" })),
-		...(turn.handIns.some(({ state }) => state === "waiting") ? { note: WAITS_NOTE } : {}),
+		...(turn.handIns.some(({ state, cannotOpen: cannot }) => state === "waiting" && !isItsToLookAt(cannot))
+			? { note: WAITS_NOTE }
+			: {}),
 	};
 	const asked: Part = {
 		title: WISHES_TITLE,

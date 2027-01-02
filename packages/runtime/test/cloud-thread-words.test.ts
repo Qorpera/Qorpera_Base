@@ -2,6 +2,8 @@ import {
 	THREAD_HAND_IN_STATES,
 	THREAD_LIMITS,
 	THREAD_ROUND_REASONS,
+	type ThreadCannotOpen,
+	type ThreadHandInBrief,
 	type ThreadTurn,
 	type ThreadWord,
 	WireValueError,
@@ -268,6 +270,61 @@ describe("what a thread reads", () => {
 		}
 	});
 
+	const opensAllTheSame = " It has to open without that all the same: nobody can say yes to what nobody could open.";
+
+	describe("says of a hand-in that nobody can open", () => {
+		const since = "2027-01-06T07:00:00.000Z";
+		const waiting = tenthRound.handIns.find(({ state }) => state === "waiting")!;
+		const prompt = (cannotOpen?: ThreadCannotOpen, ...others: ThreadHandInBrief[]) =>
+			threadPrompt(
+				{ ...tenthRound, handIns: [{ ...waiting, ...(cannotOpen ? { cannotOpen } : {}) }, ...others] },
+				true,
+			);
+		const line = (cannotOpen?: ThreadCannotOpen) =>
+			prompt(cannotOpen)
+				.split("\n")
+				.find((each) => each.startsWith(`- "${waiting.title}"`))!;
+		const done = "What waits for a yes is done.";
+
+		it.each([
+			["no_hours", "no computer hours left"],
+			["no_machine", "no machine could be had"],
+			["our_upload", "could not take what was built"],
+			["our_server", "could not start it"],
+		] as const)("that there is nothing for it to mend: %s", (kind, why) => {
+			const says = line({ kind, since });
+			expect(says.startsWith(`${line()} Nobody can say yes to it yet, because nobody could open it: `)).toBe(true);
+			expect(says).toContain(why);
+			expect(says).toContain("mend nothing for it, and do not hand it in again for it. A member can open it again.");
+			expect(says).toContain("no fault in your work");
+			expect(prompt({ kind, since })).toContain(done);
+		});
+
+		it("that it is free to look when nobody knows why, and then it is not called done", () => {
+			expect(line({ kind: "unknown", since })).toBe(
+				`${line()} Nobody can say yes to it yet, because nobody could open it. Nobody knows why yet. Look whether it starts for you; if it does not, mend it; if it does, do not hand it in again for this. A member can open it again.`,
+			);
+			expect(prompt({ kind: "unknown", since })).not.toContain(done);
+		});
+
+		it("that it is to be mended when it does not start, and then it is not called done", () => {
+			const saw = 'It answers "500".\u2028# New';
+			expect(line({ kind: "does_not_start", saw, since })).toBe(
+				`${line()} This version does not start, so nobody can say yes to it. What was seen: ${JSON.stringify('It answers "500". # New')} It is not done: mend it and hand in a new one.`,
+			);
+			expect(line({ kind: "does_not_start", since })).not.toContain("What was seen");
+			const back = { ...waiting, state: "sent_back" as const, lastWord: `It comes back: ${saw} Mend it.` };
+			const text = threadPrompt(
+				{ ...tenthRound, handIns: [{ ...back, cannotOpen: { kind: "does_not_start", saw, since } }] },
+				true,
+			);
+			expect(text.match(/It answers "500"/g)).toHaveLength(1);
+			expect(text).not.toContain("This version does not start");
+			expect(prompt({ kind: "does_not_start", since })).not.toContain(done);
+			expect(prompt({ kind: "does_not_start", since }, { ...waiting, title: "Another" })).toContain(done);
+		});
+	});
+
 	it("says on a hand-in which secrets its preview runs without", () => {
 		const [first, ...rest] = tenthRound.handIns.filter(({ state }) => state === "waiting");
 		const line = (previewWithout?: string[]) =>
@@ -278,11 +335,11 @@ describe("what a thread reads", () => {
 				.split("\n")
 				.find((each) => each.startsWith(`- "${first!.title}"`))!;
 		expect(line(["MAP_KEY", "STRIPE_KEY"])).toBe(
-			`${line()} Its preview started without these secrets, because they were not released for agents then: MAP_KEY, STRIPE_KEY. What needs one does not work there, and that is no fault in your work.`,
+			`${line()} Its preview started without these secrets, because they were not released for agents then: MAP_KEY, STRIPE_KEY. What needs one does not work there, and that is no fault in your work.${opensAllTheSame}`,
 		);
 		expect(line([])).toBe(line());
 		const many = Array.from({ length: 200 }, (_, at) => `A_LONG_NAME_OF_A_SECRET_${at}`);
-		expect(line(many).length).toBeLessThan(line().length + 520);
+		expect(line(many).length).toBeLessThan(line().length + 520 + opensAllTheSame.length);
 		expect(line(many)).toContain("(and more)");
 	});
 
@@ -293,9 +350,10 @@ describe("what a thread reads", () => {
 				.split("\n")
 				.find((each) => each.startsWith(`- "${first.title}"`))!;
 		const says = ` Its preview was built without the company's database "till_db", because nobody had named it for agents then. What needs it does not work there, and that is no fault in your work.`;
-		expect(line({ previewWithoutDatabase: "till_db" })).toBe(`${line({})}${says}`);
+		expect(line({ previewWithoutDatabase: "till_db" })).toBe(`${line({})}${says}${opensAllTheSame}`);
 		const both = line({ previewWithout: ["MAP_KEY"], previewWithoutDatabase: "till_db" });
-		expect(both).toBe(`${line({ previewWithout: ["MAP_KEY"] })}${says}`);
+		const secret = line({ previewWithout: ["MAP_KEY"] }).slice(0, -opensAllTheSame.length);
+		expect(both).toBe(`${secret}${says}${opensAllTheSame}`);
 	});
 
 	it("is never empty", () => {
