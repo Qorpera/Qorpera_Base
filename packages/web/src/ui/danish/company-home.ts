@@ -309,11 +309,10 @@ export const COMPANY_HOME: Record<string, string> = {
 	"Something else has come into the code since last time. It goes live too.":
 		"Der er også kommet andet i koden siden sidst. Det går med live.",
 	"{files} and {count} more": "{files} og {count} til",
-	"Agents do not follow instructions that stand in its code, because work goes live there without anybody saying yes, or once did.":
-		"Agenterne følger ikke instruktioner, der står i dens kode, fordi arbejde går live der, uden at nogen siger ja, eller har gjort det før.",
+	"Agents do not follow instructions in the code, because work goes live here, or has gone live here, without anybody saying yes.":
+		"Agenterne følger ikke instruktioner i koden, fordi arbejde her går live, eller er gået live, uden at nogen har sagt ja.",
 	"Agents also follow what stands in {files}": "Agenterne følger også det, der står i {files}",
-	"Agents also follow instructions that stand in its code":
-		"Agenterne følger også instruktioner, der står i dens kode",
+	"Agents also follow instructions in the code": "Agenterne følger også instruktioner i koden",
 	"The same goes for {titles}, in the same code.": "Det samme gælder {titles}, der ligger i samme kode.",
 	"What comes from GitHub counts too.": "Det, der kommer fra GitHub, tæller også med.",
 	"It counts from the next time an agent works.": "Det gælder fra næste gang, en agent arbejder.",

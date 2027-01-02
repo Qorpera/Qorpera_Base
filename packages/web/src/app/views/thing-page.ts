@@ -1,5 +1,6 @@
 import type { SurfaceSession, SurfaceSummary } from "@qorpera/contracts";
 import { CloudRpcError } from "../../cloud/client.ts";
+import type { Decided, TakenBack } from "../../cloud/decided.ts";
 import type { ThingHistory } from "../../cloud/thing-history.ts";
 import { button, h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
@@ -200,6 +201,12 @@ export class ThingPage {
 		const pieces = this.#history?.pieces ?? [];
 		if (!pieces.length) return null;
 		const names = companyNames(this.#company);
+		// WHY: gone has the minute the piece was out, and the yes beside it the minute of the press, which is what every other page says.
+		const back = (gone: TakenBack | null, decided: Decided | null) => {
+			const taken = decided?.takenBack ?? gone;
+			if (!taken) return null;
+			return h("span", null, taken.byUserId || taken.at ? tookBackWords(taken, names, now) : t("No longer live."));
+		};
 		return h(
 			"section",
 			{ class: "thing-page-pieces" },
@@ -214,13 +221,7 @@ export class ThingPage {
 						h("strong", null, title),
 						h("span", null, t("Live since {time}", { time: clockWords(liveAt, now) })),
 						h("span", null, decidedWords(decided, names, now)),
-						gone
-							? h(
-									"span",
-									null,
-									gone.byUserId || gone.at ? tookBackWords(gone, names, now) : t("No longer live."),
-								)
-							: null,
+						back(gone, decided),
 					),
 				),
 			),

@@ -81,7 +81,7 @@ describe("what agents follow of a page's own code", () => {
 		const { press, notes } = await shown(own({ rule: "nobody_said_yes", files: [] }));
 		expect([press(), notes()]).toEqual([
 			null,
-			[expect.stringMatching(/^Agents do not follow .+ without anybody saying yes/)],
+			[expect.stringMatching(/^Agents do not follow .+ without anybody saying yes\.$/)],
 		]);
 	});
 
@@ -115,7 +115,7 @@ describe("what agents follow of a page's own code", () => {
 
 	it("still has the switch where it was off before a file was seen", async () => {
 		const { press } = await shown(own({ ...OFF, files: [] }));
-		expect(press()?.textContent).toBe("Agents also follow instructions that stand in its code");
+		expect(press()?.textContent).toBe("Agents also follow instructions in the code");
 	});
 
 	it("says so and changes nothing when a press does not go through", async () => {

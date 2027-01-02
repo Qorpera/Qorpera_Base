@@ -106,7 +106,7 @@ export class OwnInstructionsRow {
 			return [
 				note(
 					t(
-						"Agents do not follow instructions that stand in its code, because work goes live there without anybody saying yes, or once did.",
+						"Agents do not follow instructions in the code, because work goes live here, or has gone live here, without anybody saying yes.",
 					),
 				),
 			];
@@ -115,7 +115,7 @@ export class OwnInstructionsRow {
 		const may = on ? this.#host.mayWrite() : this.#host.mayManage();
 		const label = view.files.length
 			? t("Agents also follow what stands in {files}", { files: filesWords(view.files) })
-			: t("Agents also follow instructions that stand in its code");
+			: t("Agents also follow instructions in the code");
 		const notes = [
 			on ? "" : this.#offWords(view),
 			view.sharedWith.length

@@ -49,7 +49,12 @@ async function opened(surface = summary(), manage = true, space = workspace([], 
 				title: "A booking button",
 				liveAt: "2027-01-04T10:50:00.000Z",
 				gone: { at: "2027-01-04T11:00:00.000Z", byUserId: userA.id },
-				decided: { how: "yes" as const, byUserId: userA.id, at: "2027-01-04T10:49:00.000Z" },
+				decided: {
+					how: "yes" as const,
+					byUserId: userA.id,
+					at: "2027-01-04T10:49:00.000Z",
+					takenBack: { byUserId: userA.id, at: "2027-01-04T10:58:00.000Z" },
+				},
 			},
 			{
 				changeId: HOSTED_SITE,
@@ -162,6 +167,7 @@ describe("the page of a thing", () => {
 		expect(lines.map(([title]) => title)).toEqual(["A booking button", "Prices"]);
 		expect(lines[0]![2]).toMatch(/^You said yes .+\.$/);
 		expect(lines[0]![3]).toMatch(/^You took it back .+\.$/);
+		expect(lines[0]![3]).toContain(":58");
 		expect(lines[1]![2]).toBe("Nobody said yes: it went live by itself.");
 		expect(lines[1]![1]).not.toBe(lines[0]![1]);
 	});
