@@ -196,6 +196,9 @@ export function parseSurfaceVerificationInspection(
 	};
 }
 
+// WHY: the first line the executor writes when our own host could not start the app. No change to the work can mend that.
+const NOT_THE_WORKS_FAULT = "APP_HOST_NOT_AVAILABLE";
+
 export function evaluateDeterministicSurfaceChecks(
 	inspection: SurfaceVerificationInspection,
 ): SurfaceVerificationVerdict | null {
@@ -234,7 +237,10 @@ export function evaluateDeterministicSurfaceChecks(
 		};
 	}
 
-	if (inspection.preview?.status === "failed" || inspection.preview?.status === "conflicted") {
+	const isOurs =
+		inspection.preview?.status === "failed" &&
+		inspection.preview.errorDetail?.split("\n", 1)[0]?.trim() === NOT_THE_WORKS_FAULT;
+	if (!isOurs && (inspection.preview?.status === "failed" || inspection.preview?.status === "conflicted")) {
 		return {
 			verdict: "revise",
 			kind: "verify",
