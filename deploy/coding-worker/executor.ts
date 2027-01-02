@@ -47,6 +47,7 @@ import { CodingFolderViews } from "../../packages/runner-orchestrator/src/coding
 import { CodingSnapshotBuilder } from "../../packages/runner-orchestrator/src/coding-snapshots.ts";
 import { CODING_STANDBY_MAX_POOL_SIZE, CodingStandbyPool } from "../../packages/runner-orchestrator/src/coding-standby-pool.ts";
 import { createCodingNasStorage } from "../../packages/runner-orchestrator/src/coding-storage.ts";
+import { CodingStorageClearing, type CodingStorageClearingMode } from "../../packages/runner-orchestrator/src/coding-storage-clearing.ts";
 import { lxdCodingMachinePlan } from "../../packages/runner-orchestrator/src/coding-machine.ts";
 import { UnixFolderControl } from "../../packages/runner-orchestrator/src/folder-control.ts";
 import { LxdUnixClient } from "../../packages/runner-orchestrator/src/lxd-client.ts";
@@ -118,6 +119,7 @@ interface Config {
 	memberStreams: { port: number } | null;
 	gitHttp: { port: number } | null;
 	desktopStreams: { socket: string } | null;
+	storageClearing: CodingStorageClearingMode;
 	webHosting: {
 		routerInternalUrl: string;
 		controlTokenCredential: string;
@@ -147,7 +149,7 @@ interface Config {
 interface PinnedFile { path: string; sha256: string }
 const RESERVED_CREDENTIALS = new Set(["qorpera-coding-executor-config", "qorpera-coding-registry", "qorpera-coding-command", "qorpera-coding-peer-command"]);
 const CONFIG_KEYS = "commandPeers,commandPort,guest,owner,peerCommandPort,repositories,schema,storagePolicy,supabaseUrl,vmPolicy";
-const OPTIONAL_CONFIG_KEYS = new Set(["broker", "codeHost", "desktopStreams", "folder", "gitHttp", "machineStandby", "machines", "memberScreens", "memberStreams", "snapshots", "standbyPoolSize", "supabasePublishableKey", "webHosting"]);
+const OPTIONAL_CONFIG_KEYS = new Set(["broker", "codeHost", "desktopStreams", "folder", "gitHttp", "machineStandby", "machines", "memberScreens", "memberStreams", "snapshots", "standbyPoolSize", "storageClearing", "supabasePublishableKey", "webHosting"]);
 function object(value: unknown): Record<string, unknown> {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 	return value as Record<string, unknown>;
@@ -230,6 +232,38 @@ function internalHttpOrigin(value: unknown): string {
 	if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password || url.search || url.hash)
 		throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
 	return url.origin;
+}
+export function codingStorageClearing(
+	config: Pick<Config, "owner" | "storageClearing" | "storagePolicy">, control: Pick<CodingExecutorHttpControl, "call">, machineIdSha256: string,
+): CodingStorageClearing {
+	// WHY: a storage object runs one check at a time and refuses a second. So each of its users has its own.
+	const clearingStorage = createCodingNasStorage(config.storagePolicy);
+	return new CodingStorageClearing({
+		rootPath: config.storagePolicy.rootPath, owner: config.owner, machineIdSha256, mode: config.storageClearing,
+		call: (name, args, signal) => control.call(name, args, signal),
+		assert: (signal) => clearingStorage.assertControl(signal),
+	});
+}
+export async function clearsCodingStorage(
+	clearing: Pick<CodingStorageClearing, "pass">, mode: CodingStorageClearingMode, signal: AbortSignal,
+	waits = { first: 300_000, count: 86_400_000, remove: 3_600_000 },
+): Promise<void> {
+	for (let wait = waits.first; !signal.aborted; wait = waits[mode]) {
+		await setTimeout(wait, undefined, { signal }).catch(() => undefined);
+		if (signal.aborted) return;
+		try {
+			const passed = await clearing.pass(signal);
+			if (signal.aborted) return;
+			console[passed.mark === "different" ? "error" : "log"](JSON.stringify({ event: "coding-storage-settled", ...passed }));
+		} catch (error) {
+			if (!signal.aborted) console.error(JSON.stringify({ event: "coding-storage-settled-error", ...loggedError(error) }));
+		}
+	}
+}
+function storageClearingConfig(value: unknown): CodingStorageClearingMode {
+	if (value === undefined) return "count";
+	if (value !== "count" && value !== "remove") throw new Error("CODING_EXECUTOR_CONFIG_INVALID");
+	return value;
 }
 function webHostingConfig(value: unknown): Config["webHosting"] {
 	if (value === undefined) return null;
@@ -400,6 +434,7 @@ export function parseCodingExecutorConfiguration(value: unknown): Config {
 			...(memberStreams ? [memberStreams.port] : []),
 		]),
 		desktopStreams: desktopStreamsConfig(config.desktopStreams),
+		storageClearing: storageClearingConfig(config.storageClearing),
 		webHosting: webHostingConfig(config.webHosting),
 		snapshots: snapshotsConfig(config.snapshots),
 		standbyPoolSize: standbyPoolSizeConfig(config.standbyPoolSize),
@@ -1160,6 +1195,7 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				await setTimeout(300_000, undefined, { signal: stop.signal }).catch(() => undefined);
 			}
 		})();
+		const clearing = clearsCodingStorage(codingStorageClearing(config, control, machineIdSha256), config.storageClearing, stop.signal);
 		const requesting = (async () => {
 			if (!codeRequests) return;
 			while (!stop.signal.aborted) {
@@ -1229,7 +1265,7 @@ export async function runCodingExecutorMain(environment: NodeJS.ProcessEnv = pro
 				surfaceWait.unsubscribe();
 			}
 		})();
-		await Promise.all([claiming, keeping, housekeeping, machines, hosting, deletions, caring, requesting, recording, uploading, surfacing]);
+		await Promise.all([claiming, keeping, housekeeping, machines, hosting, deletions, caring, clearing, requesting, recording, uploading, surfacing]);
 	} finally {
 		stop.abort();
 		stop.signal.removeEventListener("abort", onStopStreams);
