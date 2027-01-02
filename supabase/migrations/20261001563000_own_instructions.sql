@@ -56,6 +56,19 @@ join public.qorpera_surfaces as surface on surface.id = change.surface_id and su
 where change.status = 'merged' and public.qorpera_surface_repository_of(surface.repository_key) is not null
 group by 1, 2;
 
+create function public.qorpera_own_instructions_seen(p_profile_id uuid, p_repository text, p_base_sha text, p_seen jsonb)
+returns void language plpgsql security definer set search_path = '' as $$
+begin
+	if p_base_sha is null or jsonb_typeof(p_seen) is distinct from 'object' or p_seen - array['baseSha', 'files'] <> '{}'::jsonb or p_seen ->> 'baseSha' is distinct from p_base_sha
+		or jsonb_typeof(p_seen -> 'files') is distinct from 'array' or jsonb_array_length(p_seen -> 'files') > 40
+		or exists (select 1 from jsonb_array_elements(p_seen -> 'files') as file(value) where jsonb_typeof(file.value) <> 'string'
+			or char_length(file.value #>> '{}') not between 1 and 300 or file.value #>> '{}' ~ '[[:cntrl:]]') then
+		raise exception 'What was read of a repository''s own instructions is invalid' using errcode = '22023'; end if;
+	insert into public.qorpera_own_instructions as own(profile_id, repository, base_sha, files, seen_at)
+	values (p_profile_id, p_repository, p_base_sha, array(select jsonb_array_elements_text(p_seen -> 'files')), clock_timestamp())
+	on conflict (profile_id, repository) do update set base_sha = excluded.base_sha, files = excluded.files, seen_at = excluded.seen_at;
+end $$;
+
 create function public.qorpera_coding_own_instructions(p_binding jsonb, p_seen jsonb default null)
 returns jsonb language plpgsql security definer set search_path = '' set lock_timeout = '3s' as $$
 declare
@@ -68,15 +81,7 @@ begin
 	v_repository := public.qorpera_surface_repository_of((v_session.repository ->> 'owner') || '/' || (v_session.repository ->> 'name'));
 	v_rule := case when v_repository is null then 'no_page' else public.qorpera_own_instructions_rule(v_session.profile_id, v_repository) end;
 	if p_seen is not null and v_rule = 'follows' then
-		if jsonb_typeof(p_seen) <> 'object' or p_seen - array['baseSha', 'files'] <> '{}'::jsonb or v_coding ->> 'baseSha' is null
-			or p_seen ->> 'baseSha' is distinct from v_coding ->> 'baseSha'
-			or jsonb_typeof(p_seen -> 'files') is distinct from 'array' or jsonb_array_length(p_seen -> 'files') > 40
-			or exists (select 1 from jsonb_array_elements(p_seen -> 'files') as file(value) where jsonb_typeof(file.value) <> 'string'
-				or char_length(file.value #>> '{}') not between 1 and 300 or file.value #>> '{}' ~ '[[:cntrl:]]') then
-			raise exception 'What was read of a repository''s own instructions is invalid' using errcode = '22023'; end if;
-		insert into public.qorpera_own_instructions as own(profile_id, repository, base_sha, files, seen_at)
-		values (v_session.profile_id, v_repository, p_seen ->> 'baseSha', array(select jsonb_array_elements_text(p_seen -> 'files')), clock_timestamp())
-		on conflict (profile_id, repository) do update set base_sha = excluded.base_sha, files = excluded.files, seen_at = excluded.seen_at;
+		perform public.qorpera_own_instructions_seen(v_session.profile_id, v_repository, v_coding ->> 'baseSha', p_seen);
 	end if;
 	return jsonb_build_object('schema', 'qorpera.own-instructions/v1', 'rule', v_rule);
 end $$;
@@ -125,7 +130,7 @@ begin
 	return public.qorpera_own_instructions_json(v_surface);
 end $$;
 
-revoke all on function public.qorpera_own_instructions_landed_unasked(), public.qorpera_own_instructions_rule(uuid, text), public.qorpera_own_instructions_json(public.qorpera_surfaces),
+revoke all on function public.qorpera_own_instructions_landed_unasked(), public.qorpera_own_instructions_seen(uuid, text, text, jsonb), public.qorpera_own_instructions_rule(uuid, text), public.qorpera_own_instructions_json(public.qorpera_surfaces),
 	public.qorpera_coding_own_instructions(jsonb, jsonb), public.qorpera_read_own_instructions(uuid), public.qorpera_follow_own_instructions(uuid, boolean)
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
 grant execute on function public.qorpera_coding_own_instructions(jsonb, jsonb) to service_role;
