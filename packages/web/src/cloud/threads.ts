@@ -94,6 +94,14 @@ export function parseThread(value: unknown): ThreadSummary {
 		carries: oneOf(input.carries, THREAD_CARRIES, "thread memory"),
 		restsUntil: time(input.restsUntil, "thread rest"),
 		needsYou: count(input.needsYou, "thread needs"),
+		...(input.wordOf === undefined
+			? {}
+			: {
+					wordOf: maybe(input.wordOf, (item) => {
+						const word = cloudRecord(item, "thread word");
+						return { you: yes(word.you, "thread word"), name: words(word.name, "thread word") };
+					}),
+				}),
 		startedBy: words(input.startedBy, "thread start"),
 		changedAt: timestamp(input.changedAt, "thread change"),
 	};

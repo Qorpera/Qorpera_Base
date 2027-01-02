@@ -37,6 +37,7 @@ import { previewKey, ThreadPreview } from "./thread-preview.ts";
 import {
 	askedBackAt,
 	askedForChange,
+	asksSomething,
 	backWords,
 	cannotOpenWords,
 	keysWords,
@@ -245,7 +246,8 @@ export class AgentThread implements ThreadSource {
 			(item) => item.state === "waiting" && item.mayDecide && !shut.has(item.handInId),
 		).length;
 		const back = page.thread.now === "back" ? 1 : 0;
-		if (page.thread.needsYou <= yes + back || sent.length) return;
+		const asks = page.thread.wordOf === undefined ? page.thread.needsYou > yes + back : asksSomething(page.thread);
+		if (!asks || sent.length) return;
 		this.#lookedBackFor = page.thread.changedAt;
 		for (let pages = 0; pages < LOOK_BACK_PAGES && !this.#disposed; pages++) {
 			const room = this.#room.state;

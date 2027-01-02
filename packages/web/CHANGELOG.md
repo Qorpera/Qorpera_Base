@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- Whose word an agent waits for comes from `wordOf` on a thread where the database gives it, and is worked out as before where it does not (`app/thread-words.ts`). Somebody who only has an agreement to confirm is no longer told that the agent asks them something, and the list names whoever the word is asked of.
 - The list of agents tells what nobody can open yet apart from what waits for a yes, with whose it is (`cannotOpen` on a thread, `whyCode` `cannot_open` and `on_its_way`, `app/thread-words.ts`). A piece that came back is called being mended only while its agent is at it. Where a thread's change can't be combined with another waiting one, the app's page says what to do instead of saying that it is being mended (`threadClashWords` in `app/surface-clashes.ts`).
 - The card of a thread opens exactly what its yes puts live, and never a mix (`app/thread-preview.ts`): two cards of one app ask one after the other, it asks anew when the app has moved, and names what goes along where a person publishes. What nobody has been able to open (`cannotOpen`) has no yes and can be opened again (`app/agent-thread.ts`, `app/views/yes-card.ts`).
 - A thread says what it asks in its own words, also while it works (`app/thread-words.ts`), and a link can name the card: `#/c/{company}/thread/{thread}/{card}` (`threadItem` in `app/router.ts`). The work of a thread has its yes on the page of its agent alone (`approvalBlockOf` in `app/surfaces-store.ts`).
