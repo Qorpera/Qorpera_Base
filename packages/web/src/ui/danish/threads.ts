@@ -456,4 +456,9 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"Can not be opened yet: no free machine.": "Kan ikke åbnes endnu: ingen ledig maskine.",
 	"Can not be opened yet: the fault is ours.": "Kan ikke åbnes endnu: fejlen er vores.",
 	"Can not be opened yet: nobody knows why.": "Kan ikke åbnes endnu: ingen ved hvorfor.",
+	"The app answers its health check with the status {status}, and not with success.":
+		"Appen svarer med status {status}, når vi spørger, om den er oppe, og ikke med at alt er i orden.",
+	"Nothing answered on the app's address within the time.": "Der kom ikke noget svar på appens adresse i tide.",
+	"The built app is too large to start.": "Den byggede app er for stor til at starte.",
+	"The last time: {saw}": "Sidste gang: {saw}",
 };
