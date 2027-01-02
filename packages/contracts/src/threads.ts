@@ -540,6 +540,11 @@ export interface ThreadAsk {
 	readonly at: string;
 }
 
+export interface ThreadWordOf {
+	readonly you: boolean;
+	readonly name: string;
+}
+
 export interface ThreadSummary {
 	readonly threadId: string;
 	readonly number: number;
@@ -559,6 +564,7 @@ export interface ThreadSummary {
 	readonly carries: ThreadCarries;
 	readonly restsUntil: string | null;
 	readonly needsYou: number;
+	readonly wordOf?: ThreadWordOf | null;
 	readonly startedBy: string;
 	readonly changedAt: string;
 }

@@ -34,13 +34,20 @@ export function nowTone(now: ThreadNow): ThreadTone {
 	return TONES[now];
 }
 
-// WHY: needsYou counts every yes that waits as well, and those wait for members the agent does not wait for.
-function waitsForYourWord({ needsYou, waits }: Pick<ThreadSummary, "needsYou" | "waits">): boolean {
-	return needsYou > waits.length;
+type WordOf = Pick<ThreadSummary, "needsYou" | "waits"> & Partial<Pick<ThreadSummary, "wordOf">>;
+
+// WHY: an older database does not say whose word it is, and needsYou counts every yes that waits as well.
+function waitsForYourWord({ wordOf, needsYou, waits }: WordOf): boolean {
+	return wordOf === undefined ? needsYou > waits.length : wordOf?.you === true;
+}
+
+function askedOfYou({ asks, wordOf }: ThreadSummary): ThreadSummary["asks"] {
+	return wordOf === undefined || wordOf?.you ? asks : null;
 }
 
 export function nowWords(
 	thread: Pick<ThreadSummary, "now" | "restsUntil" | "needsYou" | "waits" | "startedBy"> &
+		Partial<Pick<ThreadSummary, "wordOf">> &
 		Partial<Pick<ThreadSummary, "whyCode">>,
 	now: number,
 ): string {
@@ -69,7 +76,7 @@ export function nowWords(
 			if (thread.whyCode === "back_not_starting")
 				return waitsForYourWord(thread)
 					? t("Waits for a word from you")
-					: t("Waits for a word from {name}", { name: thread.startedBy });
+					: t("Waits for a word from {name}", { name: thread.wordOf?.name ?? thread.startedBy });
 			return waitsForYourWord(thread)
 				? t("Gives its goal back to you")
 				: t("Gave its goal back to {name}", { name: thread.startedBy });
@@ -162,20 +169,23 @@ function waitShort({ title, before }: ThreadWait, yours: boolean): string {
 	return yours ? t("“{title}” waits for your yes", { title }) : t("“{title}” waits for a member's yes", { title });
 }
 
-function asksSomething(thread: ThreadSummary): boolean {
-	return thread.needsYou - (thread.now === "back" ? 1 : 0) > thread.waits.length;
+export function asksSomething(thread: ThreadSummary): boolean {
+	const back = thread.now === "back";
+	if (thread.wordOf === undefined) return thread.needsYou - (back ? 1 : 0) > thread.waits.length;
+	return thread.wordOf?.you === true && (!back || thread.asks !== null);
 }
 
 export function waitsForYou(thread: ThreadSummary): string | undefined {
 	const { needsYou, waits, now, nowWhy } = thread;
 	if (needsYou === 0) return undefined;
 	const [only] = waits;
-	if (thread.asks)
+	const asks = askedOfYou(thread);
+	if (asks)
 		return needsYou === 1
-			? thread.asks.says
+			? asks.says
 			: needsYou === 2
-				? t("{question} 1 more thing waits for you.", { question: thread.asks.says })
-				: t("{question} {count} more things wait for you.", { question: thread.asks.says, count: needsYou - 1 });
+				? t("{question} 1 more thing waits for you.", { question: asks.says })
+				: t("{question} {count} more things wait for you.", { question: asks.says, count: needsYou - 1 });
 	if (needsYou === 1) {
 		if (now === "back" && waitsForYourWord(thread))
 			return thread.whyCode === "back_not_starting"
@@ -217,7 +227,7 @@ function waitsLong(thread: ThreadSummary, now: number): string | undefined {
 	const what =
 		waits.length === 1 && !(yours && asksSomething(thread))
 			? t("{what}, since {time}.", { what: waitShort(first, yours), time })
-			: yours && thread.asks
+			: yours && askedOfYou(thread)
 				? `${waitsForYou(thread) ?? ""} ${t("The oldest since {time}.", { time })}`
 				: yours
 					? t("{what}, the oldest since {time}.", { what: waitsForYou(thread) ?? "", time })
@@ -239,7 +249,13 @@ export function threadStands(
 			: { tone: "needs", says: t("Needs you"), doing: waitsLong(thread, now) ?? "" };
 	if (thread.now === "needs_you") {
 		const doing = waitsLong(thread, now);
-		return { tone: "plain", says: t("Waits for a member"), ...(doing ? { doing } : {}) };
+		return {
+			tone: "plain",
+			says: thread.wordOf
+				? t("Waits for a word from {name}", { name: thread.wordOf.name })
+				: t("Waits for a member"),
+			...(doing ? { doing } : {}),
+		};
 	}
 	const doing = works
 		? thread.doing
@@ -327,9 +343,10 @@ export function cannotOpenWords({ kind, saw }: ThreadCannotOpen): string {
 	return [t("Nobody has been able to open this, so nobody can say yes to it yet."), why[kind]()].join(" ");
 }
 
-export type MendingThread = Pick<ThreadSummary, "now" | "whyCode" | "needsYou" | "waits" | "startedBy">;
+export type MendingThread = Pick<ThreadSummary, "now" | "whyCode" | "needsYou" | "waits" | "startedBy"> &
+	Partial<Pick<ThreadSummary, "wordOf">>;
 
-function notMending({ now, whyCode, needsYou, waits, startedBy }: MendingThread): string | undefined {
+function notMending({ now, whyCode, needsYou, waits, wordOf, startedBy }: MendingThread): string | undefined {
 	switch (now) {
 		case "working":
 		case "next":
@@ -342,9 +359,9 @@ function notMending({ now, whyCode, needsYou, waits, startedBy }: MendingThread)
 			return t("Its agent waits for an answer first.");
 		case "back":
 			if (whyCode === "back_not_starting")
-				return waitsForYourWord({ needsYou, waits })
+				return waitsForYourWord({ needsYou, waits, wordOf })
 					? t("Its agent waits for a word from you.")
-					: t("Its agent waits for a word from {name}.", { name: startedBy });
+					: t("Its agent waits for a word from {name}.", { name: wordOf?.name ?? startedBy });
 			return t("Nobody is at it just now.");
 		case "stopping":
 		case "stopped":

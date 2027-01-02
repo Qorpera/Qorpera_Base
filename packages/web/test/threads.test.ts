@@ -1939,6 +1939,94 @@ describe("what needs a person", () => {
 			},
 		);
 
+		describe("and whose word it is, where the database says so", () => {
+			const you = { you: true, name: "Anna" };
+			const anna = { you: false, name: "Anna" };
+			const wait = { handInId: id(701), title: "Menu", before: 0, since: back(3) };
+			const asks = { askId: id(61), says: "Which hours?", at: back(2) };
+			const word = (changes: Partial<ThreadSummary>) => resting({ startedBy: "Old name", asks: null, ...changes });
+
+			it.each([
+				[
+					"a word from you",
+					{ now: "back", whyCode: "back_not_starting", needsYou: 1, wordOf: you },
+					"Needs a word from you. Its work does not start.",
+				],
+				[
+					"the goal back to you",
+					{ now: "back", whyCode: "back_stuck", needsYou: 1, wordOf: you },
+					"Gives its goal back to you",
+				],
+				[
+					"somebody else's word, and an agreement of yours",
+					{ now: "back", whyCode: "back_not_starting", needsYou: 1, wordOf: anna },
+					"1 thing waits for you",
+				],
+				[
+					"somebody else's word, and a yes of yours",
+					{ now: "back", whyCode: "back_not_starting", needsYou: 1, waits: [wait], wordOf: anna },
+					"“Menu” waits for your yes",
+				],
+				["a question to you", { now: "needs_you", needsYou: 1, asks, wordOf: you }, "Which hours?"],
+				[
+					"a question to you, from a database without its words",
+					{ now: "needs_you", needsYou: 1, wordOf: you },
+					"It asks you something",
+				],
+				[
+					"a question to somebody else, and an agreement of yours",
+					{ now: "needs_you", needsYou: 1, asks, wordOf: anna },
+					"1 thing waits for you",
+				],
+				[
+					"nobody's word, and an agreement of yours",
+					{ now: "rests", needsYou: 1, wordOf: null },
+					"1 thing waits for you",
+				],
+			] as const)("says in the list: %s", (_what, changes, line) => {
+				expect(threadLine(word(changes as Partial<ThreadSummary>), NOW)).toBe(line);
+			});
+
+			it("names whoever it is asked of, by the name of today", () => {
+				const says = (changes: Partial<ThreadSummary>) => threadStands(word(changes), NOW).says;
+				expect(says({ now: "needs_you", needsYou: 0, asks, wordOf: anna })).toBe("Waits for a word from Anna");
+				expect(says({ now: "needs_you", needsYou: 0, waits: [wait], wordOf: null })).toBe("Waits for a member");
+				expect(says({ now: "back", whyCode: "back_not_starting", needsYou: 0, wordOf: anna })).toBe(
+					"Waits for a word from Anna",
+				);
+				const facts = { hasAddress: true } as never;
+				const stopped = { ...SITE, state: "sent_back" as const };
+				const below = (wordOf: ThreadSummary["wordOf"]) =>
+					resultState(stopped, facts, word({ now: "back", whyCode: "back_not_starting", needsYou: 1, wordOf }));
+				expect([below(you), below(anna)]).toEqual([
+					"It came back. Its agent waits for a word from you.",
+					"It came back. Its agent waits for a word from Anna.",
+				]);
+			});
+
+			it("looks further up only for a question that is asked of oneself", async () => {
+				const reads = async (changes: Partial<ThreadSummary>) => {
+					const { client } = await opened(
+						page({ thread: word({ needsYou: 1, ...changes }), handIns: [], entries: [], before: 50 } as never),
+					);
+					document.body.replaceChildren();
+					return client.page.mock.calls.length;
+				};
+				const none = await reads({ now: "rests", wordOf: null });
+				expect(await reads({ now: "needs_you", wordOf: you })).toBeGreaterThan(none);
+				expect(await reads({ now: "needs_you", wordOf: anna })).toBe(none);
+				expect(await reads({ now: "back", whyCode: "back_not_starting", wordOf: you })).toBe(none);
+			});
+
+			it("is read as it comes, and stays away where it does not", () => {
+				const read = (more: object) => parseThread({ ...PAGE.thread, ...more });
+				expect(read({ wordOf: you }).wordOf).toEqual(you);
+				expect(read({ wordOf: null }).wordOf).toBeNull();
+				expect("wordOf" in read({})).toBe(false);
+				expect(() => read({ wordOf: { you: "yes", name: "Anna" } })).toThrow();
+			});
+		});
+
 		it.each([
 			[
 				"Nothing answered on the app's address within the time.",
