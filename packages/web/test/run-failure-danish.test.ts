@@ -223,4 +223,13 @@ describe("a Claude run an organisation's settings or a key's reach stopped, in D
 		expect(new Set(said).size).toBe(6);
 		expect(untranslated()).toEqual([]);
 	});
+
+	it("says where the work of a company in threads goes on", () => {
+		setLanguagePreference("en");
+		expect(codingFailureReason("company-works-in-threads")).toBe(
+			"This company works in threads now, so this session does not go on. Tell the thread the work belongs to. What was made here is kept.",
+		);
+		setLanguagePreference("da");
+		expect(codingFailureReason("company-works-in-threads")).toMatch(/^Virksomheden arbejder i tråde nu/);
+	});
 });

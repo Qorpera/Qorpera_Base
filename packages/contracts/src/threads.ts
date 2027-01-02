@@ -84,6 +84,7 @@ export const THREAD_ENTRY_KINDS = [
 	"unchanged",
 	"sent_back",
 	"passed",
+	"untried",
 	"moved",
 	"not_landed",
 	"landed",
@@ -104,6 +105,7 @@ export const THREAD_PLATFORM_WORDS = {
 	moved: "waits_to_be_heard",
 	not_landed: "waits_to_be_heard",
 	passed: "waits_to_be_heard",
+	untried: "waits_to_be_heard",
 	landed: "waits_to_be_heard",
 	live: "waits_to_be_heard",
 	said: "waits_to_be_heard",
@@ -548,6 +550,12 @@ export interface ThreadWait {
 	readonly since: string;
 }
 
+export interface ThreadAsk {
+	readonly askId: string;
+	readonly says: string;
+	readonly at: string;
+}
+
 export interface ThreadSummary {
 	readonly threadId: string;
 	readonly number: number;
@@ -560,6 +568,8 @@ export interface ThreadSummary {
 	readonly whyCode: string | null;
 	readonly whyOwn: string | null;
 	readonly waits: readonly ThreadWait[];
+	readonly cannotOpen?: readonly ThreadShut[];
+	readonly asks: ThreadAsk | null;
 	readonly doing: string | null;
 	readonly round: number;
 	readonly carries: ThreadCarries;
@@ -655,6 +665,30 @@ export interface ThreadHeld {
 	readonly at: string;
 }
 
+export interface ThreadLiveGets {
+	readonly secrets: readonly {
+		readonly name: string;
+		readonly by: { readonly kind: "member"; readonly name: string } | { readonly kind: "agent" | "session" };
+	}[];
+	readonly sameAsLastYes: boolean;
+}
+
+export interface ThreadPartUntried {
+	readonly part: string;
+	readonly needs: string;
+}
+
+export interface ThreadCannotOpen {
+	readonly kind: "does_not_start" | "no_hours" | "no_machine" | "our_upload" | "our_server" | "unknown";
+	readonly saw?: string;
+	readonly since: string;
+}
+
+export interface ThreadShut extends ThreadCannotOpen {
+	readonly handInId: string;
+	readonly title: string;
+}
+
 export interface ThreadHandIn {
 	readonly handInId: string;
 	readonly thing: { readonly surfaceId: string; readonly slug: string; readonly title: string };
@@ -674,6 +708,11 @@ export interface ThreadHandIn {
 	readonly answered: ThreadHandInAnswered | null;
 	readonly askedAt: string;
 	readonly changedAt: string;
+	readonly previewWithout?: readonly string[];
+	readonly previewWithoutDatabase?: string;
+	readonly cannotOpen?: ThreadCannotOpen;
+	readonly liveGets?: ThreadLiveGets;
+	readonly untried?: { readonly parts: readonly ThreadPartUntried[]; readonly saw: string };
 }
 
 export interface ThreadPage {
@@ -1069,6 +1108,7 @@ export const THREAD_PROMISES = {
 		"Hand-ins left open are answered before any branch is moved. The branch is moved between rounds only, for one reason only, what is settled, and only while nothing recorded waits in that repository and no hand-in of it is asked. One that was answered staged just now counts as recorded, whatever the claim said. Work that came later is the difference between the settled head and the branch, and is put on main as one commit. It can be told apart only when the settled head is an ancestor of the branch or is found again in it; otherwise nothing is moved.",
 		"Where that clashes, or work lies there uncommitted, nothing is moved either. In each of these cases stillHolds says to the agent what is still inside and how to get it out.",
 		"whyCode names the reason a thread stands for, so that a page never decides by the sentence in nowWhy. A thread that gives its goal back needs whoever pays for it, and nobody else.",
+		"asks on a thread is its question that has no answer yet, in its own words, also while it works; null when there is none and once it has ended. It waits for whoever pays for the thread, and needsYou counts it for nobody else.",
 		"waits on a thread names each hand-in that waits for a yes, how many things lie before its last one, and since when.",
 		"Refused work, dropped or undone, is found by history, and found again after a rebase, a new message, a cherry-pick, an amend and an interactive squash; with new work mixed into it, it is only reported. A hand-in that still holds it is answered refused, in the same words. What has landed is never a reason to refuse.",
 		"Refused work is not found after git merge --squash, after git reset --soft with a new commit, or after an amend that changes both message and content. That counts as typed anew and cannot be told from a new try, so a person sees that hand-in again.",

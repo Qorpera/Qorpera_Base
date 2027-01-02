@@ -70,7 +70,6 @@ export const THREADS: Readonly<Record<string, string>> = {
 		"Det er ændret, siden du så på det. Se på det igen, før du svarer.",
 	"This can not be answered yet.": "Der kan ikke svares på det endnu.",
 	"This can not be taken back.": "Det kan ikke tages tilbage.",
-	"The thread is mending it.": "Tråden retter det.",
 	"In use: {title}": "I brug: {title}",
 	"Went live: {title}": "Gik live: {title}",
 	"Sent to the company's own host: {title}": "Sendt til virksomhedens egen server: {title}",
@@ -135,8 +134,6 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"Another agent looked, and does not see it: {saw}": "En anden agent har set efter og ser det ikke: {saw}",
 	"Another agent tried it, and it works: {title}": "En anden agent har prøvet det, og det virker: {title}",
 	"How it will look": "Sådan kommer den til at se ud",
-	"How it will look, together with {count} other changes that wait":
-		"Sådan kommer den til at se ud sammen med {count} andre ændringer, der venter",
 	"See details": "Se detaljer",
 	"Next in line, starts within a few minutes": "Næste i køen, starter inden for et par minutter",
 	"Waits for a member": "Venter på et medlem",
@@ -206,10 +203,6 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"Its letters could not be read just now. Trying again.": "Dens breve kunne ikke læses lige nu. Prøver igen.",
 	"There is no picture of this version. The page could not be built for a look.":
 		"Der er ikke noget billede af den her version. Siden kunne ikke bygges, så man kunne se den.",
-	"The page is being built, and shows here when it is ready.":
-		"Siden bliver bygget og kommer frem her, når den er klar.",
-	"There is no picture of this version yet. It is still being built.":
-		"Der er ikke noget billede af den her version endnu. Den bliver stadig bygget.",
 	"Put the old one live anyway": "Sæt den gamle live alligevel",
 	"Use the old one anyway": "Brug den gamle alligevel",
 	"New version {time}, after you asked: “{words}”": "Ny version {time}, efter du bad om: »{words}«",
@@ -368,4 +361,104 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"The answer is longer than what stands here. All of it stands in the mailbox.":
 		"Svaret er længere end det, der står her. Hele svaret ligger i postkassen.",
 	"What has been saved meanwhile does not come back. {asks}": "Det, der er gemt imens, kommer ikke tilbage. {asks}",
+	"Another agent tried it, except {parts}. What it tried works.":
+		"En anden agent har prøvet det, undtagen {parts}. Det, den prøvede, virker.",
+	"Not tried: {part}. It needs {needs}, and the agent that tries gets no keys.":
+		"Ikke prøvet: {part}. Det kræver {needs}, og den agent, der prøver, får ingen nøgler.",
+	"When it is live, it gets no keys any more.": "Når det er live, får det ingen nøgler mere.",
+	"Live it gets the same keys as before: {keys}": "Live får det de samme nøgler som før: {keys}",
+	"When it is live, it gets these keys:": "Når det er live, får det disse nøgler:",
+	"{key}, given by an agent": "{key}, givet af en agent",
+	"{key}, given by an agent that writes code": "{key}, givet af en agent, der skriver kode",
+	"{key}, given by you": "{key}, givet af dig",
+	"{key}, given by {name}": "{key}, givet af {name}",
+	"Another agent tried it, and it works, except for a part that needs a key: {title}":
+		"En anden agent har prøvet det, og det virker, undtagen en del, der kræver en nøgle: {title}",
+	"Another agent tried it, and it works, except for a part that needs a key":
+		"En anden agent har prøvet det, og det virker, undtagen en del, der kræver en nøgle",
+	"The preview runs without {keys}: not released for agents.":
+		"Forhåndsvisningen kører uden {keys}: ikke givet fri til agenter.",
+	"Started without {keys}: not released for agents.": "Startet uden {keys}: ikke givet fri til agenter.",
+	"The preview runs without the database {name}: nobody has allowed it for agents yet.":
+		"Forhåndsvisningen kører uden databasen {name}: ingen har tilladt den for agenter endnu.",
+	"Started without the database {name}: nobody has allowed it for agents yet.":
+		"Startet uden databasen {name}: ingen har tilladt den for agenter endnu.",
+	"{key}, given by somebody": "{key}, givet af nogen",
+	"{question} 1 more thing waits for you.": "{question} 1 ting mere venter på dig.",
+	"{question} {count} more things wait for you.": "{question} {count} ting mere venter på dig.",
+	"Three versions in a row were built and do not start.": "Tre udgaver i træk blev bygget og starter ikke.",
+	"Needs a word from you. Its work does not start.": "Skal have et ord fra dig. Det starter ikke.",
+	"It needs a word from you": "Den har brug for et ord fra dig",
+	"Write to it what it should try, and it goes on.": "Skriv til den, hvad den skal prøve, så går den videre.",
+	"It does not start, and its agent is at it again": "Den starter ikke, og agenten er i gang med den igen",
+	"Nobody has been able to open this, so nobody can say yes to it yet.":
+		"Ingen har kunnet åbne den, så ingen kan sige ja til den endnu.",
+	"It does not start: {saw} Its agent has been told.": "Den starter ikke: {saw} Agenten har fået det at vide.",
+	"It does not start. Its agent has been told.": "Den starter ikke. Agenten har fået det at vide.",
+	"The company has no computer hours left, and putting it live needs them as well.":
+		"Virksomheden har ikke flere computertimer, og de skal også bruges til at lægge den ud.",
+	"No machine could be had for it. Putting it live needs one as well. Try again in a while.":
+		"Der var ingen maskine til den, og den skal også bruge en for at blive lagt ud. Prøv igen om lidt.",
+	"Our own server could not take it. That is not the work's fault. Try again in a while.":
+		"Vores egen server kunne ikke tage imod den. Det er ikke arbejdets skyld. Prøv igen om lidt.",
+	"Our own server could not start it. That is not the work's fault. Try again in a while.":
+		"Vores egen server kunne ikke starte den. Det er ikke arbejdets skyld. Prøv igen om lidt.",
+	"Nobody knows why yet.": "Ingen ved hvorfor endnu.",
+	"Open it again": "Åbn den igen",
+	"Together with: {titles}, which already has a yes.": "Sammen med: {titles}, som allerede har fået et ja.",
+	"Together with: {titles}, which already have a yes.": "Sammen med: {titles}, som allerede har fået et ja.",
+	"Put {count} changes live": "Læg {count} ændringer ud",
+	"Being built, it takes a few minutes.": "Bygges, det tager et par minutter.",
+	"Say yes to it on its agent's page, where you see what it is.":
+		"Sig ja til det på agentens side, hvor du kan se, hvad det er.",
+	"Nobody could open it": "Ingen kunne åbne den",
+	"Waits for a yes on its agent's page": "Venter på et ja på agentens side",
+	"This company works in threads now, so this session does not go on. Tell the thread the work belongs to. What was made here is kept.":
+		"Virksomheden arbejder i tråde nu, så denne session går ikke videre. Sig det til den tråd, arbejdet hører til. Det, der er lavet her, er gemt.",
+	"The oldest since {time}.": "Det ældste siden {time}.",
+	"There is nothing to look at in this one.": "Der er ikke noget at se på i denne.",
+	"There is no picture of this version, so there is no yes to it yet.":
+		"Der er intet billede af denne udgave, så man kan ikke sige ja til den endnu.",
+	"There is no yes to this just now.": "Man kan ikke sige ja til det lige nu.",
+	"There is no yes to this just now": "Kan ikke få et ja lige nu",
+	"It builds on another change.": "Den bygger på en anden ændring.",
+	"Say yes to {titles} first.": "Sig først ja til {titles}.",
+	"Answer what {titles} asks first.": "Svar først på det, {titles} spørger om.",
+	"It can be seen once {titles} is finished.": "Den kan ses, når {titles} er færdig.",
+	"{titles} has to be fixed first.": "{titles} skal rettes først.",
+	"It cannot be seen yet, because of {titles}.": "Den kan ikke ses endnu på grund af {titles}.",
+	"Its change is not there, so it can be neither shown nor answered. Ask for it again.":
+		"Ændringen er der ikke, så den kan hverken vises eller besvares. Bed om den igen.",
+	"{title} could not be read, so this can not be answered yet.":
+		"{title} kunne ikke læses, så det her kan ikke besvares endnu.",
+	"No answer came within a minute. Look whether it went through before you try again.":
+		"Der kom ikke noget svar inden for et minut. Se, om det gik igennem, før du prøver igen.",
+	"Its agent rests, and goes on with it afterwards.": "Agenten hviler og går videre med den bagefter.",
+	"Its agent waits for an answer first.": "Agenten venter på et svar først.",
+	"Its agent waits for a word from you.": "Agenten venter på et ord fra dig.",
+	"Its agent waits for a word from {name}.": "Agenten venter på et ord fra {name}.",
+	"Nobody is at it just now.": "Ingen arbejder på den lige nu.",
+	"It does not start.": "Den starter ikke.",
+	"It came back.": "Den kom tilbage.",
+	"It no longer fitted.": "Den passede ikke længere.",
+	"The thread has been told.": "Tråden har fået besked.",
+	"Switch off what is left out to go on with the rest.": "Slå det udeladte fra for at gå videre med resten.",
+	"The thread brings it up to date once the rest is live.": "Tråden retter det til, når resten er live.",
+	"{title} no longer fits what is live.": "{title} passer ikke længere til det, der er live.",
+	"It no longer fits what is live.": "Det passer ikke længere til det, der er live.",
+	"{count} things can not be opened yet.": "{count} ting kan ikke åbnes endnu.",
+	"What was approved is not in yet.": "Det, der fik et ja, er ikke inde endnu.",
+	"Waits for a word from you": "Venter på et ord fra dig",
+	"Waits for a word from {name}": "Venter på et ord fra {name}",
+	"Can not be opened yet": "Kan ikke åbnes endnu",
+	"Can not be opened yet: it does not start.": "Kan ikke åbnes endnu: den starter ikke.",
+	"Can not be opened yet: no computer hours.": "Kan ikke åbnes endnu: ingen computertimer.",
+	"Can not be opened yet: no free machine.": "Kan ikke åbnes endnu: ingen ledig maskine.",
+	"Can not be opened yet: the fault is ours.": "Kan ikke åbnes endnu: fejlen er vores.",
+	"Can not be opened yet: nobody knows why.": "Kan ikke åbnes endnu: ingen ved hvorfor.",
+	"The app answers its health check with the status {status}, and not with success.":
+		"Appen svarer med status {status}, når vi spørger, om den er oppe, og ikke med at alt er i orden.",
+	"Nothing answered on the app's address within the time.": "Der kom ikke noget svar på appens adresse i tide.",
+	"The built app is too large to start.": "Den byggede app er for stor til at starte.",
+	"The last time: {saw}": "Sidste gang: {saw}",
 };

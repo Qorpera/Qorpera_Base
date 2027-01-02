@@ -1559,6 +1559,39 @@ describe("the surface page", () => {
 		);
 	});
 
+	it("says on the preview itself what it started without, and nothing where it has everything", () => {
+		const controller = new AbortController();
+		const stage = new SurfaceDoorStage(controller.signal, {});
+		document.body.append(stage.el);
+		const pill = stage.el.querySelector<HTMLElement>(".surface-preview-pill")!;
+		const show = (more: Partial<ReturnType<typeof previewFrame>>) => {
+			stage.sync(previewFrame({ previewId: PREVIEW_IDS[0], ...more }), "Website");
+			const staged = stage.el.querySelector<HTMLIFrameElement>("iframe.is-staging");
+			if (staged) {
+				sendFromFrame(staged, { type: SITE_DOOR_READY });
+				sendFromFrame(staged, { type: SITE_DOOR_SHOWN });
+			}
+		};
+		show({ startedWithout: ["STRIPE_KEY", "MAIL_KEY"] });
+		expect([pill.hidden, pill.textContent]).toEqual([
+			false,
+			"Started without STRIPE_KEY, MAIL_KEY: not released for agents.",
+		]);
+		show({});
+		expect(pill.hidden).toBe(true);
+		show({ startedWithoutDatabase: "orders" });
+		expect(pill.textContent).toBe("Started without the database orders: nobody has allowed it for agents yet.");
+		const kept = {
+			previewId: PREVIEW_IDS[0]!,
+			doorActionUrl: null,
+			memberPass: null,
+			startedWithout: ["STRIPE_KEY"],
+		};
+		show({ status: "failed", errorDetail: "PREVIEW_BUILD_FAILED\nno", fixing: false, kept });
+		expect(pill.textContent).toMatch(/ Started without STRIPE_KEY: not released for agents\.$/);
+		controller.abort();
+	});
+
 	it("keeps the last preview that built on screen with a quiet mark while a failed build is being fixed", () => {
 		const controller = new AbortController();
 		const remints: string[] = [];

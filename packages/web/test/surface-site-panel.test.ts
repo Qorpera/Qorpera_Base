@@ -1435,6 +1435,20 @@ describe("the website site panel", () => {
 		done();
 	});
 
+	it("publishes nothing of a thread's work here, and says where its yes stands", async () => {
+		const { store, client, text, done } = await sitePanel({
+			sessions: [{ ...layer(HERO, "Hero", HERO_CHANGE), originKind: "thread" }],
+		});
+		const says = "Say yes to it on its agent's page, where you see what it is.";
+		expect(text(".surface-site-publish-idle")).toBe(says);
+		expect(await store.publishLayers(SURFACE)).toBe(false);
+		expect(await store.approveAll(HERO)).toBe(false);
+		expect(store.state.error).toBe(says);
+		expect(client.approveSessionAll).not.toHaveBeenCalled();
+		expect(client.publishSurface).not.toHaveBeenCalled();
+		done();
+	});
+
 	it("blocks individual mission approval before changing site publishing settings", async () => {
 		const { store, client, panel, done } = await sitePanel({
 			sessions: [{ ...layer(HERO, "Hero", HERO_CHANGE), approvalBlock: "mission" }],
@@ -1895,7 +1909,19 @@ describe("the website site panel", () => {
 		await settle();
 		expect(panel().querySelector('[data-key="retry-preview"]')).toBeNull();
 		expect(note()).toBe(
-			"Old menu is left out, because it can't be combined with the rest. The thread is mending it.",
+			"Old menu is left out, because it can't be combined with the rest. The thread has been told.",
+		);
+		const together = activeSessions.map((item) => ({
+			...item,
+			clashes: item.clashes?.map(() => ({ sessionId: HERO, title: "Prices" })),
+		}));
+		store.store.set({
+			workspaces: { ...workspaces, [SURFACE]: { ...space, activeSessions: together as typeof activeSessions } },
+		});
+		await settle();
+		expect(panel().querySelector('[data-key="retry-preview"]')).toBeNull();
+		expect(note()).toBe(
+			"Old menu is left out, because it can't be combined with the rest. Switch off what is left out to go on with the rest. The thread brings it up to date once the rest is live.",
 		);
 		store.store.set({ workspaces });
 		await settle();
