@@ -26,7 +26,7 @@ export interface CodingFolderReportPaths {
 }
 
 interface Marks {
-	readonly kind: "changed" | "members";
+	readonly kind: "changed" | "members" | "members-folder";
 	readonly told: boolean;
 	readonly sentBack: boolean;
 }
@@ -79,25 +79,35 @@ function changedWords(paths: readonly string[]): string {
 	].join(" ");
 }
 
-function membersWords(paths: readonly string[]): string {
-	const one = paths.length === 1;
-	return [
-		`${named(paths)} ${one ? "was" : "were"} not saved: ${one ? "this file is" : "these files are"} for members of the company.`,
+function membersWords(files: readonly CodingUnsavedFile[]): string {
+	const [single, folders] = [pathsOf(files, "members"), pathsOf(files, "members-folder")];
+	const one = files.length === 1;
+	const said: string[] = [];
+	if (single.length)
+		said.push(
+			`${named(single)} ${single.length === 1 ? "was not saved: this file is" : "were not saved: these files are"} for members of the company.`,
+		);
+	if (folders.length)
+		said.push(
+			`${named(folders)} ${folders.length === 1 ? "was" : "were"} not saved with everything in ${folders.length === 1 ? "it" : "them"}, because something in there is for members of the company. Save the rest in a new folder without that.`,
+		);
+	said.push(
 		`Only your machine shows your text, so reading ${one ? "it" : "them"} again tells you nothing.`,
 		"Put the text in a question to a member (ask_member in a thread, coding_ask otherwise).",
-		...(paths.some(codingPathInARepository)
-			? [
-					"Take what you changed there out of the checkout and out of your commits: until then nothing can be handed in.",
-				]
-			: []),
-	].join(" ");
+	);
+	if (files.some((file) => codingPathInARepository(file.path)))
+		said.push(
+			"Take what you changed there out of the checkout and out of your commits: until then nothing can be handed in.",
+		);
+	return said.join(" ");
 }
 
 const pathsOf = (files: readonly CodingUnsavedFile[], kind: Marks["kind"]) =>
 	files.filter((file) => file.kind === kind).map((file) => file.path);
 
 function commandWords(files: readonly CodingUnsavedFile[]): string {
-	const [changed, members] = [pathsOf(files, "changed"), pathsOf(files, "members")];
+	const changed = pathsOf(files, "changed");
+	const members = files.filter((file) => file.kind !== "changed");
 	return `${changed.length ? changedWords(changed) : ""}${members.length ? `Qorpera: ${membersWords(members)}\n` : ""}`;
 }
 
@@ -108,7 +118,7 @@ export class CodingFilesUnsaved extends Error {
 		files: {
 			readonly committed: readonly string[];
 			readonly lost: readonly string[];
-			readonly members?: readonly string[];
+			readonly members?: readonly CodingUnsavedFile[];
 		},
 	) {
 		super("CODING_FILES_UNSAVED");
@@ -178,7 +188,7 @@ export class CodingUnsavedFiles {
 					}[])
 						if (typeof file?.path === "string")
 							files.set(file.path, {
-								kind: file.kind === "members" ? "members" : "changed",
+								kind: file.kind === "members" || file.kind === "members-folder" ? file.kind : "changed",
 								told: file.told === true,
 								sentBack: file.sentBack === true,
 							});
@@ -194,12 +204,18 @@ export class CodingUnsavedFiles {
 	note(workerId: string, paths: CodingFolderReportPaths): void {
 		const conflicts = paths.conflicts.filter(codingFileOfASession);
 		const reported = new Set(paths.denied.filter(codingFileOfASession));
-		const inside = (path: string) => {
+		const top = (path: string) => {
+			let found = path;
 			for (let at = path.lastIndexOf("/"); at > 0; at = path.lastIndexOf("/", at - 1))
-				if (reported.has(path.slice(0, at))) return true;
-			return false;
+				if (reported.has(path.slice(0, at))) found = path.slice(0, at);
+			return found;
 		};
-		const denied = new Set([...reported].filter((path) => !inside(path)));
+		const denied = new Map<string, Marks["kind"]>();
+		for (const path of reported) {
+			const at = top(path);
+			if (at !== path) denied.set(at, "members-folder");
+			else if (!denied.has(path)) denied.set(path, "members");
+		}
 		const session = this.#sessions.get(workerId);
 		if (!session && conflicts.length + denied.size === 0) return;
 		const files = session?.files ?? new Map<string, Marks>();
@@ -207,14 +223,14 @@ export class CodingUnsavedFiles {
 		for (const path of paths.saved) changed = files.delete(path) || changed;
 		// WHY: a conflict is reported once, a denied file with every save for as long as it lies there.
 		for (const [path, { kind }] of [...files])
-			if (paths.whole && kind === "members" && !denied.has(path)) changed = files.delete(path) || changed;
+			if (paths.whole && kind !== "changed" && !denied.has(path)) changed = files.delete(path) || changed;
 		const add = (path: string, kind: Marks["kind"]) => {
 			if (files.size >= MAX_FILES && !files.has(path)) return;
 			files.set(path, { kind, told: false, sentBack: false });
 			changed = true;
 		};
 		for (const path of conflicts) add(path, "changed");
-		for (const path of denied) if (files.get(path)?.kind !== "members") add(path, "members");
+		for (const [path, kind] of denied) if (files.get(path)?.kind !== kind) add(path, kind);
 		if (!changed) return;
 		this.#sessions.delete(workerId);
 		if (files.size) this.#sessions.set(workerId, { at: this.#now(), files });

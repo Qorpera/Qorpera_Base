@@ -2190,7 +2190,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		const checkout = `${codeAreaPath(repository)}/worktrees/${workerId}/`;
 		const all = folder.unsaved.of(workerId);
 		const files = all.filter((file) => file.kind === "changed" && file.path.startsWith(checkout));
-		const members = all.filter((file) => file.kind === "members" && !file.told);
+		const members = all.filter((file) => file.kind !== "changed" && !file.told);
 		const inside = (path: string) => path.slice(checkout.length);
 		let differing: ReadonlySet<string> = new Set();
 		if (files.length)
@@ -2218,7 +2218,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		throw new CodingFilesUnsaved(headSha, {
 			committed: paths(back.filter((file) => committed.includes(file))),
 			lost: paths(back.filter((file) => !committed.includes(file))),
-			members: paths(members),
+			members,
 		});
 	}
 	async handInsSaved(claim: CodingSessionClaim, signal: AbortSignal): Promise<void> {
