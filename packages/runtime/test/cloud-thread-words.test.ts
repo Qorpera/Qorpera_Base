@@ -517,9 +517,9 @@ describe("what a thread reads", () => {
 			threadPrompt({ ...tenthRound, letters, mails }, false);
 
 		expect(said([taken], false)).toContain('. Alice has it, in the routine "Answers the # New post"\n');
-		expect(said([taken], false)).toContain("there is nothing for you to answer");
+		expect(said([taken], false)).toContain("There is nothing for you to answer");
 		for (const text of [said([nobodys], false), said([taken, nobodys], false), said([taken], true)]) {
-			expect(text).not.toContain("there is nothing for you to answer");
+			expect(text).not.toContain("There is nothing for you to answer");
 			expect(text).toContain("hear what it says and who answers it");
 		}
 		expect(said([nobodys], false)).not.toContain("has it, in the routine");

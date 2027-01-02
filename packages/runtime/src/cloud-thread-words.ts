@@ -190,7 +190,7 @@ function letters(turn: ThreadTurnRead): string[] {
 }
 
 const LETTERS_TAKEN_NOTE =
-	"Of letters you see only who wrote and the subject. Whoever has one answers it: there is nothing for you to answer. If what one says matters for your goal, ask for it with `ask_member`.";
+	"Of letters you see only who wrote and the subject. Each one goes to the routine named beside it, whose agent reads it. There is nothing for you to answer. If what one says matters for your goal, ask for it with `ask_member`.";
 
 const LETTERS_NOTE =
 	"Of letters you see only who wrote and the subject. If one matters here, use `ask_member` to hear what it says and who answers it.";
