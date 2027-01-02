@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1057,
 	lastMigration: "20261001549000_a_letter_nobody_answered.sql",
-	migrationsSha256: "e890d5a7838c4cb2e4ef729ec9e1165a2ddc0be3b9a851e9b247d2b610b70e4e",
-	rpcCount: 3766,
+	migrationsSha256: "451f55c3fd7a0db6a8d434f0ec285a538d570893b206b6ab564e62f37b10fab8",
+	rpcCount: 3767,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1786,6 +1786,7 @@ export const RPC_CATALOG = {
 	qorpera_letter_received: { overloads: [{ r: ["p_profile_id","p_delivery_id"], o: [] }], roles: [] },
 	qorpera_letter_review: { overloads: [{ r: ["p_mail"], o: [] }], roles: [] },
 	qorpera_letter_tells: { overloads: [{ r: ["p_review","p_user_id","p_says","p_wakes"], o: [] }], roles: [] },
+	qorpera_letter_through_a_list: { overloads: [{ r: ["p_letter"], o: [] }], roles: [] },
 	qorpera_letter_to_name: { overloads: [{ r: ["p_profile_id","p_to"], o: [] }], roles: [] },
 	qorpera_letter_why: { overloads: [{ r: ["p_mail"], o: [] }], roles: [] },
 	qorpera_letters_ask_first: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
