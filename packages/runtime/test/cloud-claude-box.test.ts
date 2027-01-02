@@ -848,7 +848,7 @@ it("takes instructions from no file it finds, and an account's own memory only w
 	expect(claudeBoxEnvironment({ login: "folder" })).not.toHaveProperty("CLAUDE_CODE_DISABLE_ORG_MEMORY");
 	for (const login of ["token", "key", "folder"] as const)
 		expect(claudeBoxEnvironment({ login }).CLAUDE_CODE_DISABLE_CLAUDE_MDS).toBe("1");
-	for (const options of [{}, { thread: true }, { mcpConfig: true, systemNote: true }]) {
+	for (const options of [{}, { resumeSessionId: "s-1" }, { mcpConfig: true, systemNote: true }]) {
 		const given = claudeBoxArguments(options);
 		expect(given[given.indexOf("--setting-sources") + 1]).toBe("user");
 		expect(given).toContain("--strict-mcp-config");
