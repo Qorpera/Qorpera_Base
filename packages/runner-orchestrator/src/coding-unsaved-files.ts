@@ -13,6 +13,7 @@ const STORE_MS = 5000;
 const STORE_BYTES = 4 * 1024 * 1024;
 const MAX_SESSIONS = 1000;
 const MAX_FILES = 200;
+const KINDS = ["changed", "members", "members-folder"] as const;
 const KEPT_MS = 30 * 24 * 60 * 60_000;
 const NAMED = 5;
 const NAMED_BYTES = 1200;
@@ -28,7 +29,7 @@ export interface CodingFolderReportPaths {
 }
 
 interface Marks {
-	readonly kind: "changed" | "members" | "members-folder";
+	readonly kind: (typeof KINDS)[number];
 	readonly told: boolean;
 	readonly sentBack: boolean;
 }
@@ -234,13 +235,16 @@ export class CodingUnsavedFiles {
 						kind?: unknown;
 						told?: unknown;
 						sentBack?: unknown;
-					}[])
-						if (typeof file?.path === "string")
+					}[]) {
+						// WHY: a kind this program does not know is a newer one's. It is passed over, not taken for another.
+						const kind = KINDS.find((one) => one === file?.kind);
+						if (kind && typeof file?.path === "string")
 							files.set(file.path, {
-								kind: file.kind === "members" || file.kind === "members-folder" ? file.kind : "changed",
+								kind,
 								told: file.told === true,
 								sentBack: file.sentBack === true,
 							});
+					}
 					if (files.size) this.#sessions.set(each.workerId, { at: each.at as number, files });
 				}
 			});
