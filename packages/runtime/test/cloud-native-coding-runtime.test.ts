@@ -1991,8 +1991,24 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				await expect(call("coding_finish", finish)).rejects.toThrow("Report first");
 				await call("coding_report_progress", { currentActivity: "Looking" });
 				await expect(call("coding_finish", finish)).rejects.toThrow("Report first");
+				const refused = {
+					checksSummary: { status: "failed", summary: "https://shop.example.test/ refused to connect." },
+				};
+				await expect(call("coding_report_progress", refused)).rejects.toThrow(
+					"You name https://shop.example.test/",
+				);
+				await expect(call("coding_finish", finish)).rejects.toThrow("Report first");
+				await expect(
+					call("coding_report_progress", {
+						checksSummary: { status: "skipped", summary: "I could not open it." },
+					}),
+				).rejects.toThrow("Begin your summary");
+				await expect(call("coding_finish", finish)).rejects.toThrow("Report first");
 				await call("coding_report_progress", {
-					checksSummary: { status: "failed", summary: "No price on a phone." },
+					checksSummary: {
+						status: "skipped",
+						summary: "Not opened from here: https://shop.example.test/ It leads there.",
+					},
 				});
 				await call("coding_finish", finish);
 				return { providerSessionId: "stranger", toolCalls: 5, codexVersion: "pinned", fencedRequests: 2 };
@@ -2017,6 +2033,8 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 				publishArtifact: unused,
 				configureSurfaceRuntime: unused,
 				reportProgress,
+				liveAddresses: [{ address: "https://shop.example.test/", open: true }],
+				liveMayStayUntried: true,
 				toProve: {
 					kind: "stranger",
 					says: "A visitor sees the price.",
@@ -2035,7 +2053,9 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 		expect(instructions).toContain("You are a stranger");
 		expect(instructions).not.toContain("Surface Staged Mode");
 		expect(prompt).toContain("A visitor sees the price.");
+		expect(prompt).toContain("https://shop.example.test/ is live, and anyone can open it.");
 		expect(prompt).not.toContain("Public landing page.");
+		expect(reportProgress).toHaveBeenCalledTimes(2);
 	});
 
 	it("stages nothing of a session that owes its sentence, until it is written", async () => {

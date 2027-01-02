@@ -1,4 +1,5 @@
 import { type JsonValue, parseBoundedText, parseRecord } from "@qorpera/contracts";
+import { type LiveAddress, liveLinksForMaker } from "./cloud-live-addresses.ts";
 import {
 	type CloudNativeTool,
 	CloudToolArgumentRefusal,
@@ -104,7 +105,7 @@ export const FINDING_INSTRUCTIONS = [
 	"End the turn with one report through coding_report_progress and then coding_finish. Plain text alone fails the turn.",
 ].join("\n");
 
-export function findingBrief(turn: FindingTurn, place: string): string {
+export function findingBrief(turn: FindingTurn, place: string, live: readonly LiveAddress[] = []): string {
 	const unpack = (sha: string) => `\`T=$(mktemp -d) && git archive ${sha} | tar -x -C "$T" && echo "$T"\``;
 	const versions = turn.liveSha
 		? `The version of ${quotedOnOneLine(place)} they looked at holds a change of their own. Unpack it into a new folder with ${unpack(turn.commitSha)}, and the version that is live now, without their change, with ${unpack(turn.liveSha)}. If you see it only in theirs, it may be their change that breaks it: then it does not speak against the sentence, and you say so.`
@@ -120,7 +121,7 @@ You do not know them. ${versions} You may read the company's files under /compan
 			: ""
 	}
 
-First read what you are about to run or open, so that you know that it really looks, and does not only print an answer. Then do what they say, once. Then look once more in a way of your own: other cases, or the same cases counted by yourself.
+${live.length ? `${liveLinksForMaker(live)}\n\n` : ""}First read what you are about to run or open, so that you know that it really looks, and does not only print an answer. Then do what they say, once. Then look once more in a way of your own: other cases, or the same cases counted by yourself.
 Judge one thing only: do you see the same, and does it speak against the sentence? Whether the sentence would be good to have, whether their work is good, and whether it could be made true are not your question.
 
 Report once with \`coding_report_progress\`, \`checksSummary\`. \`status\` is \`passed\` only if you saw the same yourself and it speaks against the sentence. Otherwise it is \`failed\`, also when you could not repeat it. \`summary\`, in at most 500 characters: what you did and what you saw, with the numbers. Then call \`coding_finish\` with the repository's HEAD as you found it.`;

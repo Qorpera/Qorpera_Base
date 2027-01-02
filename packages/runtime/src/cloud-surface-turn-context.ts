@@ -23,6 +23,7 @@ import {
 } from "@qorpera/contracts";
 import { findingBrief, type SentenceVerdict } from "./cloud-found-false.ts";
 import type { GeminiTtsModel, GeminiTtsSpeechResult, GeminiTtsVoice } from "./cloud-gemini-tts.ts";
+import { type LiveAddress, liveLinksForMaker } from "./cloud-live-addresses.ts";
 import { escapeCloudNativeContextJson } from "./cloud-native-company-context.ts";
 import type { CloudNativeToolIdentity } from "./cloud-native-tool-authority.ts";
 import type { CloudNativeTool } from "./cloud-native-tool-boundary.ts";
@@ -622,6 +623,8 @@ export interface SurfaceTurnBriefInput {
 	readonly siblingSessions?: readonly SurfaceSiblingSession[] | null;
 	readonly missionId?: string | null;
 	readonly toProve?: ToProveTurn;
+	readonly liveAddresses?: readonly LiveAddress[];
+	readonly liveMayStayUntried?: boolean;
 	readonly appliesDirectly?: boolean;
 	readonly reviewPolicy?: SurfaceReviewPolicy;
 	readonly surfaceLessons?: readonly string[] | null;
@@ -761,8 +764,10 @@ export function surfaceVisitorsWriteSection(mailboxes: CompanyMailboxes | null |
 
 // WHY: Injects global company Identity assets, Surface domain taste (brief.md), Point-to-Change DOM context, and conflict paths directly into scoped coding turns.
 export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
-	if (binding.toProve?.kind === "stranger") return strangerBrief(binding.toProve, binding.surfaceTitle);
-	if (binding.toProve?.kind === "finding") return findingBrief(binding.toProve, binding.surfaceTitle);
+	if (binding.toProve?.kind === "stranger")
+		return strangerBrief(binding.toProve, binding.surfaceTitle, binding.liveAddresses, binding.liveMayStayUntried);
+	if (binding.toProve?.kind === "finding")
+		return findingBrief(binding.toProve, binding.surfaceTitle, binding.liveAddresses);
 	const headerLines = [`# Surface Context: ${binding.surfaceTitle} (${binding.surfaceSlug})`];
 	const repositoryKey = binding.repositoryKey?.trim();
 	const repositorySubpath = binding.repositorySubpath?.trim().replace(/^\/+|\/+$/g, "");
@@ -1196,6 +1201,8 @@ export function buildSurfaceTurnBrief(binding: SurfaceTurnBriefInput): string {
 		}
 		sections.push(lines.join("\n"));
 	}
+
+	if (binding.liveAddresses?.length) sections.push(liveLinksForMaker(binding.liveAddresses));
 
 	if (!binding.isInternalReconciliation && binding.toProve) {
 		sections.push(toProveSection(binding.toProve, effectiveSourceKind === "code_repo"));

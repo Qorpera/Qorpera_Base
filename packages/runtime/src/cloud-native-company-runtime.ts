@@ -137,6 +137,7 @@ import { cloudGoodWillTools } from "./cloud-good-will-tools.ts";
 import { cloudHiringTools } from "./cloud-hiring-tools.ts";
 import { loadSurfaceInstitutionalMemory, persistSurfacePlaybookLesson } from "./cloud-lesson-distiller.ts";
 import { composeCloudLightAsk } from "./cloud-light-ask.ts";
+import { parseLiveAddresses } from "./cloud-live-addresses.ts";
 import type { CloudMachineCommandGateway } from "./cloud-machine-command-http.ts";
 import { type CloudMachineCodingValues, cloudMachineTools } from "./cloud-machine-tools.ts";
 import { cloudMemberOfferTools } from "./cloud-member-offer-tools.ts";
@@ -2623,6 +2624,7 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		}
 		const parsedTurn = parseSurfaceSessionTurnPayload(sessionTurnRaw, surfaceSlug);
 		const toProveTurn = parseToProveTurn(sessionTurnRaw.toProve);
+		const liveAddresses = parseLiveAddresses(sessionTurnRaw.liveAddresses);
 		const {
 			surfaceTitle,
 			conflictPaths,
@@ -2758,6 +2760,8 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 			...(siblingSessions.length > 0 ? { siblingSessions } : {}),
 			...(missionId ? { missionId } : {}),
 			...(toProveTurn ? { toProve: toProveTurn } : {}),
+			...(liveAddresses.length ? { liveAddresses } : {}),
+			...(sessionTurnRaw.liveMayStayUntried === true ? { liveMayStayUntried: true } : {}),
 			...(toProveTurn && "verdict" in toProveTurn && toProveTurn.verdict
 				? {
 						writeVerdict: async (verdict: SentenceVerdict, writeSignal: AbortSignal) => {
