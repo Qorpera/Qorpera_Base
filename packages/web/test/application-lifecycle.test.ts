@@ -570,14 +570,18 @@ describe("account and route ownership", () => {
 		press("Change it first");
 		const words = page.querySelector<HTMLTextAreaElement>(".letter-correct textarea")!;
 		words.value = "Hello Ole, and sorry.";
+		vi.mocked(f.api.getTeam).mockResolvedValue({ ...team, members: [...team.members] });
 		f.hints.get("qorpera_profile_access_state")!();
-		for (let at = 0; at < 3; at++) await draw();
+		await vi.advanceTimersByTimeAsync(65_000);
 		expect(f.root.querySelector(".letters-page")).toBe(page);
 		expect(words.isConnected).toBe(true);
+		const reads = () => vi.mocked(f.cloud.rpc).mock.calls.filter(([name]) => name === "qorpera_read_letters").length;
 		history.replaceState(null, "", `/#/c/${profileA.profileId}`);
 		window.dispatchEvent(new HashChangeEvent("hashchange"));
 		await draw();
-		expect(f.root.querySelector(".letters-page")).toBeNull();
+		const last = reads();
+		await vi.advanceTimersByTimeAsync(95_000);
+		expect([f.root.querySelector(".letters-page"), reads()]).toEqual([null, last]);
 	});
 
 	it("waits for membership before the company's page, which opens no conversation by itself", async () => {
