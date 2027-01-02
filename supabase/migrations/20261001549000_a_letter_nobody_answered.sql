@@ -17,17 +17,16 @@ returns boolean language sql stable security definer set search_path = '' as $$
 $$;
 
 -- WHY: a person who writes from a group address has the headers of a list on every letter, like a newsletter. Kept with the letter, because the headers themselves are cleared after seven days.
-alter table public.qorpera_mail_received add column through_list boolean not null default false;
-comment on column public.qorpera_mail_received.through_list is '20261001549000: the letter is called automated for the headers of a mailing list alone, and not because something answered or sent by itself.';
+alter table public.qorpera_mail_received add column through_list boolean;
+comment on column public.qorpera_mail_received.through_list is '20261001549000: the letter is called automated for the headers of a mailing list alone, and not because something answered or sent by itself. Empty is a letter from before that.';
 create function public.qorpera_mail_through_a_list(p_message jsonb)
 returns boolean language sql immutable security definer set search_path = '' as $$
 	select coalesce(p_message -> 'automated' = 'true'::jsonb and coalesce(lower(btrim(split_part(p_message ->> 'autoSubmitted', ';', 1))), 'no') = 'no' and coalesce(lower(btrim(p_message ->> 'precedence')), 'list') = 'list'
 		and coalesce(p_message ->> 'listId', p_message ->> 'precedence') is not null, false)
 $$;
-update public.qorpera_mail_received as letter set through_list = true from (select known.delivery_id from public.qorpera_mail_received as known join public.qorpera_event_deliveries as delivery on delivery.id = known.delivery_id and delivery.body is not null
-	where known.automated and known.received_at > now() - interval '8 days' order by known.received_at desc limit 5000) as stored
-join public.qorpera_event_deliveries as kept on kept.id = stored.delivery_id
-where letter.delivery_id = stored.delivery_id and public.qorpera_mail_through_a_list(public.qorpera_mail_json_object(convert_from(kept.body, 'UTF8')));
+update public.qorpera_mail_received as letter set through_list = true from (select delivery.id, delivery.body from public.qorpera_event_deliveries as delivery
+	where delivery.body is not null and delivery.event_type = 'mail.received' and delivery.received_at > now() - interval '8 days' order by delivery.received_at desc limit 5000) as stored
+where letter.delivery_id = stored.id and letter.automated and public.qorpera_mail_through_a_list(public.qorpera_mail_json_object(convert_from(stored.body, 'UTF8')));
 do $do$
 declare v_i integer; v_count integer; v_call constant text := 'public.qorpera_mail_received_note(uuid,public.qorpera_company_mailboxes,timestamptz,jsonb,text,text,text)'; v_definition text := pg_catalog.pg_get_functiondef(v_call::regprocedure);
 	v_patches constant text[][] := array[
@@ -53,7 +52,7 @@ returns table (mail_thread text, delivery_id uuid, who text, subject text, lette
 	cross join lateral (select max(mail.created_at) as at from public.qorpera_company_mail_outbox as mail where mail.thread = thread.id and mail.status not in ('failed', 'cancelled')) as answer
 	cross join lateral (select count(*)::integer as letters, min(letter.received_at) as since, (array_agg(letter order by letter.received_at desc, letter.delivery_id))[1] as newest
 		from public.qorpera_mail_received as letter where letter.thread_id = thread.id and letter.profile_id = p_profile_id and (answer.at is null or letter.received_at > answer.at)
-			and (not letter.automated and letter.unsubscribe is null or answer.at is not null and (not letter.automated or letter.through_list)) and letter.account is null and letter.from_address is not null
+			and (not letter.automated and letter.unsubscribe is null or answer.at is not null and (not letter.automated or letter.through_list is true)) and letter.account is null and letter.from_address is not null
 			and not public.qorpera_mail_sender_is_blocked(letter.profile_id, letter.environment_id, letter.from_address) and not public.qorpera_mail_sender_is_inside(p_profile_id, letter.from_address)) as open
 	where environment.profile_id = p_profile_id and open.since <= p_at - interval '4 hours'
 		and not exists (select 1 from public.qorpera_google_mailboxes as google where google.mailbox_id = mailbox.id and google.removed_at is null)
