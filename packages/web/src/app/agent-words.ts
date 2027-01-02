@@ -64,7 +64,11 @@ export function letterSays(letter: ThreadLetterSign, name: string, me: string | 
 		case "corrected":
 			return about(t("{name} changed the letter to {to} and sent it", { name, to }));
 		case "again":
-			return about(t("{name} sends the letter to {to} once more", { name, to }));
+			return about(
+				name === t("You")
+					? t("You are sending the letter to {to} once more", { to })
+					: t("{name} sends the letter to {to} once more", { name, to }),
+			);
 		case "left":
 			return about(t("{name} left the letter to {to} as it is", { name, to }));
 		case "unsure":
@@ -104,7 +108,13 @@ export function memberDid(name: string, says: string): Did | undefined {
 	const corrected = to(CORRECTED.exec(says));
 	if (corrected) return { says: t("{name} changed the letter to {to} and sent it", { name, to: corrected }) };
 	const again = to(AGAIN.exec(says));
-	if (again) return { says: t("{name} sends the letter to {to} once more", { name, to: again }) };
+	if (again)
+		return {
+			says:
+				name === t("You")
+					? t("You are sending the letter to {to} once more", { to: again })
+					: t("{name} sends the letter to {to} once more", { name, to: again }),
+		};
 	const left = to(LEFT.exec(says));
 	if (left) return { says: t("{name} left the letter to {to} as it is", { name, to: left }) };
 	const unsure = to(UNSURE.exec(says));

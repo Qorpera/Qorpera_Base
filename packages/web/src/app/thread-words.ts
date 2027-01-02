@@ -479,13 +479,20 @@ export function outcomesOf(
 	);
 }
 
+export interface Reader {
+	readonly id: string | null;
+	readonly named: (name: string) => boolean;
+}
+
+const NOBODY: Reader = { id: null, named: () => false };
+
 export function entryLook(
 	entry: ThreadEntry,
 	page: Pick<ThreadPage, "thread" | "handIns">,
 	answering: ReadonlySet<string>,
 	titled?: string,
 	factsOf?: (surfaceId: string) => ThingFacts,
-	me: string | null = null,
+	reader: Reader = NOBODY,
 ): EntryLook {
 	const { from, says } = entry;
 	const own = from.kind === "thread" && from.number === page.thread.number;
@@ -501,8 +508,15 @@ export function entryLook(
 				: { as: "bubble", who: from.name, says };
 	switch (entry.kind) {
 		case "said": {
+			const name = from.kind === "member" && reader.named(from.name) ? t("You") : from.name;
+			if (entry.letter === null)
+				return event(
+					from.kind === "platform"
+						? t("There is news of a letter")
+						: t("{name} answered about a letter", { name }),
+				);
 			if (entry.letter) {
-				const { says, saw } = letterSays(entry.letter, from.name, me, Date.now());
+				const { says, saw } = letterSays(entry.letter, name, reader.id, Date.now());
 				return { ...event(says), ...(saw ? { saw } : {}) };
 			}
 			if (entry.agreement) return event(agreementLine(entry.agreement.kind, entry.agreement.number, from.name));
@@ -513,7 +527,7 @@ export function entryLook(
 				return told ? event(told) : { as: "none" };
 			}
 			if (from.kind === "member") {
-				const deed = memberDid(from.name, says);
+				const deed = memberDid(name, says);
 				if (deed) return { ...event(deed.says), ...(deed.saw ? { saw: deed.saw } : {}) };
 			}
 			return spoken();

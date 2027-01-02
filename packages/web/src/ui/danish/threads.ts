@@ -470,4 +470,7 @@ export const THREADS: Readonly<Record<string, string>> = {
 	"{name} has a letter to {to} on its way: “{subject}”.": "{name} har et brev på vej til {to}: »{subject}«.",
 	"The letter to {to} still waits for a yes.": "Brevet til {to} venter stadig på et ja.",
 	"Somebody else here has written to them meanwhile.": "En anden her har skrevet til dem imens.",
+	"There is news of a letter": "Der er nyt om et brev",
+	"{name} answered about a letter": "{name} svarede om et brev",
+	"You are sending the letter to {to} once more": "Du sender brevet til {to} en gang til",
 };

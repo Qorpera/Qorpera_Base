@@ -3180,7 +3180,6 @@ describe("the list", () => {
 						entry(3, {
 							from: member,
 							says: 'Yes to your letter to kim@example.com, "Hello". It is on its way.',
-							letter: null,
 						}),
 					],
 					handIns: [],
@@ -3190,6 +3189,56 @@ describe("the list", () => {
 				"Anna said no to the letter to ole@example.com: “Your brakes”Too long.",
 				"The yes to the letter to ole@example.com was never used and no longer holds: “Your brakes”",
 				"Anna said yes to the letter to kim@example.com",
+			]);
+		});
+
+		it("never puts a sentence in somebody's mouth where the sign of a letter is one it does not know", async () => {
+			const member = { kind: "member", name: "Anna", number: null } as const;
+			const sentence = 'Yes to your letter to kim@example.com, "Hello". A sentence nobody here has seen.';
+			const raw = JSON.parse(
+				JSON.stringify(
+					page({
+						entries: [
+							entry(1, { from: member, says: sentence }),
+							entry(2, { from: PLATFORM, says: sentence }),
+							entry(3, { from: member, says: sentence }),
+						],
+						handIns: [],
+					}),
+				),
+			);
+			raw.entries[0].letter = { ...LETTER, kind: "a kind of tomorrow" };
+			raw.entries[1].letter = { ...LETTER, kind: "a kind of tomorrow" };
+			raw.entries[2].letter = null;
+			await opened(parseThreadPage(raw));
+			expect(all(".thread-event > span").map((item) => item.textContent)).toEqual([
+				"Anna answered about a letter",
+				"There is news of a letter",
+				"Anna said yes to the letter to kim@example.com",
+			]);
+			expect(text(".thread-log")).not.toContain("nobody here has seen");
+		});
+
+		it("says you to the one who reads it, by a sign as by a sentence", async () => {
+			const me = { kind: "member", name: "Ida", number: null } as const;
+			const said = page({
+				entries: [
+					entry(1, { from: me, letter: { ...LETTER, kind: "yes" } }),
+					entry(2, { from: me, letter: { ...LETTER, kind: "again" } }),
+					entry(3, {
+						from: me,
+						says: "I am sending my letter to kim@example.com once more. Do not send yours.",
+					}),
+				],
+				handIns: [],
+			});
+			const { controller, refresh } = await opened(said);
+			named(controller);
+			await refresh(said);
+			expect(all(".thread-event > span").map((item) => item.textContent)).toEqual([
+				"You said yes to the letter to ole@example.com: “Your brakes”",
+				"You are sending the letter to ole@example.com once more: “Your brakes”",
+				"You are sending the letter to kim@example.com once more",
 			]);
 		});
 

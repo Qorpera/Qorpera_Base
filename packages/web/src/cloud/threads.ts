@@ -219,6 +219,7 @@ export function parseThreadEntry(value: unknown): ThreadEntry {
 				answeredBy: maybe(question.answeredBy, (seq) => count(seq, "thread question")),
 			};
 		}),
+		// WHY: null is a sign this page cannot read, and a line without one has no letter at all. Only the second may still go by its sentence.
 		...(input.letter === undefined || input.letter === null ? {} : { letter: parseLetterSign(input.letter) }),
 		about: maybe(input.about ?? null, (item) => {
 			const about = cloudRecord(item, "thread entry");

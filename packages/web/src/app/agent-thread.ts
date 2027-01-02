@@ -202,7 +202,7 @@ export class AgentThread implements ThreadSource {
 			this.#room,
 			(surfaceId) => this.#facts(this.#surface(surfaceId)),
 			(handIn) => (this.#answered.has(handIn.handInId) ? undefined : this.#result(handIn)),
-			() => companyNames(company).me,
+			() => ({ id: companyNames(company).me, named: (name) => isOwnName(company, name) }),
 		);
 		this.talk = this.#talk.el;
 		this.#talk.landAt = threadItem(location.hash, threadId);
