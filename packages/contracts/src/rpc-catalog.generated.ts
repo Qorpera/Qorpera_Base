@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1059,
-	lastMigration: "20261001559000_what_could_go_live_by_itself.sql",
-	migrationsSha256: "9b8dcb2a5dd1655d410112ee2d33d14e3ba8d521ffc88b206351f43f738114d9",
-	rpcCount: 3755,
+	migrationCount: 1060,
+	lastMigration: "20261001577000_what_nobody_could_say_counts_as_heard.sql",
+	migrationsSha256: "1146aca326b282c64fbafbaf463b032480eba6201a3fa00ae5ee3384340d6ab0",
+	rpcCount: 3761,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1673,6 +1673,7 @@ export const RPC_CATALOG = {
 	qorpera_guard_wake_identity: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_hand_in_answered: { overloads: [{ r: ["p_change_id"], o: [] }], roles: [] },
 	qorpera_hand_over_mails: { overloads: [{ r: ["p_mail"], o: [] }], roles: [] },
+	qorpera_heard_outside_kinds: { overloads: [{ r: ["p_heard"], o: [] }], roles: [] },
 	qorpera_heartbeat_coding_session: { overloads: [{ r: ["p_worker_id","p_lease_token"], o: ["p_lease_seconds"] }], roles: ["service_role"] },
 	qorpera_heartbeat_runner: { overloads: [{ r: ["p_runner_id","p_current_token_sha256","p_next_token_sha256","p_renewal_id"], o: [] }], roles: ["anon","authenticated","service_role"] },
 	qorpera_hold_digital_post_letter: { overloads: [{ r: ["p_broker_authority_id","p_broker_capability_sha256","p_secret_id","p_secret_version","p_lease_id","p_memo_id","p_reason"], o: [] }], roles: [] },
@@ -2376,6 +2377,8 @@ export const RPC_CATALOG = {
 	qorpera_order_upkeep: { overloads: [{ r: [], o: ["p_now"] }], roles: [] },
 	qorpera_organization_path_kind: { overloads: [{ r: ["p_path"], o: [] }], roles: [] },
 	qorpera_os_relative: { overloads: [{ r: ["p_path"], o: [] }], roles: [] },
+	qorpera_others_at_work: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
+	qorpera_outside_words_in_folder: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_own_member_picture_objects: { overloads: [{ r: [], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_owned_claude_key: { overloads: [{ r: ["p_login_id"], o: [] }], roles: [] },
 	qorpera_parent_waits_for_sign_in: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
@@ -3568,6 +3571,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_rest: { overloads: [{ r: ["p_times"], o: [] }], roles: [] },
 	qorpera_thread_retry: { overloads: [{ r: ["p_times"], o: [] }], roles: [] },
 	qorpera_thread_round_ends: { overloads: [{ r: ["p_round_id","p_at"], o: [] }], roles: [] },
+	qorpera_thread_round_heard: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_thread_round_opens: { overloads: [{ r: ["p_thread_id"], o: [] }], roles: [] },
 	qorpera_thread_rounds_text: { overloads: [{ r: ["p_thread_id","p_newest"], o: [] }], roles: [] },
 	qorpera_thread_run: { overloads: [{ r: ["p_run_id"], o: [] }], roles: [] },
@@ -3594,6 +3598,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_tells: { overloads: [{ r: ["p_binding","p_key","p_number","p_says"], o: [] }], roles: ["service_role"] },
 	qorpera_thread_text: { overloads: [{ r: ["p_value","p_key","p_chars"], o: ["p_needed"] }], roles: [] },
 	qorpera_thread_time: { overloads: [{ r: ["p_at"], o: [] }], roles: [] },
+	qorpera_thread_told_by_an_agent: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_thread_turn: { overloads: [{ r: ["p_binding"], o: [] }], roles: ["service_role"] },
 	qorpera_thread_waits: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_thread_waits_for: { overloads: [{ r: ["p_thread_id"], o: [] }], roles: [] },
@@ -3622,6 +3627,7 @@ export const RPC_CATALOG = {
 	qorpera_threads_company_text: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_threads_databases_not_named: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_threads_heard_outside: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
+	qorpera_threads_heard_unknown: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_threads_held: { overloads: [{ r: ["p_profile_id","p_also"], o: [] }], roles: [] },
 	qorpera_threads_held_strangers: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_threads_insider: { overloads: [{ r: ["p_profile_id","p_address"], o: [] }], roles: [] },
