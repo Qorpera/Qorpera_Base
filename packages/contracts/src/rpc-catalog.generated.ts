@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1041,
-	lastMigration: "20261001523500_company_as_sessions.sql",
-	migrationsSha256: "f4d0f91ce196cbeaaf3b8a09b54e2e9b8fd674a40164f56657788ccdd9c94e66",
-	rpcCount: 3538,
+	migrationCount: 1042,
+	lastMigration: "20261001556000_what_is_live_cannot_be_opened_from_here.sql",
+	migrationsSha256: "801d14d0f14174d9832b071a43837678d26222b518c11f4589c9e97238c00b47",
+	rpcCount: 3539,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1810,6 +1810,7 @@ export const RPC_CATALOG = {
 	qorpera_list_surfaces: { overloads: [{ r: ["p_company_id"], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_list_wake_occurrences: { overloads: [{ r: ["p_environment_id"], o: ["p_limit"] }], roles: ["anon","authenticated","service_role"] },
 	qorpera_listener_source: { overloads: [{ r: ["p_source_kind"], o: [] }], roles: [] },
+	qorpera_live_addresses: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_live_hint_access_topics: { overloads: [{ r: ["p_profile_id","p_user_id"], o: [] }], roles: [] },
 	qorpera_live_hint_internal: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_live_hint_member: { overloads: [{ r: ["p_topic"], o: [] }], roles: ["authenticated"] },
