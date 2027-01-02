@@ -152,6 +152,55 @@ describe("what a round has heard", () => {
 		},
 	);
 
+	it.each([
+		["nothing", true, [], ["web"]],
+		["something else", true, ["x"], ["web"]],
+		["nothing, in a quiet round", false, [], []],
+		["something else, in a quiet round", false, ["x"], []],
+	])("takes what was heard from itself alone when the agent leaves %s", async (_what, searches, heard, kinds) => {
+		const own = JSON.stringify({ heard, left: "Done." });
+		const f = await threadTurnFixture({
+			turn: QUIET,
+			claude: [
+				async (claude) => {
+					if (searches) await claude.step("WebSearch", { query: "bike prices" }, async () => "Cheap");
+					expect(await claude.uses("my_goal", { movedWhen: "Somebody books.", heard })).not.toContain(
+						"Written down",
+					);
+					expect(await claude.uses("my_goal", { movedWhen: own })).toContain("Written down");
+					await claude.step(
+						"Write",
+						{ file_path: "/company/leaves.json", content: own, heard },
+						async () => "Written",
+					);
+					claude.says(own);
+					return own;
+				},
+			],
+		});
+		expect((await f.run()).error).toBeUndefined();
+		const leaves = f.database.given.qorpera_thread_leaves as { p_leaves: Record<string, unknown> }[];
+		expect(leaves).toHaveLength(1);
+		expect(leaves[0]?.p_leaves).toMatchObject({ heard: kinds, left: own, sign: own });
+	});
+
+	it("leaves nothing at all, in nobody's words, when the round ends by a fault", async () => {
+		const f = await threadTurnFixture({
+			turn: QUIET,
+			claude: [
+				async (claude) => {
+					await claude.step("WebSearch", { query: "bike prices" }, async () => "Cheap");
+					claude.says('{"heard":[]}');
+					claude.dies();
+					return "";
+				},
+			],
+		});
+		expect((await f.run()).error).toBeDefined();
+		expect(f.database.given.qorpera_thread_heard).toMatchObject([{ p_what: "web" }]);
+		expect(f.database.given.qorpera_thread_leaves).toBeUndefined();
+	});
+
 	it("says letters where the turn gives their words, and nothing in a round that heard nothing", async () => {
 		const letters = threadExample.qorpera_thread_turn.answer.letters;
 		const read = await threadTurnFixture({ turn: { letters } });
