@@ -1154,6 +1154,13 @@ export class SurfaceSitePanel {
 						this.#reviewOpen ? t("Close review") : t("Review included changes"),
 					)
 				: null;
+		if (buildsOn)
+			return h(
+				"div",
+				{ class: "surface-site-publish-idle" },
+				review,
+				h("span", { class: "surface-site-note", role: "status" }, buildsOn),
+			);
 		if (issue === "failed") {
 			const primary = store.workspace(surface.id)?.previewState.primary;
 			const leftOut = leftOutLine(primary?.kept?.leftOut);
@@ -1178,7 +1185,7 @@ export class SurfaceSitePanel {
 					{ class: "surface-site-note", role: "status" },
 					leftOut
 						? `${leftOut} ${t("Switch off what is left out to publish the rest.")}`
-						: buildsOn || t("Preview unavailable. Try again."),
+						: t("Preview unavailable. Try again."),
 				),
 			);
 		}
@@ -1238,7 +1245,7 @@ export class SurfaceSitePanel {
 					: issue === "changed"
 						? t("The repository has changed since these edits were prepared. Check the included changes.")
 						: issue === "conflicted"
-							? buildsOn || t("These changes clash. Switch off a change or ask for a fix.")
+							? t("These changes clash. Switch off a change or ask for a fix.")
 							: !previewReady
 								? t("Check the preview before publishing.")
 								: armed
@@ -1308,24 +1315,12 @@ export class SurfaceSitePanel {
 	}
 
 	#buildsOn(surface: SurfaceSummary): string {
-		const store = this.#host.store;
-		const sessions = store.workspace(surface.id)?.activeSessions ?? [];
-		const on = new Set(store.layerSelection(surface.id).map(({ id }) => id));
-		const bases = new Set(
-			sessions
-				.filter(({ id }) => on.has(id))
-				.flatMap(({ changes }) =>
-					changes.flatMap((change) => [...change.dependsOnChangeIds, ...(change.previewBaseChangeIds ?? [])]),
-				),
-		);
-		const missing = sessions.filter(
-			(session) =>
-				!on.has(session.id) && session.changes.some((change) => change.status === "staged" && bases.has(change.id)),
-		);
+		const missing = this.#host.store.switchedOffBases(surface.id);
 		if (!missing.length) return "";
-		const titles = missing.map((session) => `“${session.title || session.prompt}”`);
 		return t("It builds on another change. Switch on {titles} too.", {
-			titles: new Intl.ListFormat(presentationLocale(), { type: "conjunction" }).format(titles),
+			titles: new Intl.ListFormat(presentationLocale(), { type: "conjunction" }).format(
+				missing.map((session) => `“${session.title || session.prompt}”`),
+			),
 		});
 	}
 
