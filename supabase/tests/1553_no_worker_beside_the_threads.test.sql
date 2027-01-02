@@ -35,6 +35,7 @@ do $$
 declare v_talk jsonb;
 begin
 	perform pg_temp.nw_interface('planner', 'tools/mono', 'apps/planner');
+	perform pg_temp.nw_interface('base', 'qorpera/qorpera_base');
 	perform pg_temp.nw_threads(false);
 	v_talk := pg_temp.cwf_post(pg_temp.cwf_alice(), 'Build it');
 	perform pg_temp.nw_is('1: without threads, an Interface''s repository is changed as it was', pg_temp.nw_sent(v_talk, 'off-on-shop', pg_temp.nw_coding('surfaces', 'shop')),
@@ -45,7 +46,7 @@ begin
 	perform pg_temp.nw_is('2: with threads, the thread is told', pg_temp.nw_sent(v_talk, 'on-on-shop', pg_temp.nw_coding('surfaces', 'shop')), pg_temp.nw_words());
 	perform pg_temp.nw_is('2: also where the app is a part of it', pg_temp.nw_sent(v_talk, 'on-on-mono', pg_temp.nw_coding('tools', 'mono')), pg_temp.nw_words());
 	perform pg_temp.nw_is('2: a repository that no thread can hand in is as it was', pg_temp.nw_sent(v_talk, 'on-on-scripts', pg_temp.nw_coding('tools', 'scripts')), 'saved');
-	perform pg_temp.nw_is('2: so is one on GitHub', pg_temp.nw_sent(v_talk, 'on-on-github', pg_temp.cwf_brief(extensions.gen_random_uuid(), 'coding', 'claude-code')), 'saved');
+	perform pg_temp.nw_is('2: so is one on GitHub, whatever an app''s own is called', pg_temp.nw_sent(v_talk, 'on-on-github', pg_temp.cwf_brief(extensions.gen_random_uuid(), 'coding', 'claude-code')), 'saved');
 	perform pg_temp.nw_is('2: so is research', pg_temp.nw_sent(v_talk, 'on-research', pg_temp.cwf_brief(extensions.gen_random_uuid())), 'saved');
 	perform pg_temp.nw_is('2: and a helper on the agent''s machine', pg_temp.nw_sent(v_talk, 'on-helper', pg_temp.cwf_brief(extensions.gen_random_uuid(), 'in-house', 'claude-code')), 'saved');
 end $$;
