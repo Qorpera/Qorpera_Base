@@ -192,6 +192,57 @@ declare v jsonb := pg_temp.tl_race('run', format('public.qorpera_thread_agrees(%
 begin
 	perform pg_temp.base_assert(v -> 'waited' = 'true' and v #> '{first,version}' = '2' and v ->> 'error' like '%has changed since it was shown%' and (select taken_by is null from public.qorpera_agreements where number = 2), '6: nobody takes the time it had while the agent moves it: ' || v::text);
 end $$;
+create temporary table tl_mails_were as select pg_get_functiondef('public.qorpera_agreement_mails_on()'::regprocedure) as were;
+create or replace function public.qorpera_agreement_mails_on() returns boolean language sql stable security definer set search_path = '' as 'select true';
+insert into pg_temp.tl_rows select 'public.qorpera_mail_settings', to_jsonb(kept) from public.qorpera_mail_settings as kept where not exists (select 1 from pg_temp.tl_rows where table_name = 'public.qorpera_mail_settings');
+do $$
+declare v_hook uuid := extensions.gen_random_uuid(); v_box uuid := extensions.gen_random_uuid(); v_environment constant uuid := (select environment_id from public.qorpera_company_cofounders where profile_id = pg_temp.clp_company()); v_at constant timestamptz := clock_timestamp();
+begin
+	perform set_config('session_replication_role', 'replica', true);
+	update public.qorpera_mail_settings set domain = 'mail.example.test', enabled = true, sending = true;
+	insert into public.qorpera_event_hooks select (jsonb_populate_record(null::public.qorpera_event_hooks, jsonb_build_object('id', v_hook, 'profile_id', pg_temp.clp_company(), 'environment_id', v_environment,
+		'name', 'hello', 'purpose', 'mail', 'proof', 'mail', 'address', repeat('h', 43), 'status', 'active', 'max_body_bytes', 262144, 'per_minute', 60, 'created_by_user_id', pg_temp.cis_dana(), 'created_at', v_at, 'updated_at', v_at))).*;
+	insert into public.qorpera_company_mailboxes(id, hook_id, profile_id, environment_id, local_part, created_by_user_id) values (v_box, v_hook, pg_temp.clp_company(), v_environment, 'hello', pg_temp.cis_dana());
+	insert into public.qorpera_mail_received select (jsonb_populate_record(null::public.qorpera_mail_received, jsonb_build_object('delivery_id', extensions.gen_random_uuid(), 'thread_id', repeat('a', 43), 'profile_id', pg_temp.clp_company(),
+		'environment_id', v_environment, 'mailbox_id', v_box, 'received_at', v_at, 'from_address', 'known@example.com', 'subject', 'A question', 'delivered_to', '{}', 'recipients_to', '[]'::jsonb, 'recipients_cc', '[]'::jsonb,
+		'authentication', '{}'::jsonb, 'automated', false, 'attachments', '[]'::jsonb, 'sender_unchecked', false))).*;
+end $$;
+create function pg_temp.tl_letter(p_to text) returns jsonb language sql as $$ select jsonb_build_object('from', 'hello', 'to', jsonb_build_array(p_to), 'subject', 'A time', 'text', 'Hello.') $$;
+select dblink_exec('tl_other', format('set request.jwt.claims = %L', jsonb_build_object('role', 'authenticated', 'sub', pg_temp.cis_dana())::text));
+create function pg_temp.tl_asked(p_call text, p_to text) returns uuid language plpgsql as $$
+declare v jsonb;
+begin
+	select answer::jsonb into v from dblink('tl_run', format('select public.qorpera_record_action_review(%L, %L)::text', pg_temp.tl('run 3'), jsonb_build_object('callId', p_call, 'tool', 'send_mail', 'effect', 'external', 'argumentSha256', encode(extensions.digest(p_call, 'sha256'), 'hex'),
+		'action', jsonb_build_object('title', 'Send an email', 'arguments', pg_temp.tl_letter(p_to)::text), 'decision', 'allow', 'ruleIds', '[]'::jsonb, 'builtIn', 'none', 'reason', 'It is asked for.', 'proposedRule', null, 'reviewerModel', 'm'))) as call(answer text);
+	perform pg_temp.base_assert(v ->> 'card' = 'true', 'it waits on a card: ' || v::text);
+	return (v ->> 'reviewId')::uuid;
+end $$;
+do $$
+declare v_review uuid := pg_temp.tl_asked('m1', 'one@example.com'); v jsonb;
+begin
+	v := pg_temp.tl_race('member', format('public.qorpera_answer_action_review(%L, %L, ''allow_once'', null, null, null)', v_review, extensions.gen_random_uuid()), 'other', format('public.qorpera_answer_action_review(%L, %L, ''allow_once'', null, null, null)', v_review, extensions.gen_random_uuid()));
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v #>> '{first,answer}' = 'allow_once' and v ->> 'error' like '%already answered%' and (select count(*) = 1 from public.qorpera_company_mail_outbox where 'one@example.com' = any (recipients_to)),
+		'7: two press yes at the same moment, and one letter goes: ' || v::text);
+end $$;
+do $$
+declare v_yes uuid := pg_temp.tl_asked('m2', 'two@example.com'); v_changed uuid := pg_temp.tl_asked('m3', 'three@example.com'); v jsonb;
+begin
+	v := pg_temp.tl_race('member', format('public.qorpera_answer_action_review(%L, %L, ''allow_once'', null, null, null)', v_yes, extensions.gen_random_uuid()), 'other', format('public.qorpera_send_letter_corrected(%L, %L, ''A time'', ''We come on Thursday.'')', v_changed, extensions.gen_random_uuid()));
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v -> 'error' = 'null' and v #>> '{second,mailId}' is not null and (select count(*) = 2 from public.qorpera_company_mail_outbox where recipients_to && array['two@example.com', 'three@example.com']),
+		'7: a yes and a correction at the same moment wait for each other and do not block: ' || v::text);
+end $$;
+select dblink_exec('tl_' || name, 'reset role'), dblink_exec('tl_' || name, 'set role service_role'), dblink_exec('tl_' || name, 'set request.jwt.claims = ''{"role":"service_role"}''') from unnest(array['run', 'again']) as name;
+do $$
+declare v jsonb; v_call constant text := 'public.qorpera_send_agent_mail(%L, %L, %L)';
+begin
+	v := pg_temp.tl_race('run', format(v_call, pg_temp.tl('run 2'), 'k1', pg_temp.tl_letter('known@example.com')), 'again', format(v_call, pg_temp.tl('run 3'), 'k2', pg_temp.tl_letter('known@example.com')));
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v -> 'error' = 'null' and v #>> '{first,schema}' = 'qorpera.agent-mail/v1' and v #>> '{second,schema}' = 'qorpera.agent-mail-held/v1' and (select count(*) = 1 from public.qorpera_company_mail_outbox where 'known@example.com' = any (recipients_to)),
+		'8: of two threads that write to the same person at the same moment the second is told: ' || v::text);
+end $$;
+do $$
+begin
+	execute (select were from pg_temp.tl_mails_were);
+end $$;
 do $$
 declare v_table text; v_columns text; v_expected bigint; v_count bigint; v_wrong text[] := '{}'; v_first xid := current_setting('qorpera_test.tl_first_xid')::xid;
 begin

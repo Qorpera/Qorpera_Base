@@ -1137,6 +1137,26 @@ export class SurfaceSitePanel {
 			const leftOut = leftOutLine(primary?.kept?.leftOut);
 			const combinable =
 				leftOut && primary && store.reconciliationFor(surface.id, primary.toggledChangeIds)?.status === "failed";
+			const byThread =
+				combinable &&
+				store
+					.workspace(surface.id)
+					?.activeSessions.some(
+						(session) =>
+							session.originKind === "thread" &&
+							session.changes.some((change) => primary.toggledChangeIds.includes(change.id)),
+					);
+			if (byThread)
+				return h(
+					"div",
+					{ class: "surface-site-publish-idle" },
+					review,
+					h(
+						"span",
+						{ class: "surface-site-note", role: "status" },
+						`${leftOut} ${t("The thread is mending it.")}`,
+					),
+				);
 			return h(
 				"div",
 				{ class: "surface-site-publish-idle" },

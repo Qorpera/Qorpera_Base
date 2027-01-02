@@ -1,8 +1,7 @@
 import type { CompanySite, SiteMemberPass } from "../../cloud/sites.ts";
 import { h } from "../../ui/dom.ts";
+import { fitPage } from "./fit-page.ts";
 import type * as SiteViewModule from "./site-view.ts";
-
-const PAGE_WIDTH = 1280;
 
 export interface SitePictureHost {
 	site(): CompanySite | undefined;
@@ -33,15 +32,7 @@ export function sitePicture(host: SitePictureHost, slug: string, signal: AbortSi
 		);
 		page.append(view.el);
 	};
-	const size = new ResizeObserver(() => {
-		const width = el.clientWidth;
-		if (!width) return;
-		const shrink = width / PAGE_WIDTH;
-		page.style.setProperty("--shrink", String(shrink));
-		page.style.width = `${PAGE_WIDTH}px`;
-		page.style.height = `${Math.ceil(el.clientHeight / shrink)}px`;
-	});
-	size.observe(el);
+	fitPage(el, page, signal);
 	const near = new IntersectionObserver(
 		(entries) => {
 			if (!entries.some((entry) => entry.isIntersecting)) return;
@@ -54,7 +45,6 @@ export function sitePicture(host: SitePictureHost, slug: string, signal: AbortSi
 	signal.addEventListener(
 		"abort",
 		() => {
-			size.disconnect();
 			near.disconnect();
 			host.shown(false);
 		},

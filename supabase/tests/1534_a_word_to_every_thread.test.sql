@@ -41,7 +41,7 @@ begin
 
 	update public.qorpera_threads set rests_until = null;
 	v_turn := pg_temp.tr_calls(pg_temp.tr_starts(2), 'qorpera_thread_turn');
-	perform pg_temp.base_assert(v_turn -> 'standing' = jsonb_build_array(v_word - array['heard', 'of', 'takenBack', 'mayTakeBack']) and v_turn #>> '{words,0,says}' = 'We do not repair children''s bikes any more.', '2: the others have it with their next round: ' || (v_turn -> 'standing')::text);
+	perform pg_temp.base_assert(v_turn -> 'standing' = jsonb_build_array(v_word - array['heard', 'of', 'threads', 'takenBack', 'mayTakeBack']) and v_turn #>> '{words,0,says}' = 'We do not repair children''s bikes any more.', '2: the others have it with their next round: ' || (v_turn -> 'standing')::text);
 
 	perform public.qorpera_thread_begins(pg_temp.clp_company(), pg_temp.cis_dana(), 'Dana', 'People come back a second time.', 'Coming back', null);
 	perform pg_temp.base_assert(pg_temp.aw_heard(pg_temp.aw_reads() #> '{words,0}') = '1 of 5', '2: a thread started later has not heard it before its first round: ' || pg_temp.aw_heard(pg_temp.aw_reads() #> '{words,0}'));

@@ -316,6 +316,7 @@ describe("mentions in a group chat", () => {
 			auth,
 			invitations: 0,
 			openSettings: () => {},
+			openPlans: () => undefined,
 			openFeedback: () => {},
 			openFriends: () => {},
 		});

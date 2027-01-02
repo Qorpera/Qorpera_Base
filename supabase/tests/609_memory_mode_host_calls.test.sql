@@ -27,7 +27,7 @@ declare
 	v_gated_below text[] := array['qorpera_memory_view_of', 'qorpera_memory_run_log_paths', 'qorpera_memory_run_tree_problem'];
 	v_nothing text[] := array['qorpera_memory_compaction_record', 'qorpera_memory_run_resume', 'qorpera_memory_run_resume_receipts',
 		'qorpera_memory_run_resume_record', 'qorpera_memory_step_hashes', 'qorpera_memory_step_narrow',
-		'qorpera_begin_action_review', 'qorpera_record_action_review', 'qorpera_send_agent_mail'];
+		'qorpera_begin_action_review', 'qorpera_record_action_review'];
 	v_exception text[] := array['qorpera_folder_worker_commit', 'qorpera_folder_worker_parent_run'];
 	v_name text; i integer;
 begin
@@ -54,8 +54,13 @@ begin
 			raise exception '% no longer calls %', v_through[i][1], v_through[i][2]; end if;
 	end loop;
 
+	-- The agent's email reads it one function further in (20261001540000).
+	if strpos((select prosrc from pg_proc where pronamespace = 'public'::regnamespace and proname = 'qorpera_send_agent_mail'), 'qorpera_queue_agent_mail(') = 0
+		or strpos((select prosrc from pg_proc where pronamespace = 'public'::regnamespace and proname = 'qorpera_queue_agent_mail'), 'qorpera_memory_run_resume_of(') = 0 then
+		raise exception 'The agent''s email no longer reads whether its resume is recorded'; end if;
+
 	-- (b) and (c) carry no gate: a call that gains one moves to (a).
-	foreach v_name in array v_nothing || v_exception || array['qorpera_folder_worker_parent'] loop
+	foreach v_name in array v_nothing || v_exception || array['qorpera_folder_worker_parent', 'qorpera_queue_agent_mail'] loop
 		if (select bool_or(strpos(prosrc, '20260930508000') > 0) from pg_proc
 			where pronamespace = 'public'::regnamespace and proname = v_name) then
 			raise exception '% now carries the gate: move it to (a)', v_name; end if;

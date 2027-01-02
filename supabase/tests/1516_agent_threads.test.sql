@@ -1021,7 +1021,7 @@ begin
 	insert into auth.users(id, email) values (v_reader, 'reader3@example.test');
 	insert into public.qorpera_profile_members(profile_id, user_id, email, display_name, role) values (pg_temp.clp_company(), v_reader, 'reader3@example.test', 'Rita', 'viewer');
 	v := pg_temp.cis_member(pg_temp.cis_dana(), format('select public.qorpera_read_thread(%L)', v_hand_in.thread_id));
-	perform pg_temp.base_assert(v #> '{handIns,0,holds}' = jsonb_build_array(jsonb_build_object('headSha', repeat('2', 40), 'title', 'Work 2'), jsonb_build_object('headSha', repeat('3', 40), 'title', 'Work 3'), jsonb_build_object('headSha', repeat('4', 40), 'title', 'Work 4')),
+	perform pg_temp.base_assert((select jsonb_agg(jsonb_build_object('headSha', piece.value -> 'headSha', 'title', piece.value -> 'title') order by piece.place) from jsonb_array_elements(v #> '{handIns,0,holds}') with ordinality as piece(value, place)) = jsonb_build_array(jsonb_build_object('headSha', repeat('2', 40), 'title', 'Work 2'), jsonb_build_object('headSha', repeat('3', 40), 'title', 'Work 3'), jsonb_build_object('headSha', repeat('4', 40), 'title', 'Work 4')),
 		'39: the page lists what a hand-in holds: ' || (v #> '{handIns,0,holds}')::text);
 	perform pg_temp.base_assert(pg_temp.cis_error(format('select pg_temp.cis_member(%L, %L)', v_reader, format('select public.qorpera_refuse_hand_in(%L, %L)', v_hand_in.id, pg_temp.tr_shown(v_hand_in)))) like '42501%'
 		and pg_temp.cis_error(format('select pg_temp.cis_member(%L, %L)', pg_temp.cis_dana(), format('select public.qorpera_refuse_hand_in(%L, %L, %L)', v_hand_in.id, pg_temp.tr_shown(v_hand_in), array[repeat('2', 40), repeat('3', 40), repeat('4', 40)]))) like '22023%'

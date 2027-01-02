@@ -206,6 +206,9 @@ const summary: ThreadSummary = {
 	state: "at_work",
 	now: "working",
 	nowWhy: null,
+	whyCode: null,
+	whyOwn: null,
+	waits: [],
 	doing: "Trying the booking page on a phone",
 	round: 4,
 	carries: "piece",
@@ -225,7 +228,14 @@ const siteOnPage: ThreadHandIn = {
 	title: "Book a time from the front page",
 	summary: "The front page has a button that opens the booking.",
 	says: "One gets from the front page to a booked time.",
-	holds: [{ headSha: "b".repeat(40), title: "Book a time" }],
+	holds: [
+		{
+			headSha: "b".repeat(40),
+			title: "Book a time from the front page",
+			saw: "I booked Wednesday at ten.",
+			at: "2027-01-04T09:40:00.000Z",
+		},
+	],
 	wishes: [
 		{
 			wish: 9,
@@ -254,6 +264,9 @@ const siteOnPage: ThreadHandIn = {
 	],
 	tried: { worked: true, saw: "I booked Wednesday at ten." },
 	mayDecide: true,
+	takeBack: null,
+	takesBack: null,
+	answered: null,
 	askedAt: at(8),
 	changedAt: at(30),
 };
@@ -315,6 +328,7 @@ const standingWord: StandingWord = {
 	of: 8,
 	takenBack: null,
 	mayTakeBack: true,
+	threads: [{ threadId: "7a000000-0000-4000-8000-000000000001", name: "Booking", heard: true }],
 };
 
 export const threadExample = {
@@ -395,6 +409,32 @@ export const threadExample = {
 			},
 		},
 		answer: { recorded: true },
+	},
+	qorpera_thread_letter_asks: {
+		args: {
+			p_binding: binding,
+			p_request: {
+				from: "hello",
+				to: ["ann@example.com"],
+				subject: "A time for your bike",
+				text: "Does Wednesday at ten suit you?",
+			},
+		},
+		answer: {
+			schema: "qorpera.thread-letter/v1",
+			held: true,
+			says: 'Booking wrote to ann@example.com, 2 Jan 10:05 UTC: "Your flat tyre". Nothing of yours was sent. Read that first. If your letter is still needed, send it again and say in knowsOf what you know of theirs and why yours is needed.',
+			others: [
+				{
+					by: "Booking",
+					at: "2027-01-02T10:05:00.000Z",
+					to: "ann@example.com",
+					subject: "Your flat tyre",
+					says: "We come on Wednesday.",
+					state: "sent",
+				},
+			],
+		},
 	},
 	qorpera_thread_leaves: {
 		args: {

@@ -2888,7 +2888,7 @@ Members of the company only, signed in; everyone else gets the same refusal as f
   from before the company began. Work that overlaps counts once, and a run's silence is no work, also after somebody stopped it. `live[]` also says what
   was `opened` to everybody without a new version, what went to the company's `ownHost`, and how many changes went live without a member's yes
   (`withoutYes`): those that landed by themselves. A change that nobody tried waits for a member also where an Interface applies work directly: it stands in
-  `needs[]` and in `made[].waiting`, and the yes it gets is a yes. `strangerCan[]` leaves out what was tried in another version than the one that went live, and what was undone since. `undone[]` is each step back
+  `needs[]` and in `made[].waiting`, and the yes it gets is a yes. `strangerCan[]` leaves out what was tried in another version than the one that went live, and what was undone since. A change that was taken back stands in `undone[]` too, and a step back and forward that no publish came between stands nowhere. `undone[]` is each step back
   (`back`) or forward in the history of a thing that somebody outside can open, with `what` and `byUserId`, once the page outside has it; the version such a step publishes is not in `live[]`. With `ownHost`
   it was sent to a host of its own, and nobody here knows when that host shows it. `serviceActs` counts
   acts in other services that were allowed, `browserRuns` the runs that acted on websites. What another member's private talk did counts in `privateActs`
@@ -3186,6 +3186,80 @@ machine.
 > **Scope reset, 2026-10-17.** The preview route (development server previews, step 5i) is deferred and outside
 > this rebuild ([the scope amendment](../QORPERA-REBUILD-SCOPE-AMENDMENT-2026-10-17.md), §3). Repositories and
 > coding executors stay.
+
+### One session as a page (20261001523600_session_page)
+
+`qorpera_read_session_page(p_session_id uuid) → jsonb` `{schema:"qorpera.session-page/v1", at, sessionId, surfaceId, surfaceSlug, surfaceTitle, startedAt,
+askedBy, work, seen, ownHost, goesLive, made[], sentence, tried}`, for every member of its company; `P0002` for anybody else. The conversation itself comes from
+the workspace, as before.
+
+- Asked for a stranger's session it answers with the one that is tried: compare `sessionId`.
+- `work` is the line of `working` or `waiting` with `alive`, or null when nobody is at it. `askedBy` is null for what the company started itself.
+- `goesLive` is `by_itself`, `after_yes`, `after_publish` (always so on a host of the company's own), or null for a thing that is no page. It does not say whether the page has an
+  address yet. `made[].liveAt` says when it was published; only with `seen` can
+  somebody outside open it.
+- `sentence` is what the session set out to show: `ended` is `proven`, `false`, `owner` or null, and `current` is false when it was shown with another version.
+  Found false is an answer, never a failure. `tried` is the last stranger's try, `current` in the same sense.
+
+`qorpera_answer_shown_work(p_session_id uuid, p_shown jsonb, p_yes boolean, p_why text default null) → the session` is a yes or a no to exactly what a card showed. `p_shown` is `{changeId: headSha|null}` with
+every open change of the session. Anything more, less or newer there is refused with `55000` and `details: "changed"`, and nothing is approved or discarded: read again, and show it again.
+It works where a yes publishes by itself too, which a reviewed `approve_all` refuses.
+
+`qorpera_take_back_change(p_change_id uuid) → {state, byUserId, at}` (`20261001525000_take_back_a_live_change`) takes exactly one live change out of the code and off the page outside. Later
+work stays. Asked again, or by two at once, it is one undoing. `takeBack` on `made[]` here and on `handIns[]` of a thread says how far it is: `asked`, `publishing`, `not_published` (out of the
+code, and the page outside still has it: call again to publish), `done`, `built_on` (newer work is built on it, and nothing was changed) or `failed` (nothing was changed). The change is `reverted`,
+and the hand-in `undone`, only once the page outside has been published without it. Refused with `55000` and `details`: `not_live`, `own_host` (every publishing there is looked through first),
+`not_by_itself`, `went_together` (it landed in one piece with other changes) or `others_wait` (something else is approved and not live yet, and would go live with it).
+
+Before the press: `takesBack` on a live hand-in (`qorpera_read_thread`) and on `made[]` of a session's page is `{answer, why, with, seconds, clean, saved}`, whether one press would take this change back at once, now. `yes` rests on a number:
+`seconds` is the longest of the last five publishings of the past day, each from the moment it was asked for and with its build, and it is below 60. On a website that is built first, a `yes` also needs that nothing has landed since.
+On a plain website it needs only that nothing later touched the same files: a missing file does not stop the publishing there, so the page outside is without the change, but something later may miss it. `clean` is stricter, for a rule that decides without a person: `yes`, and nothing at all has landed since, and never on a website with a server of its own: what a change has saved there does not come back with the code.
+`saved` is true where this change touches such data (migrations, a data folder, a database file); a page says so before the press. `tries` means that the press is taken, and why it may take longer or fail:
+`later_work`, `not_published`, `not_built`, `paused`, `no_hours`, `busy`, `slow` (60 seconds or more) or `time_unknown`. `no` is exactly what the press refuses, with the same reason in the error's detail: `own_host`, `not_by_itself`,
+`not_live`, `went_together` (`with` names the others), `under_way` (answered with how far it is, not refused), `others_wait` or `built_on`. Inside the database the rule is `qorpera_one_press_takes_back(p_change_id)`.
+
+`takeBack` says `not_built` when the website cannot be built without the change: the page outside keeps it, and the thread that made it is woken with what the build said. What was taken back leaves the history in both directions. A refresh of a page (`qorpera_surface_trigger_runtime_refresh`) shows what is live when a worker takes it, never what was live when it was asked for.
+
+`qorpera_read_thing_threads(p_surface_id uuid) → jsonb` (`20261001524200_threads_of_a_thing`) `{schema:"qorpera.thing-threads/v1", threads:[{threadId, sessionIds[]}]}`: the agent threads that
+have handed something in for one thing, the latest first. The same migration adds three facts: `holds[]` on a hand-in (`{headSha, title, saw, at}`, everything one yes covers, the oldest first;
+`headSha` and `saw` are null where nobody tried it by itself, and only what has a `headSha` may be named to `qorpera_refuse_hand_in`), `waits[]` on a thread (`{handInId, title, before, since}`)
+and `threadId` on `made[]` of the company's read. `whyCode` on a thread names why it stands (`switched_off`, `company_paused`,
+`no_hours`, `not_payer`, `used_up`, `sign_in`, `no_plan`, `share_used`, `room_unknown`, `no_machine`, `could_not_start`, `restarted`, `nightly_copy`, `back_empty`, `back_unheard`, `back_broke`, `back_reached`, `back_wrong`, `back_stuck` or `other`), and a thread that gives its goal back counts in `needsYou` for whoever pays for it.
+
+`20261001525500_the_front_page_says_who` adds `whyOwn` on a thread (the agent's own sentence beside a `back_` code), `answered` on a hand-in (`{yes, byUserId, at}`, null while it waits; `byUserId` is null for a no, whose
+sayer is not recorded), and on `day.live[]` of the company's read `yours` and `yoursAt`: how many of these changes the reader said yes to, and when the last one landed. `day.mailsWait` is how many letters
+this reader can say yes to, by the same condition as `answerIn`. `qorpera_read_letters` lists a waiting letter of the company however long it has waited, and with its whole text. `to`, `cc` and `bcc` stand apart.
+`cut` is true where a text is longer than what stands here; a page gives no yes to a letter with `cut`. On a session's page the title and the words of work that waits for a yes are never cut either.
+
+`qorpera_read_letters(p_profile_id uuid, p_thread_id uuid default null, p_hours integer default null)` → `{schema: "qorpera.letters/v1", letters[], more}` (`20261001524400_letters_can_be_opened`): what one
+thread sent, is sending or wants to send, or the whole company in the last 1 to 168 hours, the newest 100 first. Each letter is `{letterId, state: sent|sending|waits|failed, at, to[], cc[], subject, text, by, threadId,
+answers[], answerIn}`. Whoever may read the company's mail may read them (`42501` otherwise). An answer belongs to the newest letter sent before it. `text` is null once the mail itself has been cleared, `text` and `subject` where a letter that waits cannot be read, the text of an answer also where the company's mail hides it. `answerIn` is the
+conversation where this member can answer a letter that waits.
+
+`20261001533000_letters_and_who_decided` lets `p_hours` go to 720, puts what waits first, and adds `askFirst` (`{on, by, at, mayChange}`) and on each letter:
+
+- `why`: `{kind, by, at, says}`. Of one that went out: `yes` (by whom and when), `rule` (`says` is the rule), `answers` (they wrote first), `wrote` (they have written before), `known` (the company has written to them before), `checked`, `member` (a member
+  wrote it), `corrected`, or `unknown`, which a page says as such. Of one that waits: `every_letter`, `asks_rule`, `first_letter` or `doubt`.
+- `answersTo`: what it answers, `{at, from, subject, text, cut}`, or null. `mayCorrect`: whether this member can change it before it goes.
+- `maybeSent` on a letter that `failed`: a try ended without an answer, so nobody knows whether it arrived, and a page says no more than that. Without it nothing went out: nobody tried, or the first try got a clear no. `sentBy`: who sent it, where that
+  is not who wrote its words (`by`).
+- `retry`, on a corrected letter that did not go out and waits for this member: `new` goes as a new letter; `same` goes once more as the same one, under the key the mail service honours for 24 hours, and is offered for 20 hours after the letter was
+  made; `ask` is later than that, and a second letter goes only on a second yes; `gone`, its words are no longer kept and it can only be left. Null for everybody else.
+
+- `qorpera_set_letters_ask_first(p_profile_id, p_on)`: an owner or an admin has every letter of an agent asked about; `42501` for others. Off until somebody turns it on. What waits already is not touched.
+- `qorpera_send_letter_corrected(p_review_id, p_client_input_id, p_subject, p_text, …)` → `{mailId}`: says no to the agent's letter and sends these words as the member's own, to the same people and as the same answer, in one step. The agent is told these words and that
+  the member is sending them: in its thread, or as `answer.note` on its card. Sent again for the same letter it answers the same. `55000` once somebody has answered it, `0A000` for a letter with an attachment or a hidden copy, which a member's own letter cannot carry.
+- `qorpera_answer_failed_letter(p_mail_id, p_client_input_id, p_again, p_sure default false)` → `{mailId}`: a corrected letter that did not go out, sent once more with the same words or left. Where `retry` is `ask` it refuses with `55000` and the detail `ask`
+  until `p_sure`; `0A000` while its mailbox is paused or removed. For whoever sent it, or an owner or an admin once that member has left the
+  company; `55000` when it waits for nobody. The agent is told once what is known: that it did not go out, or that nobody knows.
+- `qorpera_correct_standing_word(p_word_id, p_client_id, p_says)`: takes one word to everybody back and says another in one step; `55000` when it no longer stands. Each word has `threads[]`, `{threadId, name, heard}`.
+- `qorpera_read_thing_history(p_surface_id)` → `{schema: "qorpera.thing-history/v1", publishedAt, pieces[]}`: the newest fifty pieces that are or were live, each `{changeId, sessionId, title, liveAt, gone: {at, byUserId}|null, decided}`. `liveAt` never moves;
+  `publishedAt` is the page's own. A thing without an address is in use from the yes on.
+- `decided` is `{how: yes|no|nobody|dropped, byUserId, at, with}`, null where nothing is decided: `nobody` went live by a rule. `no` names who refused that piece. `dropped` is what fell `with` the `agent` or the `thing` that `byUserId` ended or put
+  away; without a name nobody knows whether it was a no. `byUserId` of a yes is null where nobody knows who it was. It stands on these pieces, on `day.live[].pieces[]`, on each change of a session's page
+  and on `made[]`, where it is the newest piece that is live. `made[].at` is that piece's time and `made[].publishedAt` the page's own. Who said no, and what fell with an agent, is recorded from this migration on.
+- `day.lettersOpen` is true where these calls are there; a page leads to no letters without it.
+- `needs[]` has the kinds `letter`, `letter_failed`, `letter_unsure` (see `maybeSent`) and `agreement`, whose `sessionId` is the letter's and the agreement's own id.
 
 ### Thread interactions (typed cards, bundle v75)
 

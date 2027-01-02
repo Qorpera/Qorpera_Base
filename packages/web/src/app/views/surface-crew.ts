@@ -15,6 +15,8 @@ const CREW_COLOURS: readonly string[] = Object.entries(AGENT_COLOUR_HEX)
 	.filter(([name]) => name !== "charcoal")
 	.map(([, hex]) => hex);
 
+const LIKED_COLOURS = CREW_COLOURS.filter((hex) => hex !== AGENT_COLOUR_HEX.brown);
+
 export type CrewTone = "working" | "waiting" | "attention" | "ready" | "merged";
 
 export interface CrewLook {
@@ -35,6 +37,8 @@ function seeded(text: string, multiplier: number): number {
 export function sessionCrew(sessionId: string): { readonly figure: FigureId; readonly color: string } {
 	const figure = CREW[seeded(sessionId, 31) % CREW.length] ?? "planet";
 	const color = CREW_COLOURS[seeded(sessionId, 131) % CREW_COLOURS.length] ?? "#3faff3";
+	if (color === AGENT_COLOUR_HEX.brown)
+		return { figure, color: LIKED_COLOURS[seeded(sessionId, 17) % LIKED_COLOURS.length] ?? "#3faff3" };
 	return { figure, color };
 }
 

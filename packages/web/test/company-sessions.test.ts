@@ -1,21 +1,27 @@
 // @vitest-environment jsdom
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CompanyController } from "../src/app/company.ts";
+import { attachAgreements, type CompanyAgreements } from "../src/app/company-agreements.ts";
 import { attachCompanySessions, CompanySessions } from "../src/app/company-sessions.ts";
 import {
 	type CompanyNames,
 	dayWords,
 	loginWords,
 	needLine,
+	needName,
 	stateWords,
 	stillWords,
 	thingLine,
 	undoneLine,
 	workLine,
 } from "../src/app/company-words.ts";
+import { decidedWords } from "../src/app/decided-words.ts";
+import { lettersHash } from "../src/app/router.ts";
 import { attachSurfaces } from "../src/app/surfaces-store.ts";
+import { attachThreads, type Threads } from "../src/app/threads.ts";
 import { CompanyHome, type CompanyHomeHost } from "../src/app/views/company-home.ts";
-import { SessionList } from "../src/app/views/session-list.ts";
+import { hasAgreementCard, SessionList } from "../src/app/views/session-list.ts";
 import { SessionRail } from "../src/app/views/session-rail.ts";
 import { CloudRpcError } from "../src/cloud/client.ts";
 import {
@@ -27,9 +33,10 @@ import {
 	parseCompanySessions,
 	readCompanySessions,
 } from "../src/cloud/company-sessions.ts";
+import type { Decided } from "../src/cloud/decided.ts";
 import { linkHref } from "../src/ui/dom.ts";
 import { fixture, id, profileA, staff, stubFigureMotion, team, userA } from "./fixtures.ts";
-import { storeWith, summary } from "./surface-fixtures.ts";
+import { storeWith } from "./surface-fixtures.ts";
 
 const NOW = Date.parse("2027-01-04T12:00:00Z");
 const back = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
@@ -78,10 +85,13 @@ const thing = (changes: Partial<CompanyThing> = {}): CompanyThing => ({
 	tried: false,
 	lastTitle: "Pick a time",
 	lastSummary: "A visitor picks a day.",
+	threadId: null,
 	sessionId: id(200),
 	staffAgentId: null,
 	address: null,
 	site: null,
+	publishedAt: null,
+	decided: null,
 	...changes,
 });
 const day = (changes: Partial<CompanySessionsView["day"]> = {}): CompanySessionsView["day"] => ({
@@ -92,6 +102,8 @@ const day = (changes: Partial<CompanySessionsView["day"]> = {}): CompanySessions
 	undone: [],
 	strangerCan: [],
 	mailsSent: 0,
+	lettersOpen: true,
+	mailsWait: 0,
 	callsMade: 0,
 	serviceActs: 0,
 	browserRuns: 0,
@@ -109,6 +121,9 @@ const wentLive = (changes: Partial<CompanyWentLive> = {}): CompanyWentLive => ({
 	what: ["Prices"],
 	yesBy: userA.id,
 	withoutYes: 0,
+	yours: null,
+	yoursAt: null,
+	pieces: [],
 	...changes,
 });
 const view = (changes: Partial<CompanySessionsView> = {}): CompanySessionsView => ({
@@ -256,7 +271,7 @@ describe("the last 24 hours", () => {
 	it("says that nothing changed for anybody outside when nothing did", () => {
 		const words = dayWords(view().day, names);
 		expect(words.nothing).toBe("As far as Qorpera can see, nothing changed for anybody outside the company.");
-		expect(words.facts).toEqual([{ label: "At work", value: "Nobody", note: "stood still 24 h" }]);
+		expect(words.facts).toEqual([{ label: "The company worked", value: "Not at all", note: "stood still 24 h" }]);
 	});
 
 	it("shows three facts and keeps the rest", () => {
@@ -271,30 +286,46 @@ describe("the last 24 hours", () => {
 		);
 		expect(words.nothing).toBeUndefined();
 		expect(words.facts.map(({ label, value, note }) => [label, value, note])).toEqual([
-			["At work", "20 h 40 min", "stood still 3 h 20 min"],
+			["The company worked", "20 h 40 min", "stood still 3 h 20 min"],
 			["Went live", "Website", "3 changes, you said yes"],
-			["A stranger tried it, and it works", "A stranger can see a price", "and 1 more"],
+			["Tried by another agent, and it works", "A stranger can see a price", "and 1 more"],
+			["Letters", "2 went out", undefined],
 		]);
-		expect(words.more.map(({ value }) => value)).toEqual(["2 went out"]);
+		expect(words.more).toEqual([]);
+	});
+
+	it("counts the yeses of whoever reads, with the time of the last one", () => {
+		const note = (live: readonly CompanyWentLive[]) => dayWords(day({ live }), names, NOW).facts[1]!.note;
+		const at = back(20);
+		expect(note([wentLive({ changes: 1, yours: 1, yoursAt: at })])).toMatch(/^1 change, you said yes \d/);
+		expect(note([wentLive({ changes: 2, yours: 1, yoursAt: at })])).toMatch(
+			/^2 changes, you said yes to 1 of them \S/,
+		);
+		expect(note([wentLive({ changes: 2, yours: 0, yesBy: names.me })])).toBe("2 changes");
+		expect(note([wentLive({ changes: 3, yours: 1, yoursAt: null, withoutYes: 1 })])).toBe(
+			"3 changes, 1 without a yes, you said yes to 1 of them",
+		);
 	});
 
 	it.each([
 		[{ callsMade: 1 }, ["Phone calls", "1 was made"]],
 		[{ serviceActs: 3 }, ["In other services", "3 things done"]],
 		[{ browserRuns: 2 }, ["On websites, with a browser", "2 pieces of work"]],
-		[{ mailsSent: 1 }, ["Emails", "1 went out"]],
+		[{ mailsSent: 1 }, ["Letters", "1 went out"]],
+		[{ mailsSent: 2, mailsWait: 1 }, ["Letters", "2 went out · 1 waits for your yes"]],
+		[{ mailsWait: 2 }, ["Letters", "2 wait for your yes"]],
 		[{ privateActs: 1 }, ["In members' private talks", "1 thing done there"]],
 		[{ privateActs: 4 }, ["In members' private talks", "4 things done there"]],
 		[{ closed: [{ title: "Website", at: back(9) }] }, ["Closed to the public", "Website"]],
 		[{ live: [wentLive({ opened: true, changes: 0 })] }, ["Opened to everybody", "Website"]],
 		[{ live: [wentLive({ ownHost: true })] }, ["Sent to the company's own host", "Website"]],
 		[{ live: [wentLive()] }, ["Went live", "Website"]],
-		[{ strangerCan: ["A stranger can pay"] }, ["A stranger tried it, and it works", "A stranger can pay"]],
+		[{ strangerCan: ["A stranger can pay"] }, ["Tried by another agent, and it works", "A stranger can pay"]],
 	] as const)("does not say that nothing changed outside when something did: %j", (changed, fact) => {
 		const words = dayWords(day(changed as Partial<CompanySessionsView["day"]>), names);
 		expect(words.nothing).toBeUndefined();
 		expect([...words.facts, ...words.more].map(({ label, value }) => [label, value])).toEqual([
-			["At work", "Nobody"],
+			["The company worked", "Not at all"],
 			fact,
 		]);
 	});
@@ -409,7 +440,11 @@ describe("the read", () => {
 	});
 });
 
-async function opened(facts: CompanySessionsView, host: Partial<CompanyHomeHost> = {}) {
+async function opened(
+	facts: CompanySessionsView,
+	host: Partial<CompanyHomeHost> = {},
+	before?: (company: CompanyController) => void,
+) {
 	const f = fixture();
 	const company = new CompanyController(f.api, profileA, userA.id);
 	company.store.set({
@@ -429,6 +464,7 @@ async function opened(facts: CompanySessionsView, host: Partial<CompanyHomeHost>
 		surfaces.dispose();
 		company.stop();
 	});
+	before?.(company);
 	const home = new CompanyHome(company, {
 		companyName: "Wheelhouse",
 		send: vi.fn(async () => id(77)),
@@ -436,6 +472,7 @@ async function opened(facts: CompanySessionsView, host: Partial<CompanyHomeHost>
 		picture: () => document.createElement("span"),
 		openLogins: vi.fn(),
 		turnCheckInOn: vi.fn(),
+		answerAgreement: vi.fn(async () => undefined),
 		...host,
 	});
 	cleanup.push(() => home.dispose());
@@ -494,7 +531,7 @@ describe("the company's page", () => {
 		expect(cards.map((card) => card.querySelector(".company-thing-line-words")?.textContent)).toEqual([
 			"1 change waits for your yes",
 			"Changed 1 hour ago",
-			"A stranger is trying it",
+			"Another agent is trying it",
 		]);
 		expect(document.querySelector(".company-thing img, .company-thing iframe")).toBeNull();
 		expect(text(".company-thing-words")).toBe("Pick a timeA visitor picks a day.");
@@ -585,15 +622,203 @@ describe("the company's page", () => {
 		]);
 	});
 
+	it("puts what waits and who works first on a phone, and keeps the day first where there is a list beside", async () => {
+		const order = () => [...document.querySelector(".company-home-inner")!.children].map((part) => part.className);
+		const wide = await opened(view());
+		const at = (name: string) => order().indexOf(name);
+		expect(at("company-day")).toBeLessThan(at("company-home-sessions"));
+		vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+		wide.home.update();
+		expect(order().slice(1, 5)).toEqual([
+			"company-home-head",
+			"agreements",
+			expect.stringContaining("company-still"),
+			"company-home-sessions",
+		]);
+		expect(at("company-day")).toBeLessThan(at("company-ask"));
+	});
+
+	it("counts the letters in one place, and leads to them", async () => {
+		await opened(view({ day: day({ atWorkSeconds: 600, mailsSent: 2, mailsWait: 1 }) }));
+		const link = [...document.querySelectorAll<HTMLAnchorElement>(".company-day a")].find((item) =>
+			item.textContent?.includes("went out"),
+		)!;
+		expect([link.textContent, linkHref(link)]).toEqual([
+			"2 went out · 1 waits for your yes",
+			lettersHash(profileA.profileId),
+		]);
+	});
+
+	it("says of each piece that went live when, and who decided", async () => {
+		const pieces = [
+			{
+				title: "Prices",
+				at: back(70),
+				decided: { how: "yes" as const, byUserId: userA.id, at: back(75) },
+				undone: false,
+			},
+			{ title: "A map", at: back(20), decided: { how: "nobody" as const, byUserId: null, at: null }, undone: true },
+			{ title: "Older", at: back(200), decided: null, undone: false },
+		];
+		await opened(view({ day: day({ atWorkSeconds: 600, live: [wentLive({ changes: 3, pieces })] }) }));
+		const lines = [...document.querySelectorAll(".company-live-pieces li")].map((item) => item.textContent ?? "");
+		expect(lines[0]).toMatch(/^PricesWent live .+ · You said yes .+\.$/);
+		expect(lines[1]).toMatch(/Nobody said yes: it went live by itself\. · It has been taken back\.$/);
+		expect(lines[2]).toMatch(/Who decided, we do not know\.$/);
+	});
+
+	it("says on the card who decided what is live there, and says so where nobody knows", async () => {
+		await opened(
+			view({
+				made: [
+					thing({ state: "live", at: back(20), decided: { how: "yes", byUserId: userA.id, at: back(25) } }),
+					thing({ id: id(820), slug: "older", state: "live", at: back(90) }),
+					thing({ id: id(821), slug: "empty", state: "live", at: null }),
+					thing({ id: id(822), slug: "draft", state: "draft", at: back(5) }),
+				],
+			}),
+		);
+		const words = [...document.querySelectorAll(".company-thing-decided")].map((item) => item.textContent);
+		expect(words).toEqual([expect.stringMatching(/^You said yes .+\.$/), "Who decided, we do not know."]);
+	});
+
+	it("names a letter of one's own that did not arrive", () => {
+		const names = { me: userA.id, agent: () => "An agent", member: () => "Anna" };
+		const failed = need({
+			kind: "letter_failed",
+			title: "Your bike",
+			what: "ole@example.invalid",
+			sessionId: id(903),
+		});
+		expect([needName(failed, names), needLine(failed)]).toEqual([
+			"Not sent: letter to ole@example.invalid",
+			"Your bike",
+		]);
+	});
+
+	it("says what fell because somebody ended the agent, and never calls that a no", () => {
+		const names = { me: userA.id, agent: () => "An agent", member: () => "Kim" };
+		const at = back(5);
+		const said = (decided: Decided) => decidedWords(decided, names, NOW);
+		expect(said({ how: "dropped", byUserId: id(70), at, with: "agent" })).toMatch(
+			/^Dropped .+, when Kim ended the agent\.$/,
+		);
+		expect(said({ how: "dropped", byUserId: userA.id, at, with: "thing" })).toMatch(
+			/, when you put the whole thing away\.$/,
+		);
+		expect(said({ how: "dropped", byUserId: null, at, with: undefined })).toMatch(
+			/Whether somebody said no, we do not know\.$/,
+		);
+		expect(said({ how: "no", byUserId: id(70), at })).toMatch(/^Kim said no .+\.$/);
+	});
+
+	it("says of a letter nobody knows about that it may have been sent", () => {
+		const names = { me: userA.id, agent: () => "An agent", member: () => "Anna" };
+		expect(needName(need({ kind: "letter_unsure", title: "Your bike", what: "Ole" }), names)).toBe(
+			"Maybe sent: letter to Ole",
+		);
+	});
+
+	it("shows an agreement once: as its card where that stands, and as a line elsewhere", async () => {
+		const { company } = await opened(view());
+		const standing = [{ agreementId: id(990), needsYou: true, day: "2027-01-06", time: null, with: { name: "Kim" } }];
+		attachAgreements(company, { state: { view: { standing, past: [] } } } as unknown as CompanyAgreements);
+		const waits = (sessionId: string) =>
+			need({ kind: "agreement", title: "Look at the kitchen", sessionId, surfaceSlug: null });
+		const list = new SessionList(company, vi.fn());
+		list.update(view({ needs: [waits(id(990))] }), NOW);
+		expect(list.el.textContent).toContain("Look at the kitchen");
+		list.beside = (item) => hasAgreementCard(company, item);
+		list.update(view({ needs: [waits(id(990))] }), NOW);
+		expect(list.el.textContent).not.toContain("Look at the kitchen");
+		list.update(view({ needs: [waits(id(991))] }), NOW);
+		expect(list.el.textContent).toContain("Look at the kitchen");
+	});
+
+	it("promises nothing a database from before does not answer", async () => {
+		const now = view({
+			made: [thing({ state: "live", at: back(20) })],
+			day: day({ atWorkSeconds: 600, mailsSent: 2 }),
+		});
+		const before = { ...JSON.parse(JSON.stringify(now)), schema: "qorpera.company-sessions/v1" };
+		delete before.day.lettersOpen;
+		for (const item of before.made) {
+			delete item.decided;
+			delete item.publishedAt;
+		}
+		const read = parseCompanySessions(before);
+		expect([read.day.lettersOpen, read.made[0]!.decided]).toEqual([false, undefined]);
+		await opened(read);
+		expect(document.querySelector(".company-home")!.textContent).toContain("2 went out");
+		const links = [...document.querySelectorAll<HTMLAnchorElement>(".company-home a")].map((item) => linkHref(item));
+		expect(links.filter((href) => href?.includes("/letters"))).toEqual([]);
+		expect(document.querySelector(".company-home")!.textContent).not.toMatch(/we do not know/);
+		expect(document.querySelectorAll(".company-thing-decided, .company-home [role=alert]:not(:empty)")).toHaveLength(
+			0,
+		);
+	});
+
+	it("drops an agreement from what waits as soon as it is answered", async () => {
+		const { company } = await opened(view());
+		const agreement = { agreementId: id(990), needsYou: false };
+		attachAgreements(company, {
+			state: { view: { standing: [agreement], past: [] } },
+		} as unknown as CompanyAgreements);
+		const list = new SessionList(company, vi.fn());
+		const waits = (sessionId: string) =>
+			need({ kind: "agreement", title: "Look at the kitchen", sessionId, surfaceSlug: null });
+		list.update(view({ needs: [waits(id(990))] }), NOW);
+		expect(list.el.textContent).not.toContain("Look at the kitchen");
+		list.update(view({ needs: [waits(id(991))] }), NOW);
+		expect(list.el.textContent).toContain("Look at the kitchen");
+	});
+
+	it("leads from a letter that waits to that letter, and names whom it is for", () => {
+		const names = { me: userA.id, agent: () => "An agent", member: () => "Anna" };
+		const letter = need({ kind: "letter", title: "Your flat tyre", what: "ole@example.invalid", sessionId: id(901) });
+		expect(needLine(letter)).toBe("Your flat tyre");
+		expect(needName(letter, names)).toBe("A letter to ole@example.invalid");
+	});
+
+	it("says in fitting words that a message did not go, and keeps it", async () => {
+		const send = vi.fn(async () => {
+			throw new Error("Account usage could not be refreshed. Try again shortly.");
+		});
+		await opened(view(), { send });
+		const field = document.querySelector<HTMLTextAreaElement>(".company-ask-input")!;
+		field.value = "Children's bikes too";
+		field.dispatchEvent(new Event("input"));
+		document.querySelector<HTMLFormElement>(".company-ask-form")!.requestSubmit();
+		await vi.advanceTimersByTimeAsync(0);
+		expect([field.value, text(".company-ask .notice")]).toEqual([
+			"Children's bikes too",
+			expect.stringContaining("Your message was not sent. It still stands here."),
+		]);
+	});
+
+	it("sends what a press under the field says", async () => {
+		const send = vi.fn(async () => id(77));
+		await opened(view({ day: day({ atWorkSeconds: 600 }) }), { send });
+		const chip = [...document.querySelectorAll<HTMLButtonElement>(".company-ask-chips button")].find(
+			(item) => item.textContent === "What did you do today?",
+		);
+		chip!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(send).toHaveBeenCalledExactlyOnceWith("What did you do today?", expect.any(AbortSignal));
+	});
+
 	it("says what it does not see, where the day's details are", async () => {
 		const { to } = await opened(view());
-		const unseen =
-			"Not seen here: what is done on a company machine, with commands or on its screen, unless a member approved it or its review found that it reaches out, and what a live app's own server sends.";
-		expect(text(".company-each summary")).toBe("What this does not see");
-		expect(text(".company-unseen")).toBe(unseen);
+		const unseen = () => [text(".company-unseen > p"), text(".company-unseen details")];
+		const both = [
+			"Qorpera does not see everything an agent does on its own machine.",
+			expect.stringMatching(/^Read moreEverything from the company's own addresses stands here\./),
+		];
+		expect(text(".company-each summary")).toBe("What Qorpera does not see");
+		expect(unseen()).toEqual(both);
 		await to(view({ day: day({ live: [wentLive()] }) }));
-		expect(text(".company-each summary")).toBe("See each");
-		expect(text(".company-unseen")).toBe(unseen);
+		expect(text(".company-each summary")).toBe("See details");
+		expect(unseen()).toEqual(both);
 	});
 
 	it("opens a page outside in a tab of its own, and one of the app in this one", async () => {
@@ -635,7 +860,7 @@ describe("the company's page", () => {
 		input.dispatchEvent(new Event("input"));
 		form.dispatchEvent(new Event("submit", { cancelable: true }));
 		await vi.advanceTimersByTimeAsync(0);
-		expect(text(".company-ask-problem")).toBe("No account");
+		expect(text(".company-ask-problem")).toBe("Your message was not sent. It still stands here. Try again shortly.");
 		expect(input.value).toBe("Show me the prices");
 		form.dispatchEvent(new Event("submit", { cancelable: true }));
 		await vi.advanceTimersByTimeAsync(0);
@@ -683,7 +908,7 @@ describe("the company's page", () => {
 describe("the sessions in the rail", () => {
 	it("takes an old sign out of the green, and a silent one out of what works now", async () => {
 		const { company } = await opened(view());
-		const list = new SessionList(company);
+		const list = new SessionList(company, vi.fn());
 		list.update(
 			view({
 				working: [work(), work({ id: id(201), signAt: back(7) })],
@@ -699,9 +924,13 @@ describe("the sessions in the rail", () => {
 
 	it("keeps three new things in sight and the old ones behind a line", async () => {
 		const { company } = await opened(view());
-		const list = new SessionList(company);
+		const openOld = vi.fn();
+		const list = new SessionList(company, openOld);
 		const shown = () => list.el.querySelectorAll(".is-needs .session-row").length;
-		const more = list.el.querySelector<HTMLButtonElement>(".session-list-more")!;
+		const [more, old] = [...list.el.querySelectorAll<HTMLButtonElement>(".session-list-more")] as [
+			HTMLButtonElement,
+			HTMLButtonElement,
+		];
 		const many = Array.from({ length: 6 }, (_, index) => need({ sessionId: id(310 + index) }));
 		list.update(view({ needs: many }), NOW);
 		expect([shown(), more.textContent]).toEqual([3, "3 more wait for you"]);
@@ -709,13 +938,20 @@ describe("the sessions in the rail", () => {
 		expect([shown(), more.textContent, more.getAttribute("aria-expanded")]).toEqual([6, "Show less", "true"]);
 		more.click();
 		list.update(view({ needs: [need({ since: back(60 * 24 * 30) })] }), NOW);
-		expect([shown(), more.textContent]).toEqual([0, "1 has waited more than a week"]);
+		expect([shown(), more.hidden, old.hidden, old.textContent]).toEqual([
+			0,
+			true,
+			false,
+			"1 has waited more than a week",
+		]);
+		old.click();
+		expect(openOld).toHaveBeenCalledOnce();
 		expect(list.el.querySelector<HTMLElement>(".session-list-group.is-needs")!.hidden).toBe(false);
 	});
 
 	it("keeps a session's figure while its words change", async () => {
 		const { company } = await opened(view());
-		const list = new SessionList(company);
+		const list = new SessionList(company, vi.fn());
 		list.update(view({ working: [work()] }), NOW);
 		const figure = list.el.querySelector(".figure");
 		list.update(view({ working: [work({ doing: "Reads the answers" })] }), NOW);
@@ -727,37 +963,71 @@ describe("the sessions in the rail", () => {
 		const { company, to } = await opened(view({ working: [work()] }));
 		const rail = new SessionRail(company, vi.fn());
 		const places = () => [rail.places.textContent, rail.places.querySelectorAll("i").length];
-		rail.update(true);
+		rail.update({ home: true });
 		expect(places()).toEqual(["1 at work", 0]);
 		expect(linkHref(rail.el.querySelector("a")!)).toBe(`#/c/${profileA.profileId}`);
 		await to(view({ working: [work()], places: 3, plans: 2 }));
-		rail.update(false);
-		expect(places()).toEqual(["1 of 3 at work2 plans", 3]);
+		rail.update({ home: false });
+		expect(places()).toEqual(["1 of 3 at work2 Claude plans", 3]);
 		await to(view({ working: [work(), work({ id: id(201) })], places: 1, plans: 1 }));
-		rail.update(false);
+		rail.update({ home: false });
 		expect(places()).toEqual(["2 at workroom for 1", 1]);
 		await to(view({ working: [work()], workingElsewhere: 2, places: 3, plans: 1 }));
-		rail.update(false);
-		expect(places()).toEqual(["3 of 3 at work1 plan", 3]);
+		rail.update({ home: false });
+		expect(places()).toEqual(["3 of 3 at work1 Claude plan", 3]);
 		expect(rail.el.querySelector(".session-list-group.is-working .session-list-none")?.textContent).toBe(
 			"2 in other members' private talks",
 		);
 		await to(view({ places: 0, plans: 1 }));
-		rail.update(false);
+		rail.update({ home: false });
 		expect(places()).toEqual(["0 at workno room right now", 0]);
 	});
 
-	it("opens the session it names in its interface", async () => {
-		const { company, surfaces } = await opened(view());
-		const open = vi.spyOn(surfaces, "openDrawer").mockImplementation(() => undefined);
-		const known = surfaces.state.surfaces[0] ?? summary();
-		const list = new SessionList(company);
+	it("opens the session a row names where it lies, and on its own page once threads are on", async () => {
+		const { company } = await opened(view());
+		const list = new SessionList(company, vi.fn());
 		document.body.append(list.el);
-		list.update(view({ working: [work({ surfaceSlug: known.slug })] }), NOW);
-		const row = list.el.querySelector<HTMLAnchorElement>("a.session-row")!;
-		expect(linkHref(row)).toBe(`#/c/${profileA.profileId}/s/${known.slug}`);
-		row.click();
-		expect(location.hash).toBe(`#/c/${profileA.profileId}/s/${known.slug}`);
-		expect(open).toHaveBeenCalledExactlyOnceWith(known.id, id(200));
+		list.update(view({ working: [work()], needs: [need({ kind: "publish", sessionId: null })] }), NOW);
+		const [publish, row] = [...list.el.querySelectorAll<HTMLAnchorElement>("a.session-row")];
+		expect(linkHref(publish!)).toBe(`#/c/${profileA.profileId}/s/booking`);
+		expect(linkHref(row!)).toBe(`#/c/${profileA.profileId}/s/booking`);
+		attachThreads(company, { on: true } as Threads);
+		list.update(view({ working: [work()] }), NOW);
+		list.el.querySelector<HTMLAnchorElement>("a.session-row")!.click();
+		expect(location.hash).toBe(`#/c/${profileA.profileId}/session/${id(200)}`);
+	});
+
+	it("says plainly which keys the agents do not get yet, and nothing where there is none", async () => {
+		const keys =
+			(secretsNotReleased?: readonly { name: string; changed: boolean }[]) => (company: CompanyController) =>
+				attachThreads(company, {
+					on: true,
+					state: { view: { threads: [], ...(secretsNotReleased && { secretsNotReleased }) } },
+				} as unknown as Threads);
+		const lines = () => [...document.querySelectorAll(".company-stale p")].map((item) => item.textContent);
+		await opened(
+			view(),
+			{},
+			keys([
+				{ name: "NEWSLETTER_KEY", changed: false },
+				{ name: "PAY_KEY", changed: true },
+			]),
+		);
+		expect(lines()).toEqual([
+			"Your agents don't get NEWSLETTER_KEY yet. Qorpera looks at each new key first.",
+			"PAY_KEY has been changed. Your agents don't get the new one before Qorpera has looked at it.",
+		]);
+		document.body.replaceChildren();
+		await opened(view(), {}, keys());
+		expect(lines()).toEqual([]);
+	});
+
+	it("opens the list of what has waited long, from wherever the member is", async () => {
+		const { home } = await opened(view({ needs: [need({ since: back(60 * 24 * 30) })] }));
+		const old = document.querySelector<HTMLDetailsElement>(".company-old")!;
+		expect([old.hidden, old.open]).toEqual([false, false]);
+		home.openOld();
+		expect(old.open).toBe(true);
+		expect(document.activeElement).toBe(old.querySelector("summary"));
 	});
 });
