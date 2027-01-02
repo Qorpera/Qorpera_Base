@@ -239,6 +239,13 @@ describe("the secrets of its things", () => {
 });
 
 describe("a turn with more in it than this runtime knows", () => {
+	it("begins when a letter comes without who wrote it and what about", async () => {
+		const [letter] = exampleTurn.letters;
+		const f = await threadTurnFixture({ turn: { letters: [{ ...letter!, from: null, subject: null }] } as never });
+		expect((await f.run()).error).toBeUndefined();
+		expect(f.claudes[0]!.heard[0]).toMatch(/- A letter came to /);
+	});
+
 	it("has the calls that have their yes, and begins whatever line breaks their arguments have", async () => {
 		const call = {
 			tool: "send_mail",

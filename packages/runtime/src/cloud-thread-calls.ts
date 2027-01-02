@@ -116,8 +116,10 @@ function parseLeaves(value: unknown): ThreadLeaves {
 
 export type ThreadTurnRead = Omit<ThreadTurn, "memoryKey" | "agreements" | "letters"> & {
 	readonly agreements: readonly ThreadAgreement[] | null;
-	readonly letters: readonly (Omit<ThreadLetter, "letterId"> & {
+	readonly letters: readonly (Omit<ThreadLetter, "letterId" | "from" | "subject"> & {
 		readonly letterId: string | null;
+		readonly from: string | null;
+		readonly subject: string | null;
 		readonly hasIt?: { readonly agent: string; readonly routine: string } | null;
 	})[];
 };
@@ -281,8 +283,8 @@ export function parseThreadTurn(
 				letterId: letter.letterId === undefined ? null : parseUuid(letter.letterId, `${label}.letterId`),
 				at: text(letter.at, `${label}.at`, 40),
 				mailbox: text(letter.mailbox, `${label}.mailbox`, 320),
-				from: text(letter.from, `${label}.from`, 400),
-				subject: typeof letter.subject === "string" ? letter.subject.slice(0, 300) : "",
+				from: maybe(letter.from, `${label}.from`, 400),
+				subject: typeof letter.subject === "string" ? letter.subject.slice(0, 300) : null,
 				...(letter.hasIt === undefined
 					? {}
 					: { hasIt: letter.hasIt === null ? null : whoHasIt(letter.hasIt, `${label}.hasIt`) }),
