@@ -1149,6 +1149,11 @@ truth for the whole OS.
 - Other adapters MUST declare an equivalent supported instruction and tool
   surface.
 
+A repository's own `CLAUDE.md` or `AGENTS.md` is never loaded by a harness itself. A coding session MAY be shown it, as
+words about that code and never as authority: from the commit its work began from, every object checked against its
+number, and only where the repository has a page, every change to it needed a member's yes, and no member has switched it
+off. A repository kept in step with GitHub counts as accepted by whoever turned the sync on.
+
 The bootstrap identifies the executing agent, company, provider adapter,
 runtime-bundle version, and instruction roots. It loads the cached constitution
 and points to the agent's hire overlay. It also states that Qorpera send is the

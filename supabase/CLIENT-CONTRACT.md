@@ -2613,6 +2613,15 @@ with the member folder client. Storage → the repository's folder → "Download
   `refused` (`refusal` `not_repo_admin`, `org_restricted`, `needs_github` or `github_unreachable`), `removing` or `off`.
   Turn on without the company's GitHub connection changes nothing and answers `connected: false`; pressed again either
   changes nothing. No secret and no hook address are ever in the answer.
+- `qorpera_read_own_instructions(surface)`, `qorpera_follow_own_instructions(surface, follows)`
+  (`20261001563000_own_instructions`): the `CLAUDE.md` or `AGENTS.md` an app's repository holds. Any member reads. Any
+  member but a viewer switches them off; an owner or an admin switches them on again (42501 otherwise). The switch holds
+  for the whole repository, from a session's next turn. Each answers `{schema: "qorpera.own-instructions/v1", surfaceId,
+  repository, rule, files, baseSha, seenAt, fromGitHub, sharedWith, changedAt, changedBy}`. `rule` is `follows`,
+  `switched_off`, `nobody_said_yes` (work goes live in that repository without a member's yes, or once did) or `no_page`.
+  `files` are the names the last session read, from `baseSha`. `sharedWith` are the titles of the other apps in the same
+  repository. `fromGitHub` says that the repository is kept in step with GitHub: whoever turned auto-sync on accepts
+  what comes from there, these files too, and the page names it beside the switch.
 - The tables are closed to every API role; the executor's, the agent's and the operator's calls are not a member's.
 
 ### The company's numbers: door `money` (20260930767000_company_numbers_money)

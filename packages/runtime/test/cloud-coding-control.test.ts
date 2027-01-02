@@ -11,7 +11,11 @@ import { CloudRuntimeDiagnosticError } from "../src/cloud-runtime-observability.
 import { nativeToolAuthorityFixture } from "./fixtures/native-tool-authority-fixture.ts";
 
 type Method = (typeof CLOUD_CODING_NATIVE_RPCS)[number];
-const READS: Method[] = ["qorpera_authorize_coding_turn", "qorpera_read_coding_turn_context"];
+const READS: Method[] = [
+	"qorpera_authorize_coding_turn",
+	"qorpera_read_coding_turn_context",
+	"qorpera_coding_own_instructions",
+];
 const WRITES: Method[] = [
 	"qorpera_begin_native_coding_execution",
 	"qorpera_record_coding_context_view",
