@@ -247,6 +247,8 @@ begin
 	insert into public.qorpera_mail_received select (jsonb_populate_record(null::public.qorpera_mail_received, jsonb_build_object('delivery_id', extensions.gen_random_uuid(), 'thread_id', repeat('a', 43), 'profile_id', pg_temp.clp_company(), 'environment_id', pg_temp.cwf_environment(),
 		'mailbox_id', v_mailbox, 'received_at', clock_timestamp(), 'from_address', 'kim@example.test', 'subject', 'A bike', 'delivered_to', '{}', 'recipients_to', '[]'::jsonb, 'recipients_cc', '[]'::jsonb, 'authentication', '{}'::jsonb, 'automated', false, 'attachments', '[]'::jsonb, 'sender_unchecked', false))).*;
 	set local session_replication_role = origin;
+	if to_regprocedure('public.qorpera_agreement_mails_on()') is not null then
+		execute 'create or replace function public.qorpera_agreement_mails_on() returns boolean language sql stable security definer set search_path = '''' as ''select true'''; end if;
 	perform pg_temp.base_assert(jsonb_array_length(public.qorpera_threads_letters(pg_temp.clp_company(), 8)) = 1, 'a letter is there');
 	v_binding := pg_temp.tr_starts(); perform pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
 	perform pg_temp.po_is('15: a round that is given a letter''s words is marked, and so is every thread of the company', (pg_temp.tr_thread()).heard_outside ? 'letters' || ' ' || public.qorpera_threads_heard_outside(pg_temp.clp_company()), 'true true');
