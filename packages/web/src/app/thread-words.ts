@@ -35,7 +35,8 @@ export function nowTone(now: ThreadNow): ThreadTone {
 }
 
 export function nowWords(
-	thread: Pick<ThreadSummary, "now" | "restsUntil" | "needsYou" | "startedBy">,
+	thread: Pick<ThreadSummary, "now" | "restsUntil" | "needsYou" | "startedBy"> &
+		Partial<Pick<ThreadSummary, "whyCode">>,
 	now: number,
 ): string {
 	switch (thread.now) {
@@ -60,6 +61,10 @@ export function nowWords(
 		case "paused":
 			return t("Paused");
 		case "back":
+			if (thread.whyCode === "back_not_starting")
+				return thread.needsYou > 0
+					? t("Waits for a word from you")
+					: t("Waits for a word from {name}", { name: thread.startedBy });
 			return thread.needsYou > 0
 				? t("Gives its goal back to you")
 				: t("Gave its goal back to {name}", { name: thread.startedBy });
@@ -159,6 +164,26 @@ export function waitsForYou(thread: ThreadSummary): string | undefined {
 	return needsYou === 1 ? t("1 thing waits for you") : t("{count} things wait for you", { count: needsYou });
 }
 
+function shutWords({ cannotOpen }: ThreadSummary): string | undefined {
+	const [only, ...more] = cannotOpen ?? [];
+	if (!only) return undefined;
+	if (more.length) return t("{count} things can not be opened yet.", { count: more.length + 1 });
+	const whose: Readonly<Record<ThreadCannotOpen["kind"], () => string>> = {
+		does_not_start: () => t("Its agent has been told."),
+		no_hours: () => t("The company has no computer hours left."),
+		no_machine: () => t("No machine could be had for it."),
+		our_upload: () => t("Our own server could not take it."),
+		our_server: () => t("Our own server could not start it."),
+		unknown: () => t("Nobody knows why yet."),
+	};
+	return `${t("“{title}” can not be opened yet.", { title: only.title })} ${whose[only.kind]()}`;
+}
+
+function restsWhy(thread: ThreadSummary): string | undefined {
+	if (thread.whyCode === "cannot_open") return shutWords(thread);
+	return thread.whyCode === "on_its_way" ? t("What was approved is not in yet.") : undefined;
+}
+
 function waitsLong(thread: ThreadSummary, now: number): string | undefined {
 	const { waits, needsYou, restsUntil } = thread;
 	const [first] = waits;
@@ -193,7 +218,11 @@ export function threadStands(
 		const doing = waitsLong(thread, now);
 		return { tone: "plain", says: t("Waits for a member"), ...(doing ? { doing } : {}) };
 	}
-	const doing = works ? thread.doing : thread.now === "rests" ? t("The last time moved nothing.") : whyWords(thread);
+	const doing = works
+		? thread.doing
+		: thread.now === "rests"
+			? (restsWhy(thread) ?? t("The last time moved nothing."))
+			: whyWords(thread);
 	return { tone: nowTone(thread.now), says: nowWords(thread, now), ...(doing ? { doing } : {}) };
 }
 
@@ -201,7 +230,7 @@ export function threadLine(thread: ThreadSummary, now: number): string {
 	const { says, doing } = threadStands(thread, now);
 	const waits = waitsForYou(thread);
 	if (waits) return thread.now === "working" || thread.now === "stopping" ? `${says} · ${waits}` : waits;
-	return doing && thread.now !== "rests" ? doing : says;
+	return doing && (thread.now !== "rests" || restsWhy(thread)) ? doing : says;
 }
 
 const A_NAME_ONLY = 4;
@@ -325,7 +354,12 @@ export function resultState(
 			if (idle) return `${handIn.cannotOpen ? t("It does not start.") : t("It came back.")} ${idle}`;
 			return handIn.cannotOpen ? t("It does not start, and its agent is at it again") : t("Is being mended");
 		},
-		waiting: () => (handIn.mayDecide ? t("Waits for your yes") : t("Waits for a member's yes")),
+		waiting: () =>
+			handIn.cannotOpen
+				? t("Can not be opened yet")
+				: handIn.mayDecide
+					? t("Waits for your yes")
+					: t("Waits for a member's yes"),
 		landing: () => t("On its way in"),
 		landed: () => (thing.hasAddress ? t("Approved, not live yet") : t("In use")),
 		live: () => {

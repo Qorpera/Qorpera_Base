@@ -6,6 +6,7 @@ import {
 	THREAD_ENTRY_KINDS,
 	THREAD_HAND_IN_STATES,
 	THREAD_NOW,
+	type ThreadCannotOpen,
 	type ThreadEntry,
 	type ThreadHandIn,
 	type ThreadList,
@@ -42,7 +43,7 @@ import { AGENT_COLOUR_HEX } from "../src/cloud/agent-colours.ts";
 import { CloudRpcError } from "../src/cloud/client.ts";
 import type { CompanySessionsView } from "../src/cloud/company-sessions.ts";
 import { type Letter, type Letters, parseLetters } from "../src/cloud/letters.ts";
-import { parseThreadPage, parseThreads, type ThreadsClient } from "../src/cloud/threads.ts";
+import { parseThread, parseThreadPage, parseThreads, type ThreadsClient } from "../src/cloud/threads.ts";
 import { linkHref } from "../src/ui/dom.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
 import { fixture, id, profileA, stubFigureMotion, team, userA } from "./fixtures.ts";
@@ -1814,6 +1815,102 @@ describe("what needs a person", () => {
 		expect(threadLine(thread({ now: "back", needsYou: 1, whyCode: "back_not_starting" }), NOW)).toContain(
 			"Its work does not start. It needs a word from you.",
 		);
+	});
+
+	describe("and a piece nobody can open", () => {
+		const shut = (kind: string, title = "Prices") => ({
+			handInId: id(700),
+			title,
+			kind: kind as ThreadCannotOpen["kind"],
+			since: back(5),
+		});
+		const resting = (changes: Partial<ThreadSummary>) =>
+			thread({ now: "rests", needsYou: 0, waits: [], doing: null, restsUntil: null, ...changes });
+
+		it.each([
+			["does_not_start", "Its agent has been told."],
+			["no_hours", "The company has no computer hours left."],
+			["no_machine", "No machine could be had for it."],
+			["our_upload", "Our own server could not take it."],
+			["our_server", "Our own server could not start it."],
+			["unknown", "Nobody knows why yet."],
+		])("is no yes in the list, and says whose it is: %s", (kind, whose) => {
+			const one = resting({ whyCode: "cannot_open", cannotOpen: [shut(kind)] });
+			expect(threadLine(one, NOW)).toBe(`“Prices” can not be opened yet. ${whose}`);
+			expect(threadStands(one, NOW)).toEqual({
+				tone: "plain",
+				says: "Rests for now",
+				doing: `“Prices” can not be opened yet. ${whose}`,
+			});
+			expect(threadRows(id(1), [one], NOW).needs).toEqual([]);
+		});
+
+		it("counts several, and lets what does wait for a yes come first", () => {
+			const two = [shut("no_hours"), shut("unknown", "Hours")];
+			expect(threadLine(resting({ whyCode: "cannot_open", cannotOpen: two }), NOW)).toBe(
+				"2 things can not be opened yet.",
+			);
+			const waits = [{ handInId: id(701), title: "Menu", before: 0, since: back(3) }];
+			expect(threadLine(resting({ now: "needs_you", needsYou: 1, waits, cannotOpen: two }), NOW)).toBe(
+				"“Menu” waits for your yes",
+			);
+		});
+
+		it("is told from a yes that is on its way in, and from a round that moved nothing", () => {
+			expect(threadLine(resting({ whyCode: "on_its_way", cannotOpen: [] }), NOW)).toBe(
+				"What was approved is not in yet.",
+			);
+			expect(threadStands(resting({ whyCode: null, cannotOpen: [] }), NOW).doing).toBe(
+				"The last time moved nothing.",
+			);
+			expect(threadLine(resting({ whyCode: null }), NOW)).toBe("Rests for now");
+		});
+
+		it("is not called a yes under what the agent made either", () => {
+			const facts = { hasAddress: true } as never;
+			const cannotOpen = { kind: "no_hours" as const, since: back(5) };
+			expect(resultState({ ...SITE, cannotOpen }, facts)).toBe("Can not be opened yet");
+			expect(resultState({ ...SITE, mayDecide: false, cannotOpen }, facts)).toBe("Can not be opened yet");
+			expect(resultState(SITE, facts)).toBe("Waits for your yes");
+		});
+
+		it("does not hide a question that lies further up", async () => {
+			const stuck = { ...SITE, cannotOpen: { kind: "no_hours" as const, since: back(5) } };
+			const reads = async (cannotOpen?: ThreadSummary["cannotOpen"]) => {
+				const { client } = await opened(
+					page({
+						thread: thread({
+							now: "needs_you",
+							needsYou: 1,
+							waits: [],
+							asks: null,
+							...(cannotOpen ? { cannotOpen } : {}),
+						}),
+						handIns: [stuck],
+						entries: [],
+						before: 50,
+					} as never),
+				);
+				document.body.replaceChildren();
+				return client.page.mock.calls.length;
+			};
+			expect(await reads([{ ...shut("no_hours"), handInId: SITE.handInId }])).toBeGreaterThan(await reads());
+		});
+
+		it("waits for a word, and gives no goal back, once three versions did not start", () => {
+			const stands = (needsYou: number) =>
+				threadStands(resting({ now: "back", whyCode: "back_not_starting", needsYou, startedBy: "Ada" }), NOW).says;
+			expect([stands(1), stands(0)]).toEqual(["Needs you", "Waits for a word from Ada"]);
+			expect(nowWords(thread({ now: "back", whyCode: "back_not_starting", needsYou: 1 }), NOW)).toBe(
+				"Waits for a word from you",
+			);
+		});
+
+		it("is read as the server sends it, with a kind this page does not know as unknown", () => {
+			const read = parseThread({ ...PAGE.thread, cannotOpen: [{ ...shut("on_the_moon"), saw: "Nothing." }] });
+			expect(read.cannotOpen).toEqual([{ ...shut("unknown"), saw: "Nothing." }]);
+			expect("cannotOpen" in parseThread(PAGE.thread)).toBe(false);
+		});
 	});
 
 	it("says how many changes the press puts live", async () => {

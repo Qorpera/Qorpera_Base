@@ -239,7 +239,10 @@ export class AgentThread implements ThreadSource {
 	async #findQuestion(): Promise<void> {
 		const { page, entries, sent } = this.#room.state;
 		if (!page || this.#lookedBackFor === page.thread.changedAt || openQuestion(entries, sent)) return;
-		const yes = page.handIns.filter((item) => item.state === "waiting" && item.mayDecide).length;
+		const shut = new Set(page.thread.cannotOpen?.map(({ handInId }) => handInId));
+		const yes = page.handIns.filter(
+			(item) => item.state === "waiting" && item.mayDecide && !shut.has(item.handInId),
+		).length;
 		const back = page.thread.now === "back" ? 1 : 0;
 		if (page.thread.needsYou <= yes + back || sent.length) return;
 		this.#lookedBackFor = page.thread.changedAt;

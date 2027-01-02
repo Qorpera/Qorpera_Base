@@ -8,6 +8,7 @@ import {
 	THREAD_STATES,
 	THREAD_WISH_ANSWERS,
 	THREAD_WISH_STANDS,
+	type ThreadCannotOpen,
 	type ThreadChange,
 	type ThreadEntry,
 	type ThreadHandIn,
@@ -40,6 +41,14 @@ function parseSpeaker(value: unknown): ThreadSpeaker {
 	};
 }
 
+function parseShut(stuck: Record<string, unknown>): ThreadCannotOpen {
+	return {
+		kind: CANNOT_OPEN.find((kind) => kind === stuck.kind) ?? "unknown",
+		...(stuck.saw === undefined || stuck.saw === null ? {} : { saw: words(stuck.saw, "thread preview") }),
+		since: timestamp(stuck.since, "thread preview"),
+	};
+}
+
 export function parseThread(value: unknown): ThreadSummary {
 	const input = cloudRecord(value, "thread");
 	return {
@@ -62,6 +71,16 @@ export function parseThread(value: unknown): ThreadSummary {
 				since: timestamp(wait.since, "thread waits"),
 			};
 		}),
+		...given("cannotOpen", input.cannotOpen, (list) =>
+			each(list, "thread preview", (item) => {
+				const shut = cloudRecord(item, "thread preview");
+				return {
+					...parseShut(shut),
+					handInId: cloudUuid(shut.handInId, "thread preview"),
+					title: words(shut.title, "thread preview"),
+				};
+			}),
+		),
 		asks: maybe(input.asks ?? null, (item) => {
 			const ask = cloudRecord(item, "thread question");
 			return {
@@ -251,14 +270,7 @@ function parseHandIn(value: unknown): ThreadHandIn {
 			each(item, "thread preview", (name) => words(name, "thread preview")),
 		),
 		...given("previewWithoutDatabase", input.previewWithoutDatabase, (item) => words(item, "thread preview")),
-		...given("cannotOpen", input.cannotOpen, (item) => {
-			const stuck = cloudRecord(item, "thread preview");
-			return {
-				kind: CANNOT_OPEN.find((kind) => kind === stuck.kind) ?? "unknown",
-				...(stuck.saw === undefined || stuck.saw === null ? {} : { saw: words(stuck.saw, "thread preview") }),
-				since: timestamp(stuck.since, "thread preview"),
-			};
-		}),
+		...given("cannotOpen", input.cannotOpen, (item) => parseShut(cloudRecord(item, "thread preview"))),
 		...given("liveGets", input.liveGets, (item) => {
 			const gets = cloudRecord(item, "thread keys");
 			return {
