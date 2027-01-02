@@ -275,7 +275,7 @@ describe("a turn with more in it than this runtime knows", () => {
 		};
 		const since = "2027-01-06T07:00:00.000Z";
 		expect(await heard({ kind: "our_server", since })).toContain("Qorpera's own server could not start it");
-		expect(await heard({ kind: "the_moon", since, later: 1 })).toContain("nobody knows why yet");
+		expect(await heard({ kind: "the_moon", since, later: 1 })).toContain("Nobody knows why yet");
 		expect(await heard(null)).not.toContain("nobody could open it");
 	});
 

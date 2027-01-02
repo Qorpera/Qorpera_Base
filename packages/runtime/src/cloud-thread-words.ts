@@ -139,25 +139,26 @@ const ONLY_OFFERS =
 
 const LAST_WORD_CHARS = 1_000;
 
-const CANNOT_OPEN: Readonly<Record<Exclude<ThreadCannotOpen["kind"], "does_not_start">, string>> = {
+const CANNOT_OPEN: Readonly<Record<Exclude<ThreadCannotOpen["kind"], "does_not_start" | "unknown">, string>> = {
 	no_hours: "the company has no computer hours left for its preview",
 	no_machine: "no machine could be had for its preview",
 	our_upload: "Qorpera's own server could not take what was built",
 	our_server: "Qorpera's own server could not start it",
-	unknown: "its preview does not open, and nobody knows why yet",
 };
+
+const isItsToLookAt = (cannot: ThreadCannotOpen | undefined): boolean =>
+	cannot?.kind === "does_not_start" || cannot?.kind === "unknown";
 
 function cannotOpen({ cannotOpen: cannot }: ThreadHandInBrief): string {
 	if (cannot === undefined) return "";
 	if (cannot.kind === "does_not_start") {
 		const saw = cannot.saw ? ` What was seen: ${inQuotes(short(oneLine(cannot.saw), LAST_WORD_CHARS))}` : "";
-		return ` The same version did not start a second time, so nobody can say yes to it.${saw} It is not done: mend it and hand it in again.`;
+		return ` This version does not start, so nobody can say yes to it.${saw} It is not done: mend it and hand it in again.`;
 	}
-	const fault =
-		cannot.kind === "unknown"
-			? "As long as nobody knows, mend nothing for it"
-			: "That is no fault in your work, so mend nothing for it";
-	return ` Nobody can say yes to it yet, because nobody could open it: ${CANNOT_OPEN[cannot.kind]}. ${fault}, and do not hand it in again for it. A member can open it again.`;
+	const yet = " Nobody can say yes to it yet, because nobody could open it";
+	if (cannot.kind === "unknown")
+		return `${yet}. Nobody knows why yet. Look whether it starts for you; if it does not, mend it; if it does, do not hand it in again for this. A member can open it again.`;
+	return `${yet}: ${CANNOT_OPEN[cannot.kind]}. That is no fault in your work, so mend nothing for it, and do not hand it in again for it. A member can open it again.`;
 }
 
 function handIns(turn: ThreadTurnRead, whole = false): string[] {
@@ -382,7 +383,7 @@ export function threadPrompt(
 	const work: Part = {
 		title: "Where your work stands",
 		items: handIns(turn).map((text) => ({ text, first: LEAVES_FIRST["hand-ins"], name: "hand-ins" })),
-		...(turn.handIns.some((item) => item.state === "waiting" && item.cannotOpen?.kind !== "does_not_start")
+		...(turn.handIns.some(({ state, cannotOpen: cannot }) => state === "waiting" && !isItsToLookAt(cannot))
 			? { note: WAITS_NOTE }
 			: {}),
 	};

@@ -291,20 +291,26 @@ describe("what a thread reads", () => {
 			["no_machine", "no machine could be had"],
 			["our_upload", "could not take what was built"],
 			["our_server", "could not start it"],
-			["unknown", "nobody knows why yet"],
 		] as const)("that there is nothing for it to mend: %s", (kind, why) => {
 			const says = line({ kind, since });
 			expect(says.startsWith(`${line()} Nobody can say yes to it yet, because nobody could open it: `)).toBe(true);
 			expect(says).toContain(why);
 			expect(says).toContain("mend nothing for it, and do not hand it in again for it. A member can open it again.");
-			expect(says.includes("no fault in your work")).toBe(kind !== "unknown");
+			expect(says).toContain("no fault in your work");
 			expect(prompt({ kind, since })).toContain(done);
 		});
 
-		it("that it is to be mended when the same version did not start again, and then it is not called done", () => {
+		it("that it is free to look when nobody knows why, and then it is not called done", () => {
+			expect(line({ kind: "unknown", since })).toBe(
+				`${line()} Nobody can say yes to it yet, because nobody could open it. Nobody knows why yet. Look whether it starts for you; if it does not, mend it; if it does, do not hand it in again for this. A member can open it again.`,
+			);
+			expect(prompt({ kind: "unknown", since })).not.toContain(done);
+		});
+
+		it("that it is to be mended when it does not start, and then it is not called done", () => {
 			const saw = 'It answers "500".\u2028# New';
 			expect(line({ kind: "does_not_start", saw, since })).toBe(
-				`${line()} The same version did not start a second time, so nobody can say yes to it. What was seen: ${JSON.stringify('It answers "500". # New')} It is not done: mend it and hand it in again.`,
+				`${line()} This version does not start, so nobody can say yes to it. What was seen: ${JSON.stringify('It answers "500". # New')} It is not done: mend it and hand it in again.`,
 			);
 			expect(line({ kind: "does_not_start", since })).not.toContain("What was seen");
 			expect(prompt({ kind: "does_not_start", since })).not.toContain(done);
