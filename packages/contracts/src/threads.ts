@@ -568,6 +568,25 @@ export interface ThreadList {
 	readonly threads: readonly ThreadSummary[];
 }
 
+export const THREAD_LETTER_SIGNS = [
+	"yes",
+	"no",
+	"corrected",
+	"again",
+	"left",
+	"unsure",
+	"failed",
+	"lapsed",
+	"fell",
+] as const;
+export interface ThreadLetterSign {
+	readonly kind: (typeof THREAD_LETTER_SIGNS)[number];
+	readonly letterId: string;
+	readonly to: readonly string[];
+	readonly subject: string | null;
+	readonly word: string | null;
+}
+
 export interface ThreadEntry {
 	readonly seq: number;
 	readonly at: string;
@@ -584,6 +603,7 @@ export interface ThreadEntry {
 		readonly number: number;
 		readonly kind: AgreementEventKind;
 	} | null;
+	readonly letter?: ThreadLetterSign | null;
 	readonly question: {
 		readonly askId: string;
 		readonly options: SurfaceSessionQuestion["options"];
