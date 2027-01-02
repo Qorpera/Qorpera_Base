@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BrokerCodingEnvironment } from "../../../deploy/coding-worker/coding-environment.ts";
-import { CodingRepositoryRefused } from "../../runner-orchestrator/src/coding-command-secrets.ts";
+import { CodingRepositoryRefused, CodingSessionRefused } from "../../runner-orchestrator/src/coding-command-secrets.ts";
 import {
 	CloudSecretBroker,
 	type CloudSecretBrokerAuthority,
@@ -50,7 +50,13 @@ function unusedAuthority(): CloudSecretBrokerAuthority {
  * versions of API_KEY with the `masked` values when given, and the executor's client for it on the shared public
  * origin. */
 async function fixture(
-	options: { refuse?: boolean; refuses?: string; masked?: readonly string[]; serves?: typeof repository } = {},
+	options: {
+		refuse?: boolean;
+		refuses?: string;
+		masked?: readonly string[];
+		serves?: typeof repository;
+		notReleased?: readonly Record<string, unknown>[];
+	} = {},
 ) {
 	const companyId = randomUUID();
 	const environmentId = randomUUID();
@@ -80,6 +86,7 @@ async function fixture(
 			environmentId,
 			workerId: request.workerId,
 			repository: options.serves ?? repository,
+			...(options.notReleased ? { notReleased: options.notReleased } : {}),
 			secrets,
 			...(maskSecrets ? { maskSecrets } : {}),
 		};
@@ -134,6 +141,19 @@ describe("a coding session's environment through the executor's broker client", 
 		await expectUnavailable(f.environment.environment({ ...f.scope, repository: "surfaces/portal" }, signal()));
 	});
 
+	it("carries the names and ids of secrets that are not released, for a repository of a thread only", async () => {
+		const secretId = randomUUID();
+		const f = await fixture({
+			serves: { host: "qorpera", owner: "surfaces", name: "shop", baseBranch: "main" },
+			notReleased: [{ name: "PORTAL_KEY", secretId }],
+		});
+		const asked = await f.environment.environment({ ...f.scope, repository: "surfaces/shop" }, signal());
+		expect(asked.notReleased).toEqual({ PORTAL_KEY: secretId });
+		expect(Object.keys(asked.environment)).toEqual(Object.keys(asked.secretIds ?? {}));
+		expect(asked.environment).not.toHaveProperty("PORTAL_KEY");
+		expect(await f.environment.environment(f.scope, signal())).not.toHaveProperty("notReleased");
+	});
+
 	it("knows a repository that is refused from a vault that does not answer", async () => {
 		const ask = async (refuses: string, repository?: string) => {
 			const f = await fixture({ refuses });
@@ -145,10 +165,24 @@ describe("a coding session's environment through the executor's broker client", 
 		expect(gone).toBeInstanceOf(CodingRepositoryRefused);
 		expect(gone).toMatchObject({ repository: "surfaces/shop", why: "taken_off", message: UNAVAILABLE });
 		for (const [refuses, repository] of [
-			["coding repository is unavailable to this session", undefined],
+			["coding repository grant is unavailable", undefined],
+			["coding session is unavailable to this broker", undefined],
 			["coding session is unavailable to this broker", "surfaces/shop"],
 		] as const) {
 			const error = await ask(refuses, repository).catch((failure: unknown) => failure);
+			expect(error).not.toBeInstanceOf(CodingRepositoryRefused);
+			expect((error as Error).message).toBe(UNAVAILABLE);
+			expect(error).toBeInstanceOf(CodingSessionRefused);
+		}
+	});
+
+	it("does not take a failure of the vault for a refusal", async () => {
+		for (const repository of [undefined, "surfaces/shop"]) {
+			const f = await fixture({ refuses: "the database is away" });
+			const error = await f.environment
+				.environment({ ...f.scope, ...(repository ? { repository } : {}) }, signal())
+				.catch((failure: unknown) => failure);
+			expect(error).not.toBeInstanceOf(CodingSessionRefused);
 			expect(error).not.toBeInstanceOf(CodingRepositoryRefused);
 			expect((error as Error).message).toBe(UNAVAILABLE);
 		}

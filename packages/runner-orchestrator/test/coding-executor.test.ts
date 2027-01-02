@@ -3010,9 +3010,17 @@ describe("the coding executor over a thread's round", () => {
 		["is over by this machine's clock", { leaseUntil: new Date(Date.now() - 1000).toISOString() }],
 	])("ends nothing on a claim that %s", async (_what, claim) => {
 		const r = round();
-		Object.assign(r.world.claim, claim);
+		Object.assign(r.world.claim, { thread: thread() }, claim);
 		await expect(r.run()).rejects.toThrow("Invalid coding claim");
 		expect(r.order()).toEqual(["claim_coding_session"]);
+	});
+
+	it("leaves a turn of no thread to be claimed again when it cannot read the claim", async () => {
+		const r = round();
+		Object.assign(r.world.claim, { thread: null, harness: "another one" });
+		await expect(r.run()).rejects.toThrow("Invalid coding claim");
+		expect(r.order()).toEqual(["claim_coding_session"]);
+		expect(r.reported).toEqual([]);
 	});
 
 	it("says where the things are before the turn begins, and answers every hand-in before it completes", async () => {

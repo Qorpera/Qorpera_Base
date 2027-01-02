@@ -1,7 +1,14 @@
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { CLOUD_MACHINE_HOME, CODING_GUEST } from "@qorpera/contracts";
 import { describe, expect, it, vi } from "vitest";
-import { refusedSecretsWords, withChannelWords } from "../src/coding-channel-proxy.ts";
+import {
+	commandThatOnlySays,
+	commandWithoutSecretsWords,
+	refusedSecretsWords,
+	withCommandWords,
+} from "../src/coding-channel-proxy.ts";
+import { CodingSessionRefused } from "../src/coding-command-secrets.ts";
 import {
 	CODING_MACHINE_CHANNEL,
 	codingMachineChannelCommand,
@@ -146,19 +153,19 @@ describe("what a turn hears when a repository's secrets are gone", () => {
 	const portal = { repository: "surfaces/portal", why: "taken_off", hadSecrets: true } as const;
 	const words = refusedSecretsWords([portal]);
 	const event = (method: string, params: Record<string, unknown>) => JSON.stringify({ method, params });
-	const heard = async (lines: readonly string[]) => {
-		const said = vi.fn();
+	const heard = async (lines: readonly string[], processId = "p1") => {
+		const said = vi.fn(() => words);
 		const out: string[] = [];
 		const given = (async function* () {
 			yield* lines;
 		})();
-		for await (const line of withChannelWords(given, words, said)) out.push(line);
+		for await (const line of withCommandWords(given, new Map([[processId, said]]))) out.push(line);
 		return { out, said };
 	};
 	const notice = (processId: string, stream: string) =>
 		event("process/output", { processId, stream, chunk: Buffer.from(words).toString("base64") });
 
-	it("stands once in the error output of the first command, before anything it says", async () => {
+	it("stands once in the error output of its command, before anything that one says", async () => {
 		const lines = [
 			JSON.stringify({ id: 1, result: {} }),
 			'not json but "process/output"',
@@ -183,8 +190,58 @@ describe("what a turn hears when a repository's secrets are gone", () => {
 		expect((await heard([silent])).out).toEqual([notice("p1", "stderr"), silent]);
 		const terminal = event("process/output", { processId: "p1", stream: "pty", chunk: "aGk=" });
 		expect((await heard([terminal])).out).toEqual([notice("p1", "pty"), terminal]);
-		const none = await heard([JSON.stringify({ id: 1, result: {} })]);
+		const other = event("process/exited", { processId: "p2", exitCode: 0 });
+		const none = await heard([JSON.stringify({ id: 1, result: {} }), other]);
+		expect(none.out).toHaveLength(2);
 		expect(none.said).not.toHaveBeenCalled();
+	});
+
+	it("says nothing when another command said it meanwhile", async () => {
+		const silent = event("process/exited", { processId: "p1", exitCode: 0 });
+		const given = (async function* () {
+			yield silent;
+		})();
+		const out: string[] = [];
+		for await (const line of withCommandWords(given, new Map([["p1", () => refusedSecretsWords([])]])))
+			out.push(line);
+		expect(out).toEqual([silent]);
+	});
+
+	it("turns a command that may not start into one that only says why, and ends with 126", async () => {
+		const start = {
+			id: 4,
+			method: "process/start",
+			params: {
+				processId: "p4",
+				argv: ["/bin/bash", "-c", "rm -rf build"],
+				cwd: "file:///company",
+				env: {},
+				tty: true,
+				arg0: "bash",
+			},
+		};
+		const away = commandWithoutSecretsWords(new Error("CODING_ENVIRONMENT_UNAVAILABLE"));
+		expect(away).toContain("gives no answer, and no earlier one counts any more");
+		expect(away).toContain("Nothing was refused");
+		const said = JSON.parse(commandThatOnlySays(JSON.stringify(start), `${away}'$(id)'`)) as typeof start;
+		expect(said).toMatchObject({
+			id: 4,
+			method: "process/start",
+			params: { processId: "p4", cwd: "file:///company", tty: false },
+		});
+		expect(JSON.stringify(said)).not.toContain("rm -rf");
+		const [program, ...args] = said.params.argv;
+		const ran = spawnSync(program as string, args, { encoding: "utf8" });
+		expect([ran.status, ran.stdout, ran.stderr]).toEqual([126, "", `${away}'$(id)'`]);
+
+		const over = commandWithoutSecretsWords(new CodingSessionRefused());
+		expect(over).toContain("refuses this turn its secrets");
+		expect(over).not.toContain("Nothing was refused");
+
+		const large = commandWithoutSecretsWords(new Error("CODING_ENVIRONMENT_TOO_LARGE"));
+		expect(large).toContain("(CODING_ENVIRONMENT_TOO_LARGE)");
+		expect(large).not.toContain("does not answer");
+		expect(commandWithoutSecretsWords(new Error("connect to 10.0.0.1 failed"))).not.toContain("10.0.0.1");
 	});
 });
 

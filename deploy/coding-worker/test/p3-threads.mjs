@@ -94,6 +94,14 @@ export async function nextRound(db, { threadId, workerId, number, turn, drops = 
 	]));
 }
 
+const idsOf = (secrets) => secrets.map(({ id }) => quote(id)).join(", ");
+export const releases = (db, ids, secrets) =>
+	db.psql(asPlatform([`insert into public.qorpera_thread_secrets(secret_id, profile_id, name, seen_version, released_version, released_at, released_by)
+		select id, profile_id, upper(secret_name), current_version, current_version, clock_timestamp(), 'The proof' from public.qorpera_cloud_secrets where profile_id = ${quote(ids.profileId)} and id in (${idsOf(secrets)})
+		on conflict (secret_id) do update set released_version = excluded.released_version, released_at = excluded.released_at, released_by = excluded.released_by;`]));
+export const holdsBack = (db, secrets) =>
+	db.psql(asPlatform([`update public.qorpera_thread_secrets set released_version = null, released_at = null, released_by = null where secret_id in (${idsOf(secrets)});`]));
+
 export const takesOff = (db, ids, slug) =>
 	db.psql(`begin;\nset local session_replication_role = replica;\nupdate public.qorpera_surfaces set status = 'archived' where profile_id = ${database.quote(ids.profileId)} and slug = ${database.quote(slug)};\ncommit;`);
 

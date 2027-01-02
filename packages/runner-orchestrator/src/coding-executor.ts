@@ -930,8 +930,9 @@ export class CloudCodingExecutor {
 		try {
 			claim = parseCodingSessionClaim(value);
 		} catch (error) {
-			// WHY: a lease that is over by this clock says nothing about the claim. The turn is left to be claimed again.
-			if (error instanceof CodingClaimLapsed) throw error;
+			// WHY: a lease that is over by this clock says nothing about the claim. And one release that reads claims wrongly
+			// must not fail the waiting turns of every company: only a thread's turn ends here, the others wait for the repair.
+			if (error instanceof CodingClaimLapsed || !isRecord(value) || !value.thread) throw error;
 			this.#reported("claim", error);
 			if (!(await this.#endsUnread(value, signal))) throw error;
 			return { state: "claimed", turn: Promise.resolve("failed") };

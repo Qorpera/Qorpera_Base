@@ -1189,6 +1189,7 @@ export class HttpCloudSecretBrokerService {
 						environment: { ...environment.environment },
 						mask: [...environment.mask],
 						...(environment.secretIds ? { secretIds: { ...environment.secretIds } } : {}),
+						...(environment.notReleased ? { notReleased: { ...environment.notReleased } } : {}),
 					};
 				},
 			},

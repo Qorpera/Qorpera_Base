@@ -807,6 +807,16 @@ interface SurfaceNativeAppDeploymentInput {
 	readonly envSpec: Readonly<Record<string, string>>;
 }
 
+// WHY: an answer that cannot be read must not count as none, or a thread's unread code would be signed in to a database nobody has named.
+function parseThreadDatabase(value: unknown): { readonly reads: string | null } | null {
+	if (value === undefined) return null;
+	const reads = typeof value === "object" && value !== null ? (value as { reads?: unknown }).reads : undefined;
+	if (reads !== null && typeof reads !== "string") {
+		throw new Error("Surface native site deployment register returned an invalid thread database");
+	}
+	return { reads };
+}
+
 async function registerSurfaceNativeDeployment(
 	control: SurfaceCodeHostControl,
 	input: {
@@ -816,6 +826,7 @@ async function registerSurfaceNativeDeployment(
 		readonly title: string | null;
 		readonly promoteLive: boolean;
 		readonly checkPublicPromote?: boolean;
+		readonly knowsThreadDatabase?: boolean;
 		readonly native: SurfacePreviewBuiltManifest;
 		readonly app?: SurfaceNativeAppDeploymentInput;
 	},
@@ -826,6 +837,7 @@ async function registerSurfaceNativeDeployment(
 	readonly siteSlug: string;
 	readonly deploymentId: string | null;
 	readonly deploymentState: string | null;
+	readonly threadDatabase: { readonly reads: string | null } | null;
 }> {
 	const args: Record<string, unknown> = {
 		p_surface_id: input.surfaceId,
@@ -841,6 +853,10 @@ async function registerSurfaceNativeDeployment(
 	};
 	if (input.checkPublicPromote === true) {
 		args.p_check_public_promote = true;
+	}
+	// WHY: a database from before the rule does not know this argument and would refuse the whole call, so it is sent only where the settings say that there is a rule.
+	if (input.knowsThreadDatabase === true) {
+		args.p_knows_thread_database = true;
 	}
 	if (input.app) {
 		args.p_kind = input.app.kind;
@@ -862,6 +878,7 @@ async function registerSurfaceNativeDeployment(
 		siteSlug?: unknown;
 		slug?: unknown;
 		deploymentId?: unknown;
+		threadDatabase?: unknown;
 	} | null;
 	if (!raw || typeof raw !== "object") {
 		throw new Error("Surface native site deployment register returned an invalid answer");
@@ -881,7 +898,14 @@ async function registerSurfaceNativeDeployment(
 	if (input.app && !deploymentId) {
 		throw new Error("Surface native app deployment register did not return deploymentId");
 	}
-	return { versionId, siteId, siteSlug, deploymentId, deploymentState };
+	return {
+		versionId,
+		siteId,
+		siteSlug,
+		deploymentId,
+		deploymentState,
+		threadDatabase: parseThreadDatabase(raw.threadDatabase),
+	};
 }
 
 function createControlPlaneBridge(control: SurfaceCodeHostControl) {
@@ -2169,6 +2193,7 @@ export class SurfaceCodeHostWorker {
 					title: input.title,
 					promoteLive: false,
 					checkPublicPromote: input.promoteLive,
+					knowsThreadDatabase: siteRuntimeFound && rawSiteRuntime.threadDatabaseRule === true,
 					native,
 					app: { ...appMeta, upstreamAddr: null },
 				},
@@ -2185,7 +2210,7 @@ export class SurfaceCodeHostWorker {
 				...(directLoginGeneration !== undefined ? { directLoginGeneration } : {}),
 				targetEnv: input.promoteLive ? "prod" : "dev",
 				hasRuntimeSecrets,
-				linkedDatabaseName,
+				linkedDatabaseName: registered.threadDatabase ? registered.threadDatabase.reads : linkedDatabaseName,
 				nativeEdge,
 				signal,
 			});

@@ -505,6 +505,16 @@ describe("surfaces contracts", () => {
 		});
 		expect("startedWithout" in all || "startedWithout" in (all.kept ?? {})).toBe(false);
 		expect(() => parseSurfacePreviewFrameState({ ...failed, startedWithout: "STRIPE_KEY" })).toThrow();
+		const database = parseSurfacePreviewFrameState({
+			...failed,
+			startedWithoutDatabase: "shop_db",
+			kept: { ...kept, startedWithoutDatabase: "shop_db" },
+		});
+		expect([database.startedWithoutDatabase, database.kept?.startedWithoutDatabase]).toEqual(["shop_db", "shop_db"]);
+		expect(
+			"startedWithoutDatabase" in parseSurfacePreviewFrameState({ ...failed, startedWithoutDatabase: null }),
+		).toBe(false);
+		expect(() => parseSurfacePreviewFrameState({ ...failed, startedWithoutDatabase: ["shop_db"] })).toThrow();
 	});
 
 	it("parses write_file ops that reference a stored folder file", () => {
