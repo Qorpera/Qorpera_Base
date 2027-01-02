@@ -83,6 +83,7 @@ function sdkRpcs(f: { cloud: Cloud }): string[] {
 	return rpcNames(f).filter(
 		(name) =>
 			name !== "qorpera_list_review_rules" &&
+			name !== "qorpera_read_mail_choices" &&
 			!name.startsWith("qorpera_member_mail_") &&
 			name !== "qorpera_member_digital_post" &&
 			name !== "qorpera_member_interface_pages" &&
@@ -230,6 +231,7 @@ describe("settings session lifecycle", () => {
 				rpcNames(f).filter(
 					(name) =>
 						name !== "qorpera_list_review_rules" &&
+						name !== "qorpera_read_mail_choices" &&
 						name !== "qorpera_read_works_for" &&
 						name !== "qorpera_get_member_phone_settings",
 				),

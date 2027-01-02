@@ -13,7 +13,7 @@ import {
 	type WebLoginTroubles,
 } from "../src/cloud/login-troubles.ts";
 import type { MemberNotification } from "../src/cloud/member-notifications.ts";
-import { setLanguagePreference } from "../src/ui/preferences.ts";
+import { setLanguagePreference, setTimeZonePreference } from "../src/ui/preferences.ts";
 import { fixture, id, profileA, timestamp, userA, userB } from "./fixtures.ts";
 import "./register-lazy.ts";
 
@@ -67,6 +67,7 @@ function setup(first: readonly LoginTrouble[] | undefined) {
 		continueOn: vi.fn<WebLoginTroubles["continueOn"]>(async (ids) => ({ troubles: [], continued: ids })),
 		leaveOff: vi.fn<WebLoginTroubles["leaveOff"]>(async () => []),
 		tellLanguage: vi.fn<WebLoginTroubles["tellLanguage"]>(async () => true),
+		tellTimeZone: vi.fn<WebLoginTroubles["tellTimeZone"]>(async () => true),
 	};
 	const settings = vi.fn();
 	const view = new LoginLine(client, new AbortController().signal, settings);
@@ -363,6 +364,23 @@ describe("the line about a login", () => {
 		expect(client.tellLanguage.mock.calls).toEqual([["en"], ["en"], ["da"]]);
 	});
 
+	it("tells the platform the zone the app shows times in, once, and again when it changes", async () => {
+		setTimeZonePreference("Europe/Copenhagen");
+		const { client } = setup([]);
+		expect(client.tellTimeZone).not.toHaveBeenCalled();
+		client.tellTimeZone.mockRejectedValueOnce(new Error("offline"));
+		await vi.advanceTimersByTimeAsync(180_000);
+		expect(client.tellTimeZone.mock.calls).toEqual([["Europe/Copenhagen"], ["Europe/Copenhagen"]]);
+		client.tellTimeZone.mockResolvedValueOnce(false);
+		setTimeZonePreference("Asia/Tokyo");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(client.tellTimeZone).toHaveBeenCalledTimes(3);
+		setTimeZonePreference("Europe/Copenhagen");
+		await vi.advanceTimersByTimeAsync(120_000);
+		expect(client.tellTimeZone.mock.calls.slice(2)).toEqual([["Asia/Tokyo"]]);
+		setTimeZonePreference("system");
+	});
+
 	it("keeps what it knew when a read fails, and stops asking a database without it", async () => {
 		const { client, view } = setup([refused()]);
 		await vi.advanceTimersByTimeAsync(0);
@@ -383,7 +401,13 @@ describe("the line about a login", () => {
 		const list = vi.fn<WebLoginTroubles["list"]>(async () => [refused()]);
 		const changed = vi.fn();
 		const view = new LoginLine(
-			{ list, continueOn: vi.fn(), leaveOff: vi.fn(), tellLanguage: async () => true },
+			{
+				list,
+				continueOn: vi.fn(),
+				leaveOff: vi.fn(),
+				tellLanguage: async () => true,
+				tellTimeZone: async () => true,
+			},
 			new AbortController().signal,
 			vi.fn(),
 			changed,
@@ -450,6 +474,16 @@ describe("what the database says", () => {
 	}
 	const sent = (transport: { mock: { calls: unknown[][] } }) =>
 		JSON.parse(String((transport.mock.calls[0]![1] as RequestInit).body));
+
+	it("tells the zone as it is, and takes an unknown one or an older database for an answer", async () => {
+		const error = (code: string, status: number) => () => Response.json({ code, message: "no" }, { status });
+		const zone = connect(() => new Response("null", { headers: { "content-type": "application/json" } }));
+		expect(await zone.client.tellTimeZone("Europe/Copenhagen")).toBe(true);
+		expect(sent(zone.transport)).toEqual({ p_time_zone: "Europe/Copenhagen" });
+		expect(await connect(error("22023", 400)).client.tellTimeZone("Mars/Base")).toBe(true);
+		expect(await connect(error("PGRST202", 404)).client.tellTimeZone("Europe/Copenhagen")).toBe(false);
+		await expect(connect(error("57014", 500)).client.tellTimeZone("Europe/Copenhagen")).rejects.toThrow();
+	});
 
 	it("is read whole, without a kind of trouble this app does not know", async () => {
 		const { client } = connect(() =>

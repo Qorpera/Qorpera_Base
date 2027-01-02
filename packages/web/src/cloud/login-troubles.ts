@@ -43,6 +43,7 @@ export interface WebLoginTroubles {
 		signal?: AbortSignal,
 	): Promise<{ readonly troubles: readonly LoginTrouble[]; readonly continued: readonly string[] }>;
 	tellLanguage(language: "en" | "da"): Promise<boolean>;
+	tellTimeZone(timeZone: string): Promise<boolean>;
 	leaveOff(
 		automationIds: readonly string[],
 		login: string | null,
@@ -164,6 +165,16 @@ export function createWebLoginTroubles(
 				() => true,
 				(error: unknown) => {
 					if (error instanceof CloudRpcError && error.missing) return false;
+					throw error;
+				},
+			),
+		tellTimeZone: (timeZone) =>
+			rpc("qorpera_tell_app_time_zone", { p_time_zone: timeZone }).then(
+				() => true,
+				(error: unknown) => {
+					if (error instanceof CloudRpcError && error.missing) return false;
+					// WHY: a zone the database does not know stays unknown however often it is told.
+					if (error instanceof CloudRpcError && error.code === "22023") return true;
 					throw error;
 				},
 			),

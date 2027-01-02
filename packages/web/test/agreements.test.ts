@@ -59,7 +59,7 @@ describe("what we have promised somebody outside", () => {
 	it("passes over what it does not know yet, and still shows the rest", () => {
 		const later = JSON.parse(JSON.stringify(EXAMPLE));
 		later.standing[0].happened.push({
-			kind: "unreached",
+			kind: "not_known_yet",
 			by: "Qorpera",
 			says: null,
 			at: ONE.happened[0]!.at,
