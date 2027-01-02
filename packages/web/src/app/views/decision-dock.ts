@@ -615,6 +615,7 @@ export class DecisionDock {
 			"section",
 			{ class: "auth-card action-review-card" },
 			h("h3", { class: "review-headline" }, current.title),
+			h("p", null, t("No other agent has tried these changes.")),
 			current.publishNotice ? h("p", null, current.publishNotice) : null,
 			current.error ? h("p", { class: "review-failed", role: "alert" }, current.error) : null,
 			actions,

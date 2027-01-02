@@ -1137,6 +1137,7 @@ export const SURFACES: Record<string, string> = {
 	"Review {surface}": "Gennemgå {surface}",
 	"Approve changes": "Godkend ændringer",
 	"Approve and publish": "Godkend og udgiv",
+	"No other agent has tried these changes.": "Ingen anden agent har prøvet ændringerne.",
 	"Approval also publishes changes on {surfaces}.": "Godkendelsen udgiver også ændringer på {surfaces}.",
 	"The changes have been updated. Review them again before approving.":
 		"Ændringerne er opdateret. Gennemgå dem igen, før du godkender.",
