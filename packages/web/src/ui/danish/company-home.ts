@@ -196,4 +196,8 @@ export const COMPANY_HOME: Record<string, string> = {
 	"Nothing yet. What the company makes stands here once there is something to see.":
 		"Intet endnu. Det, virksomheden laver, står her, så snart der er noget at se.",
 	"Show all {count}": "Vis alle {count}",
+	"Letter from {name}": "Brev fra {name}",
+	"{count} letters without an answer since {time}.": "{count} breve uden svar siden {time}.",
+	"Without an answer since {time}.": "Uden svar siden {time}.",
+	"“{words}”": "»{words}«",
 };

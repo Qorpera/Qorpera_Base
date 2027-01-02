@@ -26,6 +26,8 @@
 a.session-row { color: var(--text); text-decoration: none; }
 div.session-row:hover { background: none; }
 .session-row-figure { display: grid; place-items: center; width: 26px; height: 26px; flex: none; }
+.session-row-letter { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 8px; background: var(--hover); color: var(--text-muted); }
+.session-row-letter .icon { width: 15px; height: 15px; }
 .session-row-copy { display: grid; flex: 1; min-width: 0; gap: 1px; }
 .session-row-copy strong {
 	overflow: hidden; font-size: 13px; font-weight: 620; line-height: 17px; text-overflow: ellipsis; white-space: nowrap;
