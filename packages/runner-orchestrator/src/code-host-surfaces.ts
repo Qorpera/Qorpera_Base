@@ -748,8 +748,23 @@ export async function rebaseSessionChanges(
 				// WHY: not `reset --hard`, which adds a line to the worktree's own HEAD log. The session's machine only ever appends to
 				// that log, without reading it, and the company folder takes no write over a version the machine has not read: its
 				// next commit could not be saved.
-				const follow = (commit: string) =>
-					run.git(wtAdmin, [`--work-tree=${wtTree}`, "read-tree", "--reset", "-u", commit]);
+				const follow = async (commit: string) => {
+					// WHY: read-tree writes every file whose time is not the one in the index, and the folder gives each its own. What is
+					// written anew has a version the session has not read, though its text is the same. If the refresh fails or takes
+					// too long, all are written. It gets no KILL: git takes its lock away only at TERM.
+					await run.command([
+						"timeout",
+						"60",
+						run.layout.git,
+						"--no-replace-objects",
+						`--git-dir=${wtAdmin}`,
+						`--work-tree=${wtTree}`,
+						"update-index",
+						"-q",
+						"--refresh",
+					]);
+					return await run.git(wtAdmin, [`--work-tree=${wtTree}`, "read-tree", "--reset", "-u", commit]);
+				};
 				// WHY: On failure, CAS-rollback the ref and best-effort restore oldTip; if restore fails too, mark worktree_unsafe so half-checked-out files aren't mistaken for untouched.
 				const followed = await follow(cursor);
 				if (followed.status !== 0) {
