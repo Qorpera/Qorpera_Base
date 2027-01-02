@@ -240,7 +240,10 @@ describe("the secrets of its things", () => {
 
 describe("a turn with more in it than this runtime knows", () => {
 	it("gives the thread the very text its reviewer judges by", async () => {
-		const f = await threadTurnFixture({ turn: { resumes: null } as never, review: awayReviewer([]) });
+		const f = await threadTurnFixture({
+			turn: { resumes: null } as never,
+			vision: { text: "Bikes that work.", characters: 16 },
+		});
 		await f.run();
 		expect(f.claudes[0]!.heard[0]).toContain("# What the company says of itself\n> Bikes that work.");
 	});

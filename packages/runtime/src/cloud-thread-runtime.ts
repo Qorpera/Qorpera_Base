@@ -80,6 +80,7 @@ import {
 	cloudThreadCalls,
 	parseThreadWake,
 	type ThreadTurnRead,
+	type ThreadVision,
 } from "./cloud-thread-calls.ts";
 import { CloudThreadTalk, threadDoing, threadSaid } from "./cloud-thread-talk.ts";
 import { createThreadTools, type ThreadGoalWords, threadWritesOutside } from "./cloud-thread-tools.ts";
@@ -211,6 +212,7 @@ export interface CloudThreadTurnContext {
 	readonly observability?: CloudRuntimeObservability;
 	readonly searchTool?: CloudNativeTool;
 	readonly mailTool?: CloudNativeTool;
+	readonly vision?: ThreadVision;
 	readonly review?: {
 		readonly control: CloudActionReviewControl;
 		readonly vision: string | null;
@@ -329,7 +331,7 @@ export class CloudThreadRuntime implements CloudThreadDriver {
 			initial.home,
 		);
 		const { turn: given, memoryKey } = await codingTurnRead((checked) => calls.turn(checked), signal);
-		const turn: ThreadTurnRead = { ...given, vision: context.review?.vision ?? null };
+		const turn: ThreadTurnRead = { ...given, vision: context.vision ?? "unread" };
 		context.observability?.telemetry.update({ runKind: "coding", harness: "claude-code", model: claude.model });
 
 		const submit = async (summary: string, checked: AbortSignal): Promise<void> => {

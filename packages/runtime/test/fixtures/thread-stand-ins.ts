@@ -407,6 +407,7 @@ export async function threadTurnFixture(
 		readonly round?: number;
 		readonly context?: Record<string, unknown>;
 		readonly mailTool?: CloudNativeTool;
+		readonly vision?: CloudThreadTurnContext["vision"];
 		readonly review?: CloudThreadTurnContext["review"];
 		readonly leavingMs?: number;
 		readonly stopMs?: number;
@@ -522,6 +523,7 @@ export async function threadTurnFixture(
 		wake,
 		onClaudeLimit: (at) => limits.push(at),
 		...(options.mailTool ? { mailTool: options.mailTool } : {}),
+		...(options.vision ? { vision: options.vision } : {}),
 		...(options.review ? { review: options.review } : {}),
 	};
 	return {

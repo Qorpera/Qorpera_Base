@@ -4323,18 +4323,23 @@ describe("Gemini 4 Neon conversation runs", () => {
 	});
 
 	it.each([
-		["gives a thread the saved vision once its reading is on the run's list", false],
-		["gives a thread no vision when its reading cannot be put on the run's list", true],
-	])("%s", async (_what, isRefused) => {
-		let given: unknown = "never asked";
+		["the saved vision, once its reading is on the run's list", "# Two Wheels\nWe repair bikes.\n", false],
+		["the beginning of a very long one", "We repair bikes. ".repeat(2_000), false],
+		["none when its reading cannot be put on the run's list", "# Two Wheels\nWe repair bikes.\n", true],
+		["the news that there is none", "", false],
+	])("gives a thread and its reviewer %s", async (_what, saved, isRefused) => {
+		let given: unknown;
+		let reviewed: unknown;
 		const calls: string[] = [];
 		const execute = vi.fn(async (...[, , context]: unknown[]): Promise<never> => {
 			calls.push("the thread");
-			given = (context as { review: { vision: string | null } }).review.vision;
+			const told = context as { vision: unknown; review: { vision: string | null } };
+			given = told.vision;
+			reviewed = told.review.vision;
 			throw new Error("CODING_CLAUDE_BUSY");
 		});
 		const f = await claudeFixture(async () => undefined, true, {}, "company-worker", { threads: { execute } });
-		f.folderFiles.set("QorperaOS/vision/vision.md", "# Two Wheels\nWe repair bikes.\n");
+		if (saved) f.folderFiles.set("QorperaOS/vision/vision.md", saved);
 		const original = f.pathCall.getMockImplementation()!;
 		f.pathCall.mockImplementation(async (method, args, signal) => {
 			if (
@@ -4351,9 +4356,19 @@ describe("Gemini 4 Neon conversation runs", () => {
 			return { ...wake, parentRunId: null, payload: { ...wake.payload, parentRunId: null, thread } };
 		});
 		await expect(f.runtime.execute(f.request, f.identityRoot, new AbortController().signal)).rejects.toThrow();
-		expect(given).toBe(isRefused ? null : "# Two Wheels\nWe repair bikes.");
-		expect(calls[0]).toBe("the list");
 		expect(calls.at(-1)).toBe("the thread");
+		if (!saved || isRefused) {
+			expect(given).toBe(saved ? "unread" : "none");
+			expect(reviewed).toBeNull();
+			return;
+		}
+		const whole = saved.trim();
+		const { text, characters } = given as { text: string; characters: number };
+		expect(calls[0]).toBe("the list");
+		expect(whole.startsWith(text)).toBe(true);
+		expect(characters).toBe(whole.length);
+		expect(reviewed).toBe(text === whole ? whole : `${text}\n(The text goes on. This is its beginning.)`);
+		expect(text === whole).toBe(whole.length < 16_384);
 	});
 
 	it.each([
