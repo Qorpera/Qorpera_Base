@@ -100,6 +100,7 @@ declare v_hand_in public.qorpera_thread_hand_ins;
 begin
 	perform pg_temp.lo_nearly_back();
 	v_hand_in := pg_temp.po_waits('3');
+	perform pg_temp.po_is('7: nobody has said yes to what was only tried', coalesce(v_hand_in.yes_at::text, 'nobody'), 'nobody');
 	perform pg_temp.tr_yes(v_hand_in);
 	perform pg_temp.tr_pass();
 	perform pg_temp.po_is('7: the yes before the count: the round has moved something', pg_temp.lo_counts() || ', ' || (pg_temp.tr_hand_in('shop')).state, 'moved {approved}, empty 0, waited 0, at_work, goes on, landing');
@@ -166,10 +167,35 @@ end $$;
 rollback to savepoint lo_ready;
 
 do $$
+declare v_hand_in public.qorpera_thread_hand_ins; v_yes_first boolean;
+begin
+	foreach v_yes_first in array array[true, false] loop
+		begin
+			perform pg_temp.lo_nearly_back();
+			v_hand_in := pg_temp.po_waits('3');
+			if not v_yes_first then perform pg_temp.tr_pass(); end if;
+			perform pg_temp.tr_yes(v_hand_in); perform pg_temp.tr_pass();
+			if not v_yes_first then perform pg_temp.tr_merged('landed', '1', 'a'); perform pg_temp.tr_adds(null, null); end if;
+			perform pg_temp.po_is('13: the yes counts in the round it falls in: ' || v_yes_first, (pg_temp.tr_round()).moved::text || ' ' || (pg_temp.tr_hand_in('shop')).state, '{approved} ' || case when v_yes_first then 'landing' else 'landed' end);
+			if v_yes_first then perform pg_temp.tr_merged('landed', '1', 'a'); end if;
+			perform pg_temp.tr_adds(null, null);
+			perform pg_temp.po_is('13: that the work has landed is no second yes: ' || v_yes_first, pg_temp.lo_counts() || ', ' || (pg_temp.tr_hand_in('shop')).state, 'nothing {}, empty 1, waited 0, at_work, rests, landed');
+			perform pg_temp.tr_dana(format('select public.qorpera_publish_surface(%L)', pg_temp.cis('shop'))); perform pg_temp.tr_published('a');
+			perform pg_temp.tr_adds(null, null);
+			perform pg_temp.po_is('13: that it is live counts as it always has, and the yes no more: ' || v_yes_first, pg_temp.lo_counts() || ', ' || (pg_temp.tr_hand_in('shop')).state, 'moved {live}, empty 0, waited 0, at_work, goes on, live');
+			perform pg_temp.tr_adds(null, null);
+			perform pg_temp.po_is('13: and only once: ' || v_yes_first, pg_temp.lo_counts(), 'nothing {}, empty 1, waited 0, at_work, rests');
+			raise exception 'undone' using errcode = 'LO000';
+		exception when sqlstate 'LO000' then null; end;
+	end loop;
+end $$;
+rollback to savepoint lo_ready;
+
+do $$
 declare v_role text; v_call text;
 begin
 	foreach v_role in array array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker'] loop
 		foreach v_call in array array['public.qorpera_thread_shut(public.qorpera_threads)', 'public.qorpera_thread_lands(uuid)', 'public.qorpera_thread_held_up(uuid)'] loop
-			perform pg_temp.base_assert(not has_function_privilege(v_role, v_call, 'execute'), '13: ' || v_role || ' may call ' || v_call); end loop; end loop;
+			perform pg_temp.base_assert(not has_function_privilege(v_role, v_call, 'execute'), '14: ' || v_role || ' may call ' || v_call); end loop; end loop;
 end $$;
 rollback;

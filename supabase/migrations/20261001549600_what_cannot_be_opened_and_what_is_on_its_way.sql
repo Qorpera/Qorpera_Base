@@ -6,6 +6,9 @@ begin
 		raise exception '20261001549600_what_cannot_be_opened_and_what_is_on_its_way is already applied' using errcode = '55000'; end if;
 end $$;
 
+alter table public.qorpera_thread_hand_ins add column yes_at timestamptz;
+comment on column public.qorpera_thread_hand_ins.yes_at is '20261001549600: when somebody last said yes to it. changed_at is set anew when it lands.';
+
 create function public.qorpera_thread_shut(p_thread public.qorpera_threads)
 returns jsonb language sql stable security definer set search_path = '' as $$
 	select coalesce(jsonb_agg(jsonb_build_object('handInId', hand_in.id, 'title', hand_in.title) || cannot.open order by cannot.open ->> 'since', hand_in.id), '[]')
@@ -50,7 +53,9 @@ declare
 		-- WHY: whoever comes first, the yes or the count: the work that got it has moved the goal once. Until it is in, it holds the thread up like one that waits, or a landing that hangs would let it run without a rest.
 		array['public.qorpera_thread_moved(public.qorpera_threads,timestamptz,timestamptz)', $p$then 'letter' end$p$, $p$then 'letter' end,
 		case when exists (select 1 from public.qorpera_thread_hand_ins as piece where piece.thread_id = p_thread.id and piece.state in ('landing', 'landed')
-			and piece.changed_at > p_from and piece.changed_at <= p_to) then 'approved' end$p$],
+			and piece.yes_at > p_from and piece.yes_at <= p_to) then 'approved' end$p$],
+		array['public.qorpera_thread_hand_in_syncs(uuid)', 'update public.qorpera_thread_hand_ins set state = v_state, changed_at = clock_timestamp(), told_at = clock_timestamp() where',
+			'update public.qorpera_thread_hand_ins set state = v_state, changed_at = clock_timestamp(), told_at = clock_timestamp(), yes_at = case v_state when ''landing'' then clock_timestamp() else yes_at end where'],
 		array['public.qorpera_thread_round_ends(bigint,timestamptz)', E'\tperform public.qorpera_thread_platform_notes(v_thread.id, ''round_ended'', case when v_ended = ''stopped''\n',
 			E'\tv_waits := v_waits or v_ended = ''nothing'' and v_counted and public.qorpera_thread_lands(v_thread.id);\n\tperform public.qorpera_thread_platform_notes(v_thread.id, ''round_ended'', case when v_ended = ''stopped''\n'],
 		array['public.qorpera_threads_company_pass(uuid,timestamptz)', E'\t\tor exists (select 1 from public.qorpera_thread_entries as word where word.thread_id = thread.id and word.kind in (''landed'', ''undone'', ''dropped'')',
