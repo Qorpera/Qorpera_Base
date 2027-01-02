@@ -40,6 +40,7 @@ import {
 } from "../src/app/thread-words.ts";
 import { attachThreads, type ThreadSurfaces, Threads, threadsOn } from "../src/app/threads.ts";
 import { NewThread } from "../src/app/views/new-thread.ts";
+import { SessionList } from "../src/app/views/session-list.ts";
 import { SessionRail } from "../src/app/views/session-rail.ts";
 import { sessionCrew } from "../src/app/views/surface-crew.ts";
 import { threadRows } from "../src/app/views/thread-list.ts";
@@ -3107,6 +3108,65 @@ describe("the list", () => {
 			expect(line(2, [promise(), promise({ agreementId: id(881) })])).toBe("2 agreements wait for your answer");
 			expect(line(2, [promise()])).toBe("2 things wait for you");
 			expect(line(1, [promise({ needsYou: false })])).toBe("1 thing waits for you");
+			const both = {
+				...waits,
+				needsYou: 2,
+				waits: [{ handInId: SITE.handInId, title: "Prices", before: 0, since: back(90) }],
+			};
+			for (const wordOf of [null, undefined])
+				expect(threadStands(thread({ ...both, wordOf }), NOW, 1).doing).toMatch(
+					/^2 things wait for you, the oldest since .*\. It does nothing more until then\.$/,
+				);
+		});
+
+		it("tells one truth in the list: an agreement once, and nobody at work only where nobody is", async () => {
+			const controller = await company();
+			const agreements = new CompanyAgreements(
+				{ read: async () => ({ ...EXAMPLE, standing: [promise()] }), answer: vi.fn() },
+				controller.signal,
+			);
+			attachAgreements(controller, agreements);
+			agreements.setActive(true);
+			await settle();
+			const need = {
+				kind: "agreement",
+				title: "Look at the kitchen",
+				what: null,
+				count: 1,
+				surfaceSlug: null,
+				surfaceTitle: null,
+				sessionId: promise().agreementId,
+				conversationId: null,
+				staffAgentId: null,
+				since: back(5),
+			};
+			const view = {
+				working: [],
+				waiting: [],
+				workingElsewhere: 0,
+				needs: [need],
+				still: null,
+			} as unknown as CompanySessionsView;
+			const list = new SessionList(controller, () => undefined);
+			document.body.append(list.el);
+			const shown = (now: ThreadSummary["now"], needsYou: number) => {
+				list.update(
+					view,
+					NOW,
+					undefined,
+					threadRows(profileA.profileId, [thread({ ...waits, now, needsYou })], NOW, agreements.state.view),
+				);
+				return [
+					all(".session-list .session-row").length,
+					text(".session-list-group.is-working:not([hidden]) .session-list-none:not([hidden])"),
+				];
+			};
+			expect(shown("working", 1)).toEqual([1, null]);
+			expect(shown("needs_you", 1)).toEqual([1, "Nobody right now"]);
+			expect(shown("rests", 0)).toEqual([2, "Nobody right now"]);
+			expect(threadLine(thread({ now: "stopping", needsYou: 0, doing: "Reads the letters" }), NOW)).toBe(
+				"Is stopping",
+			);
 		});
 
 		it("says what was pressed as a quiet line, and nothing that was written for the agent", async () => {

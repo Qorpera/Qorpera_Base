@@ -194,7 +194,16 @@ export class SessionList {
 		this.#shown = { view, now, ...(threads ? { threads } : {}) };
 		this.el.classList.toggle("has-threads", threads !== undefined);
 		const names = companyNames(this.#company);
-		const needs = openNeeds(this.#company, view).filter((need) => need.kind !== "agreement" || !this.beside(need));
+		const asking = new Set(threads?.needs.map(({ id }) => id));
+		const ofAnAgent = (need: CompanyNeed) =>
+			asking.size > 0 &&
+			asking.has(
+				agreementsOf(this.#company)?.state.view?.standing.find((item) => item.agreementId === need.sessionId)
+					?.thread.threadId,
+			);
+		const needs = openNeeds(this.#company, view).filter(
+			(need) => need.kind !== "agreement" || !(this.beside(need) || ofAnAgent(need)),
+		);
 		const lately = needs.filter((need) => !hasWaitedLong(need, now));
 		const first = lately.length > NEEDS_SHOWN + 1 ? lately.slice(0, NEEDS_SHOWN) : lately;
 		const hidden = lately.length - first.length;
@@ -238,7 +247,11 @@ export class SessionList {
 			"working",
 			t("Working now"),
 			[...(threads?.working ?? []), ...(view?.working ?? []).map((item) => work(item, "working"))],
-			view ? (elsewhere ? elsewhereWords(elsewhere) : t("Nobody right now")) : undefined,
+			elsewhere
+				? elsewhereWords(elsewhere)
+				: view && !threads?.needs.some(({ alive }) => alive)
+					? t("Nobody right now")
+					: undefined,
 		);
 		this.#groups.working.none.hidden =
 			!view || (view.working.length + (threads?.working.length ?? 0) > 0 && !elsewhere);

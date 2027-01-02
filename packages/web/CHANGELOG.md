@@ -1,6 +1,11 @@
 # Changelog
 
 ## [Unreleased]
+- What a person stumbled over in a real browser, in companies whose agents have goals:
+  - One truth about who is at work (`app/company-now.ts`): an agent's work stands once, and the front page no longer says that the company stands still beside an agent that works or is next in line.
+  - Nothing that the platform writes to an agent stands in its conversation (`app/agent-words.ts`). What a member pressed stands as what they did, never as words under their name.
+  - An agreement that waits is named in the list and shown on its agent's page, with a second between two answers.
+  - The yes stays in view while one reads the card, and what an agent has made has real buttons.
 - Whose word an agent waits for comes from `wordOf` on a thread where the database gives it, and is worked out as before where it does not (`app/thread-words.ts`). Somebody who only has an agreement to confirm is no longer told that the agent asks them something, and the list names whoever the word is asked of.
 - The list of agents tells what nobody can open yet apart from what waits for a yes, with whose it is (`cannotOpen` on a thread, `whyCode` `cannot_open` and `on_its_way`, `app/thread-words.ts`). A piece that came back is called being mended only while its agent is at it. Where a thread's change can't be combined with another waiting one, the app's page says what to do instead of saying that it is being mended (`threadClashWords` in `app/surface-clashes.ts`).
 - The card of a thread opens exactly what its yes puts live, and never a mix (`app/thread-preview.ts`): two cards of one app ask one after the other, it asks anew when the app has moved, and names what goes along where a person publishes. What nobody has been able to open (`cannotOpen`) has no yes and can be opened again (`app/agent-thread.ts`, `app/views/yes-card.ts`).

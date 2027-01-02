@@ -166,7 +166,7 @@
 .thread-page-state > button:hover { color: var(--text); }
 .thread-thing li > .thread-thing-note { color: var(--text); font-weight: 560; }
 .thread-cards-ahead:empty { display: none; }
-.thread-cards > .agreements { margin-top: 16px; }
+.thread-cards > .agreements { margin: 16px 0 10px; }
 .thread-not-begun { color: var(--text-muted); font-size: 14px; line-height: 20px; }
 .thread-not-begun[hidden] { display: none; }
 .thread-yes-thing a { color: inherit; }

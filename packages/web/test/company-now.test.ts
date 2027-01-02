@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { companyNow } from "../src/app/company-now.ts";
 import { attachCompanySessions, type CompanySessions } from "../src/app/company-sessions.ts";
 import { attachThreads, type Threads } from "../src/app/threads.ts";
-import type { CompanySessionsView, CompanyWork, StillWhy } from "../src/cloud/company-sessions.ts";
+import { type CompanySessionsView, type CompanyWork, parseWork, type StillWhy } from "../src/cloud/company-sessions.ts";
 import { id } from "./fixtures.ts";
 
 const line = (n: number, threadId?: string) =>
@@ -72,5 +72,27 @@ describe("who is at work, told in one way", () => {
 		const facts = { working: [line(1, id(9))], still: still("between") };
 		for (const shown of [company(facts), company(facts, ["working"], false)])
 			expect([shown.working.length, shown.still?.why]).toEqual([1, "between"]);
+	});
+
+	it("reads whose work a line is, where the database says so", () => {
+		const work = {
+			id: id(1),
+			kind: "agent",
+			title: null,
+			about: "Booking",
+			doing: null,
+			surfaceSlug: null,
+			surfaceTitle: null,
+			sessionId: null,
+			conversationId: null,
+			staffAgentId: id(3),
+			reason: "worker",
+			startedAt: null,
+			signAt: null,
+			askedBy: null,
+			waits: null,
+		};
+		expect(parseWork({ ...work, threadId: id(9) })[0]!.threadId).toBe(id(9));
+		for (const before of [work, { ...work, threadId: null }]) expect("threadId" in parseWork(before)[0]!).toBe(false);
 	});
 });

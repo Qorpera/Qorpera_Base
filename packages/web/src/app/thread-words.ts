@@ -242,7 +242,7 @@ function waitsLong(thread: ThreadSummary, now: number, promises: number): string
 	const since = waits.reduce((oldest, wait) => (wait.since < oldest ? wait.since : oldest), first.since);
 	const time = whenWords(since, now);
 	const what =
-		waits.length === 1 && !(yours && asksSomething(thread, promises))
+		waits.length === 1 && !(yours && (promises > 0 || asksSomething(thread, promises)))
 			? t("{what}, since {time}.", { what: waitShort(first, yours), time })
 			: yours && askedOfYou(thread)
 				? `${waitsForYou(thread, promises) ?? ""} ${t("The oldest since {time}.", { time })}`
@@ -285,7 +285,7 @@ export function threadLine(thread: ThreadSummary, now: number, promises = 0): st
 	const { says, doing } = threadStands(thread, now, promises);
 	const waits = waitsForYou(thread, promises);
 	if (waits) return thread.now === "working" || thread.now === "stopping" ? `${says} · ${waits}` : waits;
-	return doing && (thread.now !== "rests" || restsWhy(thread)) ? doing : says;
+	return doing && thread.now !== "stopping" && (thread.now !== "rests" || restsWhy(thread)) ? doing : says;
 }
 
 const A_NAME_ONLY = 4;
