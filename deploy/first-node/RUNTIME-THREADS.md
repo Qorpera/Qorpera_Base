@@ -74,9 +74,15 @@ select public.qorpera_switch_thread_letters('<company id>', true);
 
 Worked: a time comes back. From the next round on its threads may write, and hear who wrote to the company and about what. A first letter
 to anybody waits for a member's yes. `Letters stay off`: the platform tells nobody of agreements by mail at the moment; that comes first.
-While that mail has a fault, letters stay on and each one is refused until the fault is over.
+While that mail has a fault, letters stay on and each one is refused until the fault is over. A fault never switches them on.
 
-Off again, for this company alone: the same call with `false`. What waits for a yes stays where it is, and a yes sends nothing.
+Off again, for this company alone: the same call with `false`.
+
+- Letters of its threads that have not left yet are taken back at once, also those that are to be tried again. One that is being tried in
+  that moment is let finish, and if it fails it is not tried again. Each thread hears which of its letters did not go.
+- What waits for a yes stays where it is, and a yes sends nothing.
+- What a member or another agent sends goes as before.
+- Switched on again, none of those letters goes.
 
 ## 4. Watching
 
