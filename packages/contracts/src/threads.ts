@@ -448,6 +448,7 @@ export interface ThreadLetter {
 	readonly mailbox: string;
 	readonly from: string;
 	readonly subject: string;
+	readonly hasIt: { readonly agent: string; readonly routine: string } | null;
 }
 
 export interface ThreadTurn {
@@ -1008,6 +1009,7 @@ export const THREAD_PROMISES = {
 		"qorpera_answer_agreement is a member's own press: seen takes it, cannot gives it back, done and fell_through say what became of it. It names the version that was shown, and refuses with changed when there is a newer one. The first to take it has it. cannot and fell_through start a round of the thread, and so does seen when the agreement may be promised from then on, because those outside wait to hear it. Somebody who had taken it and leaves the company starts one too, as a word of the platform. When the thread is paused, has ended or threads are off, the company's check-in comes forward instead, and is given the agreement once. When none can run, or two hours later no letter to the one outside has gone out from that run or from a member, every owner and admin is told.",
 		"An agreement whose what, where, day, time, with or for has changed is another version. Who had taken it has to see it again, with what they saw before beside it, and until then it is not taken. One that is called off stands until they have seen that.",
 		"Who took it is told the day before and two hours before. What nobody has taken a day ahead is told to every owner and admin and to the one it is for, and once more two hours before; sooner than a day, at once; for a day without a time, until the end of that day; without a day, a day after it was made. Nobody is told the same twice.",
+		"hasIt on a letter in a turn is the agent, with its routine, that has taken the letter or is woken by it, and answers it. The thread is told of the letter and has nothing to answer there. null is a letter that wakes nobody: no routine listens to that mailbox, or the one that does can not be woken, or its run broke off.",
 		"sentLetters in a turn holds the last letters that went out for the thread, whoever sent them: itself, the agent whose card held one, or a member who corrected it, with the words that really go out and wordsBy naming whose they are. Each stands there once with its state: waits for a yes, allowed but not out yet, on_its_way, sent, maybe_sent when nobody knows whether it arrived, not_sent when it surely reached nobody. An answer from outside to any of them counts for the thread it was written for.",
 		"Nothing of a thread is applied directly, whatever its thing allows: every hand-in waits for a yes.",
 		"What goes wrong with a hand-in is sent back with a word: a stranger who could not do it or could not try, a build or a check that failed, a clash when it lands. It starts no reconciliation and no run of the Co-Founder, and the thread's hand-ins start no run at all except a stranger. qorpera_reconcile_surface_changes refuses the change of a hand-in. The session of a hand-in has an origin_kind of its own, thread, which brings no check-in forward.",
