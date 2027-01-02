@@ -70,7 +70,7 @@ import { type CloudFolderSearch, cloudFolderSearchTool } from "./cloud-folder-se
 import { createMakersVerdict, FINDING_INSTRUCTIONS, VERDICT_FIELD } from "./cloud-found-false.ts";
 import type { GeminiRunMeter, GeminiToolSessionUsage, GeminiUsageReceipt } from "./cloud-gemini-tool-session.ts";
 import type { CloudCodingChannel } from "./cloud-home-channel-client.ts";
-import { doubtAboutLiveLink } from "./cloud-live-addresses.ts";
+import { doubtAboutLiveLink, SKIPPED_NEEDS_AN_ADDRESS, staysUntried } from "./cloud-live-addresses.ts";
 import { cloudMissionBoardTools } from "./cloud-mission-tools.ts";
 import {
 	cloudNativeContextIdentity,
@@ -1495,15 +1495,25 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 						? [
 								createCodingReportProgressTool(surfaceSession.sessionId, {
 									reportProgress: async (sessionId, request, toolContext) => {
+										const live = surfaceSession.liveAddresses ?? [];
+										const mayStayUntried = !looksAt && surfaceSession.liveMayStayUntried === true;
 										const doubt =
 											doubtsLiveLink &&
-											doubtAboutLiveLink(request.checksSummary, looksAt, surfaceSession.liveAddresses ?? []);
+											doubtAboutLiveLink(request.checksSummary, looksAt, live, mayStayUntried);
 										if (doubt) {
 											doubtsLiveLink = false;
 											throw new CloudToolRefusal(doubt);
 										}
+										const untried = mayStayUntried && staysUntried(request.checksSummary, live);
+										if (
+											mayStayUntried &&
+											live.length &&
+											request.checksSummary?.status === "skipped" &&
+											!untried
+										)
+											throw new CloudToolRefusal(SKIPPED_NEEDS_AN_ADDRESS);
 										const result = await surfaceSession.reportProgress!(sessionId, request, toolContext);
-										strangerAnswered ||= strangerReported(request.checksSummary);
+										strangerAnswered ||= untried || strangerReported(request.checksSummary);
 										return result;
 									},
 								}),
