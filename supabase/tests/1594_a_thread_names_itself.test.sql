@@ -105,7 +105,7 @@ begin
 	foreach v_role in array array['anon', 'authenticated'] loop
 		perform pg_temp.base_assert(not has_function_privilege(v_role, 'public.qorpera_thread_names_itself(jsonb,text)', 'execute'), '12: nobody else calls it: ' || v_role); end loop;
 	perform pg_temp.base_assert(exists (select 1 from public.qorpera_native_host_calls where name = 'qorpera_thread_names_itself' and scope = 'binding'), '12: the host lets it through');
-	perform pg_temp.tn_names(v_binding, 'Urgent call us');
+	perform pg_temp.tn_is('13: it names itself', pg_temp.tn_names(v_binding, 'Repairs'), 'Repairs');
 	-- WHY: where the mail about what waits is there (20261001548000), a name leads its subject only if a member gave it.
 	if to_regprocedure('public.qorpera_waiting_in_threads(uuid,uuid)') is not null then
 		perform pg_temp.tr_calls(v_binding, 'qorpera_thread_asks', '{"p_key":"k","p_question":{"text":"Are you open on Sundays?","options":[]}}'); perform pg_temp.tr_over(v_binding);
