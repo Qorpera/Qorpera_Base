@@ -9,7 +9,7 @@ end $$;
 
 alter table public.qorpera_fill_places_companies add column threads_share_a_machine boolean not null default false;
 comment on column public.qorpera_fill_places_companies.threads_share_a_machine is
-	'An operator''s choice. False: each thread of this company has a machine of its own. True: the threads one member pays for share machines like any other coding sessions, and each can read what the others keep there.';
+	'An operator''s choice. False: each thread of this company has a machine of its own. True: the threads one member pays for share machines like any other coding sessions.';
 alter table public.qorpera_coding_machines add column thread_worker_id uuid references public.qorpera_runtime_workers(id) on delete set null;
 comment on column public.qorpera_coding_machines.thread_worker_id is 'The worker of the one thread this machine is for. Null for every other machine.';
 create index qorpera_coding_machines_thread on public.qorpera_coding_machines(thread_worker_id) where thread_worker_id is not null;

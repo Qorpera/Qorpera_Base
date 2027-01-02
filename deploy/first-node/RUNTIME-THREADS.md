@@ -125,8 +125,8 @@ database tells it, without its saved conversation. If no host of the company has
 has fallen asleep. Nothing that runs is stopped for it, and sessions, builds and strangers who try a hand-in may take the last place. The page
 says `next`, and after 15 minutes `stopped` with "No machine has taken its turn yet".
 
-An operator can let the threads one member pays for share machines again. They then take less room, and each can read what the others keep on the
-machine, their saved conversations and the secrets of running commands included:
+An operator can let the threads one member pays for share machines again, which takes less room. Do that only for a company whose threads may
+know everything of each other:
 
 ```sql
 update public.qorpera_fill_places_companies set threads_share_a_machine = true where profile_id = '<company id>' returning profile_id;
