@@ -60,6 +60,7 @@ function rpcs(f: ReturnType<typeof fixture>): string[] {
 				// The apps drawer's Sites and What's new entries.
 				name !== "qorpera_list_company_sites" &&
 				name !== "qorpera_read_company_sessions" &&
+				name !== "qorpera_read_threads" &&
 				name !== "qorpera_list_code_releases" &&
 				// The rail's line under each agent's name reads the next planned runs (app/agent-notes.ts).
 				name !== "qorpera_list_cloud_routines" &&

@@ -410,6 +410,30 @@ begin
 		if sqlerrm not like 'Preview this change on its own first.%' then raise; end if;
 	end;
 	reset role;
+	declare v_detail text; v_shown jsonb := jsonb_build_object(v_change, (select head_sha from public.qorpera_surface_changes where id = v_change));
+	begin
+		set local role authenticated;
+		begin
+			perform public.qorpera_answer_shown_work(v_session, v_shown, true);
+			raise exception 'A yes passed that depends on a change nobody has answered';
+		exception when sqlstate '55000' then
+			get stacked diagnostics v_detail = pg_exception_detail;
+			if v_detail <> 'built_on_waiting' or sqlerrm <> 'Section' then raise; end if;
+		end;
+		reset role;
+		update public.qorpera_surface_changes set status = 'discarded' where session_id = v_unrelated;
+		set local role authenticated;
+		begin
+			perform public.qorpera_answer_shown_work(v_session, v_shown, true);
+			raise exception 'A yes passed that depends on a change that was thrown away';
+		exception when sqlstate '55000' then
+			get stacked diagnostics v_detail = pg_exception_detail;
+			if v_detail <> 'built_on_gone' or sqlerrm <> 'Section' then raise; end if;
+		end;
+		reset role;
+		update public.qorpera_surface_changes set status = 'staged' where session_id = v_unrelated;
+	end;
+	reset role;
 	update public.qorpera_surface_changes set preview_base_change_ids = '{}' where id = v_change;
 	set local role authenticated;
 	perform public.qorpera_review_surface_session(v_session, 'approve_all', null,

@@ -997,7 +997,6 @@ export const SURFACES: Record<string, string> = {
 	"{kind}, opened {day}.": "{kind}, åbnet {day}.",
 	"Opened {day}.": "Åbnet {day}.",
 	"Opened {day}": "Åbnet {day}",
-	Published: "Udgivet",
 	"Written by": "Skrevet af",
 	"Rests on": "Hviler på",
 	Checked: "Tjekket",
@@ -1528,4 +1527,5 @@ export const SURFACES: Record<string, string> = {
 	"{titles} has to be fixed first.": "{titles} skal rettes først.",
 	"Answer what {titles} asks first.": "Svar først på det, {titles} spørger om.",
 	"It cannot be seen yet, because of {titles}.": "Den kan ikke ses endnu på grund af {titles}.",
+	Published: "Udgivet",
 };

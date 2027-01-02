@@ -2622,6 +2622,17 @@ describe("the website site panel", () => {
 		expect(note()).toBe(
 			"Old menu is left out, because it can't be combined with the rest. Switch one of them off, or have an agent combine them. It starts only when you press.",
 		);
+		const { workspaces } = store.state;
+		const space = workspaces[SURFACE]!;
+		const activeSessions = space.activeSessions.map((item) => ({ ...item, originKind: "thread" as const }));
+		store.store.set({ workspaces: { ...workspaces, [SURFACE]: { ...space, activeSessions } } });
+		await settle();
+		expect(panel().querySelector('[data-key="combine"]')).toBeNull();
+		expect(note()).toBe(
+			"Old menu is left out, because it can't be combined with the rest. The thread is mending it.",
+		);
+		store.store.set({ workspaces });
+		await settle();
 		const asked = vi.mocked(client.ensureSurfaceReconciliation).mock.calls.length;
 		vi.mocked(client.setPreviewSelection).mockResolvedValueOnce(clashing);
 		await store.retryPreview(SURFACE);

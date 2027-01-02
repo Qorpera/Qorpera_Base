@@ -224,6 +224,7 @@ export function fakeClient(overrides: Partial<SurfacesClient> = {}): SurfacesCli
 		setSessionChatOpen: vi.fn(async () => session(["staged", "staged", "staged"])),
 		approveSurfaceChange: vi.fn(fail),
 		approveSessionAll: vi.fn(fail),
+		answerShownWork: vi.fn(fail),
 		discardSurfaceChange: vi.fn(fail),
 		chooseSurfaceChangeOption: vi.fn(fail),
 		discardSurfaceOptionGroup: vi.fn(fail),

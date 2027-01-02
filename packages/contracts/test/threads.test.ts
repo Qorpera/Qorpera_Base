@@ -84,16 +84,16 @@ describe("a hand-in", () => {
 		expect([...seen].sort()).toEqual([...THREAD_HAND_IN_STATES].sort());
 	});
 
-	it("goes live only by way of waiting for a yes, and nothing leaves the two last states", () => {
+	it("goes live only by way of waiting for a yes, and what was taken back or refused comes back only to wait for one", () => {
 		const cameFrom = (state: ThreadHandInState) => THREAD_HAND_IN_STATES.filter((from) => next[from].includes(state));
 		expect(cameFrom("live")).toEqual(["landed"]);
 		expect(cameFrom("landed")).toEqual(["landing"]);
 		expect(cameFrom("landing")).toEqual(["waiting"]);
-		expect(THREAD_HAND_IN_STATES.filter((state) => next[state].length === 0)).toEqual(["undone", "dropped"]);
+		for (const state of ["undone", "dropped"] as const) expect(next[state]).toEqual(["waiting"]);
 	});
 
 	it("is told to its thread, whatever becomes of it", () => {
-		const own: readonly string[] = ["asked", "unchanged", "trying", "waiting", "landing"];
+		const own: readonly string[] = ["asked", "trying", "waiting", "landing"];
 		for (const state of THREAD_HAND_IN_STATES)
 			if (!own.includes(state)) expect(Object.keys(THREAD_PLATFORM_WORDS), state).toContain(state);
 		for (const state of THREAD_SETTLED_STATES)

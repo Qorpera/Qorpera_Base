@@ -1211,6 +1211,26 @@ export class SurfaceSitePanel {
 			const primary = store.workspace(surface.id)?.previewState.primary;
 			const leftOut = leftOutLine(primary?.kept?.leftOut);
 			const held = store.toCombine(surface.id);
+			const ofThread =
+				held &&
+				store
+					.workspace(surface.id)
+					?.activeSessions.some(
+						(session) =>
+							session.originKind === "thread" &&
+							session.changes.some((change) => held.changeIds.includes(change.id)),
+					);
+			if (ofThread)
+				return h(
+					"div",
+					{ class: "surface-site-publish-idle" },
+					review,
+					h(
+						"span",
+						{ class: "surface-site-note", role: "status" },
+						[leftOut, t("The thread is mending it.")].filter(Boolean).join(" "),
+					),
+				);
 			if (held) return this.#combineView(surface, held, leftOut, review);
 			return h(
 				"div",

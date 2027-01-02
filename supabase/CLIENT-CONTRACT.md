@@ -2824,6 +2824,24 @@ member may delete it. A company whose routines stand still cannot write its own 
 - The Co-Founder's facts for the reading are a host call of its run, never a member's:
   `qorpera_describe_company_senses(binding)`.
 
+### Agent threads (20261001524000_agent_threads)
+
+Five calls for signed-in members of the company; the shapes are `ThreadsPage`, `ThreadPage`, `ThreadSummary` and `ThreadEntry` in
+`packages/contracts/src/threads.ts`. Off where the company has no `threads_from`: `on` is false and nothing can be started.
+
+- `qorpera_read_threads(p_profile_id)`, `qorpera_read_thread(p_thread_id, p_before, p_limit)`: everybody who may read the company. `needsYou` counts for the calling member:
+  work that waits for a yes for those who may give one, an open question only for the payer. `nowWhy` is null only when the thread is at work or next in line.
+- `qorpera_start_thread(p_profile_id, p_client_id, p_goal, p_name)`: only the member whose Claude plan pays for the company's own work.
+- `qorpera_write_in_thread(p_thread_id, p_client_id, p_says, p_answers, p_hand_in_id)`: only the payer. The same `p_client_id` again answers the same.
+- `qorpera_change_thread(p_thread_id, p_change)`: the payer changes `name`, `goal`, `carries` and `state`; an owner of the company may pause and end.
+- `qorpera_refuse_hand_in(p_hand_in_id, p_shown, p_may_come_back, p_reason)`: a no to a hand-in that waits, by whoever may say yes to it. `p_shown` is what the
+  member saw, `{changeId: headSha}`, as in `qorpera_answer_shown_work`. `holds` on a hand-in lists
+  what it holds, each with its `headSha`. Everything is refused except the commits in `p_may_come_back`; that may not be all of them (`22023`). `55000` with
+  the detail `changed` when it does not wait any more or is not what was shown. `qorpera_discard_surface_session` refuses all of it.
+- The yes, publishing and taking back are the calls that exist, with the `sessionId` or `changeId` of the hand-in. A hand-in taken back or
+  refused can be brought back with `qorpera_undo_surface_change`; it waits for a yes again, and is refused (`55000`) while newer work of the thread waits there.
+- A page hears changes on the live topic `threads`. `qorpera_read_company_sessions` lists no hand-ins: a thread at work is one row, and so is a stranger.
+
 ### The company as its sessions (20261001523500_company_as_sessions)
 
 `qorpera_read_company_sessions(p_profile_id uuid) → jsonb` `{schema:"qorpera.company-sessions/v1", at, aim, working, workingElsewhere, waiting, needs, places, plans, checkIn, still, day, made}`.
@@ -3150,6 +3168,35 @@ machine.
 > **Scope reset, 2026-10-17.** The preview route (development server previews, step 5i) is deferred and outside
 > this rebuild ([the scope amendment](../QORPERA-REBUILD-SCOPE-AMENDMENT-2026-10-17.md), §3). Repositories and
 > coding executors stay.
+
+### One session as a page (20261001523600_session_page)
+
+`qorpera_read_session_page(p_session_id uuid) → jsonb` `{schema:"qorpera.session-page/v1", at, sessionId, surfaceId, surfaceSlug, surfaceTitle, startedAt,
+askedBy, work, seen, ownHost, goesLive, made[], sentence, tried}`, for every member of its company; `P0002` for anybody else. The conversation itself comes from
+the workspace, as before.
+
+- Asked for a stranger's session it answers with the one that is tried: compare `sessionId`.
+- `work` is the line of `working` or `waiting` with `alive`, or null when nobody is at it. `askedBy` is null for what the company started itself.
+- `goesLive` is `by_itself`, `after_yes`, `after_publish` (always so on a host of the company's own), or null for a thing that is no page. It does not say whether the page has an
+  address yet. `made[].liveAt` says when it was published; only with `seen` can
+  somebody outside open it.
+- `sentence` is what the session set out to show: `ended` is `proven`, `false`, `owner` or null, and `current` is false when it was shown with another version.
+  Found false is an answer, never a failure. `tried` is the last stranger's try, `current` in the same sense.
+
+`qorpera_answer_shown_work(p_session_id uuid, p_shown jsonb, p_yes boolean, p_why text default null) → the session` is a yes or a no to exactly what a card showed. `p_shown` is `{changeId: headSha|null}` with
+every open change of the session. Anything more, less or newer there is refused with `55000` and `details: "changed"`, and nothing is approved or discarded: read again, and show it again.
+It works where a yes publishes by itself too, which a reviewed `approve_all` refuses.
+
+`qorpera_read_thing_threads(p_surface_id uuid) → jsonb` (`20261001524200_threads_of_a_thing`) `{schema:"qorpera.thing-threads/v1", threads:[{threadId, sessionIds[]}]}`: the agent threads that
+have handed something in for one thing, the latest first. The same migration adds three facts: `holds[]` on a hand-in (`{headSha, title, saw, at}`, everything one yes covers, the oldest first;
+`headSha` and `saw` are null where nobody tried it by itself, and only what has a `headSha` may be named to `qorpera_refuse_hand_in`), `waits[]` on a thread (`{handInId, title, before, since}`)
+and `threadId` on `made[]` of the company's read. `whyCode` on a thread names why it stands (`switched_off`, `company_paused`,
+`no_hours`, `not_payer`, `used_up`, `sign_in`, `no_plan`, `share_used`, `room_unknown`, `no_machine`, `could_not_start`, `nightly_copy` or `other`), and a thread that gives its goal back counts in `needsYou` for whoever pays for it.
+
+`qorpera_read_letters(p_profile_id uuid, p_thread_id uuid default null, p_hours integer default null)` → `{schema: "qorpera.letters/v1", letters[], more}` (`20261001524400_letters_can_be_opened`): what one
+thread sent, is sending or wants to send, or the whole company in the last 1 to 168 hours, the newest 100 first. Each letter is `{letterId, state: sent|sending|waits|failed, at, to[], cc[], subject, text, by, threadId,
+answers[], answerIn}`. Whoever may read the company's mail may read them (`42501` otherwise). An answer belongs to the newest letter sent before it. `text` is null once the mail itself has been cleared, `text` and `subject` where a letter that waits cannot be read, the text of an answer also where the company's mail hides it. `answerIn` is the
+conversation where this member can answer a letter that waits.
 
 ### Thread interactions (typed cards, bundle v75)
 

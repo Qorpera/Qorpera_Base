@@ -19,6 +19,7 @@ import {
 } from "@qorpera/cloud-client/native-account-refresh";
 import { HttpNativeProviderIdentityBridge } from "@qorpera/cloud-client/native-provider-login";
 import { type ClaudeHoldReason, claudeHoldReason, claudeKeyPayer } from "@qorpera/cloud-client/surfaces";
+import { t } from "../ui/preferences.ts";
 import { withAbortScopes, withScopedCloudDeadline } from "./abort-scope.ts";
 import type { ChatGptPlanReturn, ChatGptPlanSignIn } from "./chatgpt-plan-sign-in.ts";
 import { startsAsClaudeKey } from "./claude-key-text.ts";
@@ -1034,7 +1035,7 @@ export function createWebNativeSubscription(
 						},
 						120_000,
 					).catch(() => {
-						throw new Error("Account usage could not be refreshed. Try again shortly.");
+						throw new Error(t("Account usage could not be refreshed. Try again shortly."));
 					});
 					pendingMetadataRefresh = work;
 					void work

@@ -134,6 +134,7 @@ export type SurfacesClient = Pick<
 	| "setSessionChatOpen"
 	| "approveSurfaceChange"
 	| "approveSessionAll"
+	| "answerShownWork"
 	| "discardSurfaceChange"
 	| "chooseSurfaceChangeOption"
 	| "discardSurfaceOptionGroup"
@@ -4802,6 +4803,23 @@ export class SurfacesStore {
 		return this.#sessionAt(sessionId)?.session;
 	}
 
+	async #answerShown(
+		client: SurfacesClient,
+		sessionId: string,
+		shown: Readonly<Record<string, string | null>>,
+		yes: boolean,
+		refused: ((error: unknown) => void) | undefined,
+		why?: string,
+	): Promise<SurfaceSession | undefined> {
+		try {
+			return await client.answerShownWork(sessionId, shown, yes, why);
+		} catch (error) {
+			if (!refused) throw error;
+			refused(error);
+			return undefined;
+		}
+	}
+
 	async #run<T>(key: string, work: (client: SurfacesClient) => Promise<T>, quiet = false): Promise<T | undefined> {
 		if (this.#options.signal.aborted) return undefined;
 		const client = this.#options.client;
@@ -5524,6 +5542,8 @@ export class SurfacesStore {
 		options: {
 			readonly offerUndo?: boolean;
 			readonly review?: Parameters<CloudSurfacesClient["approveSessionAll"]>[2];
+			readonly shown?: Readonly<Record<string, string | null>>;
+			readonly refused?: (error: unknown) => void;
 		} = {},
 	): Promise<boolean> {
 		if (this.#approvalBlocked(sessionId)) return false;
@@ -5554,9 +5574,11 @@ export class SurfacesStore {
 			return true;
 		}
 		const updated = await this.#run(`session:${sessionId}`, (client) =>
-			options.review
-				? client.approveSessionAll(sessionId, undefined, options.review)
-				: client.approveSessionAll(sessionId),
+			options.shown
+				? this.#answerShown(client, sessionId, options.shown, true, options.refused)
+				: options.review
+					? client.approveSessionAll(sessionId, undefined, options.review)
+					: client.approveSessionAll(sessionId),
 		);
 		if (!updated) return false;
 		const merged = updated.changes
@@ -5751,7 +5773,12 @@ export class SurfacesStore {
 
 	async discardSession(
 		sessionId: string,
-		options?: { readonly reason?: string | null; readonly category?: SurfaceDiscardCategory | null },
+		options?: {
+			readonly reason?: string | null;
+			readonly category?: SurfaceDiscardCategory | null;
+			readonly shown?: Readonly<Record<string, string | null>>;
+			readonly refused?: (error: unknown) => void;
+		},
 	): Promise<boolean> {
 		const session = this.session(sessionId);
 		if (!session) return false;
@@ -5774,9 +5801,11 @@ export class SurfacesStore {
 			return true;
 		}
 		const closed = await this.#run(`discard-session:${sessionId}`, (client) =>
-			options?.reason || options?.category
-				? client.discardSurfaceSession(sessionId, undefined, options)
-				: client.discardSurfaceSession(sessionId),
+			options?.shown
+				? this.#answerShown(client, sessionId, options.shown, false, options.refused, options.reason ?? undefined)
+				: options?.reason || options?.category
+					? client.discardSurfaceSession(sessionId, undefined, options)
+					: client.discardSurfaceSession(sessionId),
 		);
 		if (!closed) return false;
 		if (this.drawerOpenOn(sessionId)) this.store.set({ drawer: undefined });

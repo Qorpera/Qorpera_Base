@@ -83,16 +83,36 @@ export interface SurfaceMount {
 	dispose(): void;
 }
 
-export interface SurfaceViewHost {
+export interface SurfaceContentHost {
 	readonly store: SurfacesStore;
 	mount(surface: SurfaceSummary, signal: AbortSignal): SurfaceMount | undefined;
-	openMigration(): void;
-	readonly isMountLoading?: (surface: SurfaceSummary) => boolean;
-	readonly isSiteLive?: (surface: SurfaceSummary) => boolean | undefined;
 	readonly loadStudioFiles?: (
 		surface: SurfaceSummary,
 		signal: AbortSignal,
 	) => Promise<Readonly<Record<string, string>>>;
+	readonly live?: SurfaceLiveHosts;
+}
+
+export function surfaceContent(
+	host: SurfaceContentHost,
+	surface: SurfaceSummary,
+	signal: AbortSignal,
+	address?: string,
+): SurfaceMount | undefined {
+	const { store, loadStudioFiles: loadFiles, live } = host;
+	const mount = address ? publicSiteMount(address) : host.mount(surface, signal);
+	if (mount) return mount;
+	const page = surfacePageKind({ archetype: surface.archetype, lookKind: store.lookOf(surface).kind });
+	if (page === "report") return new SurfaceReportView({ store, surface, signal, loadFiles });
+	return page === "layout"
+		? new SurfaceStudioView({ store, surface, signal, loadFiles, ...(live ? { live } : {}) })
+		: undefined;
+}
+
+export interface SurfaceViewHost extends SurfaceContentHost {
+	openMigration(): void;
+	readonly isMountLoading?: (surface: SurfaceSummary) => boolean;
+	readonly isSiteLive?: (surface: SurfaceSummary) => boolean | undefined;
 	readonly siteHosting?: (surface: SurfaceSummary) => SurfaceSiteHosting | undefined;
 	readonly siteTakenDown?: (surface: SurfaceSummary) => boolean;
 	readonly managesSites?: () => boolean;
@@ -104,7 +124,6 @@ export interface SurfaceViewHost {
 	readonly availableDatabases?: () => readonly string[] | undefined;
 	readonly refreshDatabases?: () => Promise<void> | void;
 	readonly canWrite?: () => boolean;
-	readonly live?: SurfaceLiveHosts;
 	readonly cloudflare?: () => SurfaceCloudflareAccess | undefined;
 	readonly sitePanel?: boolean;
 }
@@ -451,6 +470,7 @@ export class SurfaceView {
 	readonly #agentsWindow: SurfaceAgentsWindow;
 	readonly #primaryDoor: SurfaceDoorStage;
 	readonly #address: SurfaceAddress;
+	#wantsSettings = false;
 	readonly #sitePanel: SurfaceSitePanel;
 	readonly #trialLabel = h("span", { class: "surface-trial-label", role: "status", hidden: true });
 	readonly #revision = h("span", { class: "surface-site-revision", role: "status", hidden: true });
@@ -1064,6 +1084,11 @@ export class SurfaceView {
 				this.#host.store.closeDrawer();
 			}
 		}
+	}
+
+	openSettings(): void {
+		this.#wantsSettings = true;
+		this.update();
 	}
 
 	activate(): void {
@@ -1880,6 +1905,10 @@ export class SurfaceView {
 		const reader = addressShown ? this.#host.siteHosting?.(surface) : undefined;
 		const addressKey = this.#address.sync(addressShown, reader, surface.liveUrl);
 		const mark = this.#address.mark();
+		if (this.#wantsSettings && this.#address.button()) {
+			this.#wantsSettings = false;
+			queueMicrotask(() => this.#address.open(true));
+		}
 		const site: AddressMark =
 			!live || !this.#host.isSiteLive
 				? "live"
@@ -2443,25 +2472,7 @@ export class SurfaceView {
 			this.#localFrame = undefined;
 			this.#localCover = undefined;
 			this.#localSiteShown = "";
-			const page = surfacePageKind({ archetype: surface.archetype, lookKind: look.kind });
-			this.#mount =
-				(address ? publicSiteMount(address) : this.#host.mount(surface, this.#lifetime.signal)) ??
-				(page === "report"
-					? new SurfaceReportView({
-							store,
-							surface,
-							signal: this.#lifetime.signal,
-							loadFiles: this.#host.loadStudioFiles,
-						})
-					: page === "layout"
-						? new SurfaceStudioView({
-								store,
-								surface,
-								signal: this.#lifetime.signal,
-								loadFiles: this.#host.loadStudioFiles,
-								...(this.#host.live ? { live: this.#host.live } : {}),
-							})
-						: undefined);
+			this.#mount = surfaceContent(this.#host, surface, this.#lifetime.signal, address);
 			if (
 				!this.#mount &&
 				store.isLocalInteractive &&
