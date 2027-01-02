@@ -139,6 +139,16 @@ begin
 	perform pg_temp.base_assert(v -> 'waited' = 'false' and v -> 'error' = 'null' and (pg_temp.tr_hand_in('shop', 3)).state = 'sent_back' and (pg_temp.tr_hand_in('portal', 2)).head_sha = repeat('a', 40),
 		'4: a build of the other that fails holds no thread until its commit: ' || v::text);
 end $$;
+create temporary table tl_shown as select preview.id from public.qorpera_thread_hand_ins as held join public.qorpera_surfaces as surface on surface.id = held.surface_id
+	cross join lateral public.qorpera_surface_upsert_preview(surface, repeat('1', 40), array[held.change_id], null) as preview where held.id = (pg_temp.tr_hand_in('portal', 2)).id;
+update public.qorpera_surface_previews set status = 'building' where id = (select id from pg_temp.tl_shown);
+do $$
+declare v jsonb;
+begin
+	v := pg_temp.tl_race('again', format('public.qorpera_surface_complete_preview(p_preview_id => %L, p_status => ''failed'', p_error_detail => %L)', (select id from pg_temp.tl_shown), E'APP_HOST_DEPLOY_FAILED_422 APP_START_FAILED\nNo answer.'), 'run', pg_temp.tl_hands(3, 'shop', 'b'));
+	perform pg_temp.base_assert(v #>> '{first,status}' = 'failed' and v -> 'waited' = 'false' and v -> 'error' = 'null' and (select preview.does_not_open = 'does_not_start' from public.qorpera_surface_previews as preview where preview.id = (select id from pg_temp.tl_shown)),
+		'4: nor does a preview that does not start: ' || v::text);
+end $$;
 do $$
 declare v jsonb := pg_temp.tl_race('member', format('public.qorpera_change_thread(%L, ''{"state":"ended"}'')', (pg_temp.tr_thread(2)).id), 'again', pg_temp.tl_hands(3, 'shop', 'd'));
 begin

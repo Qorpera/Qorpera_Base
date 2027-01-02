@@ -1,7 +1,7 @@
 # Changelog
 
 ## [Unreleased]
-- `cannotOpen` on `ThreadHandIn` (`threads.ts`, migration `20261001539000`): why nobody can open a hand-in that waits. While it stands nobody can say yes, and what does not start comes back to its thread once for each version.
+- `cannotOpen` on `ThreadHandIn` (`threads.ts`) and `cannot_open` as an `approvalBlock` of `SurfaceSession` (`surfaces.ts`, migration `20261001539000`): why nobody can open a hand-in that waits. While it stands nobody can say yes, whichever way, and what does not start comes back to its thread once for each version.
 - The linked database a thread's preview does not read because nobody has named it for agents (migration `20261001536000`): `startedWithoutDatabase` on a preview's frame (`surfaces.ts`) and `previewWithoutDatabase` on `ThreadHandIn` (`threads.ts`).
 - What the preview of a thread's hand-in goes without, what the live app gets and what a stranger could not try (`threads.ts`, migration `20261001534000`): `previewWithout` and `liveGets` on `ThreadHandIn`, and `untried` as a kind of entry and a word that waits. `startedWithout` on a preview's frame (`surfaces.ts`) names the secrets it started without, whoever's work it shows.
 - Secrets that nobody has released for agents (`threads.ts`, migration `20261001532000`): `secretsNotReleased` on `ThreadList`. A thread gets none of them; `notReleased` in its turn and in the vault's answer names them, and `connectionsNotReleased` the MCP servers where others are signed in.
