@@ -3827,7 +3827,7 @@ export function createCodingReportProgressTool(
 	sessionId: string,
 	port: { reportProgress: NonNullable<CloudSurfaceToolsPort["reportProgress"]> },
 	wishes: readonly ThreadWishAsked[] = [],
-	keys: readonly string[] = [],
+	excuses: readonly string[] = [],
 ): CloudNativeTool {
 	return {
 		name: "coding_report_progress",
@@ -3900,7 +3900,7 @@ export function createCodingReportProgressTool(
 									},
 								}
 							: {}),
-						...(keys.length > 0
+						...(excuses.length > 0
 							? {
 									untried: {
 										type: "array",
@@ -3912,11 +3912,11 @@ export function createCodingReportProgressTool(
 											required: ["part", "needs"],
 											properties: {
 												part: { type: "string", minLength: 1, maxLength: THREAD_LIMITS.untriedPartChars },
-												needs: { type: "string", enum: [...keys] },
+												needs: { type: "string", enum: [...excuses] },
 											},
 										},
 										description:
-											"With the status skipped alone: each part that only a missing key kept from you, when everything else works.",
+											"With the status skipped alone: each part that only a missing key or a live address kept from you, when everything else works.",
 									},
 								}
 							: {}),
@@ -4003,7 +4003,7 @@ export function createCodingReportProgressTool(
 							"commands",
 							"updatedAt",
 							...(wishes.length > 0 ? ["wishes"] : []),
-							...(keys.length > 0 ? ["untried"] : []),
+							...(excuses.length > 0 ? ["untried"] : []),
 						],
 					);
 					if (closed.commands !== undefined && closed.commands !== null) {
@@ -4021,7 +4021,7 @@ export function createCodingReportProgressTool(
 					}
 					checksSummary = parseSurfaceSessionChecksSummary(closed, "checksSummary");
 					const untried =
-						keys.length > 0 ? strangerUntried(keys, checksSummary.status, closed.untried) : undefined;
+						excuses.length > 0 ? strangerUntried(excuses, checksSummary.status, closed.untried) : undefined;
 					if (untried) checksSummary = { ...checksSummary, untried };
 					if (
 						wishes.length > 0 &&

@@ -2177,6 +2177,14 @@ describe("what needs a person", () => {
 		expect(seen).toContain("I chose a time and it was kept.");
 		expect(seen).toContain("Not tried: the payment. It needs STRIPE_KEY, and the agent that tries gets no keys.");
 		expect(seen).not.toMatch(/Nobody has tried|does not work/);
+		const needs = "https://shop.example.test/";
+		await refresh(
+			page({ handIns: [{ ...SITE, tried: null, untried: { ...untried, parts: [{ part: "the shop", needs }] } }] }),
+		);
+		expect(text(".thread-yes-seen")).toContain(
+			"Not tried: the shop. It is behind https://shop.example.test/, which agents cannot open from their machines.",
+		);
+		expect(text(".thread-yes-seen")).not.toContain("gets no keys");
 		const before = { headSha: "a".repeat(40), title: "Prices", saw: "I saw three.", at: "2027-01-04T10:00:00.000Z" };
 		await refresh(page({ handIns: [{ ...SITE, tried: null, untried, holds: [before] }] }));
 		expect(text(".thread-yes")).not.toContain("Nobody has tried this one by itself.");

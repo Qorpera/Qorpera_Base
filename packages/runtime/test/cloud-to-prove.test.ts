@@ -218,7 +218,7 @@ describe("what must be true", () => {
 		for (const nothing of [undefined, []])
 			expect(() => strangerUntried(keys, "skipped", nothing)).toThrow("1 to 4 parts");
 		expect(() => strangerUntried(keys, "skipped", [{ part: "the map", needs: "MAP_KEY" }])).toThrow(
-			"needs is one of STRIPE_KEY. A part that asks for any other key is failed",
+			"needs is one of STRIPE_KEY. A part that anything else kept from you is failed",
 		);
 
 		const summary = "The rest works.";

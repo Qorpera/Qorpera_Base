@@ -860,6 +860,13 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		title: "What no stranger could open waits for a yes",
 		text: "When only one of the company's own live addresses kept a stranger from seeing a sentence come true, and everything else they could try works, the work is no longer sent back. It comes to you as untried, also after a review, and waits for a member's yes, also where work is applied directly. Nobody has tried the part behind the address in the summary: never say that it works, and tell the member to open it there. The sentence is not proven and lies in the drawer. The live address of the thing itself is no such reason: a stranger opens the same page on the version they start.",
 	},
+	{
+		id: "a-part-behind-a-live-address-stays-untried",
+		kind: "behaviour",
+		date: "2027-01-02",
+		title: "What a thread's stranger could not open waits for a yes",
+		text: "A stranger who tries a thread's hand-in can now say that it could not try a part because it is behind another live address of the company, as it says it of a part that needs a missing key. The hand-in then waits for a member's yes as untried, and its last word and its card name the part and the address. Nobody has tried that part: never say that it works, and tell the member which address to open to see it.",
+	},
 ]);
 
 export const REFLECTION_DECISIONS = ["use", "later", "not", "reviewed"] as const;

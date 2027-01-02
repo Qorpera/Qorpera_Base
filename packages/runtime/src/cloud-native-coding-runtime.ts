@@ -72,7 +72,7 @@ import { type CloudFolderSearch, cloudFolderSearchTool } from "./cloud-folder-se
 import { createMakersVerdict, FINDING_INSTRUCTIONS, VERDICT_FIELD } from "./cloud-found-false.ts";
 import type { GeminiRunMeter, GeminiToolSessionUsage, GeminiUsageReceipt } from "./cloud-gemini-tool-session.ts";
 import type { CloudCodingChannel } from "./cloud-home-channel-client.ts";
-import { doubtAboutLiveLink, SKIPPED_NEEDS_AN_ADDRESS, staysUntried } from "./cloud-live-addresses.ts";
+import { behindLive, doubtAboutLiveLink, SKIPPED_NEEDS_AN_ADDRESS, staysUntried } from "./cloud-live-addresses.ts";
 import { cloudMissionBoardTools } from "./cloud-mission-tools.ts";
 import {
 	cloudNativeContextIdentity,
@@ -1006,6 +1006,7 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 		const surfaceSession = context.surfaceSession;
 		const looksAt = surfaceSession?.toProve?.kind === "finding";
 		const stranger = looksAt || surfaceSession?.toProve?.kind === "stranger";
+		const shut = surfaceSession?.toProve?.kind === "stranger" ? (surfaceSession.toProve.shut ?? []) : [];
 		const strangerInstructions = looksAt ? FINDING_INSTRUCTIONS : STRANGER_INSTRUCTIONS;
 		let strangerAnswered = false;
 		let doubtsLiveLink = true;
@@ -1566,7 +1567,12 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 											const mayStayUntried = !looksAt && surfaceSession.liveMayStayUntried === true;
 											const doubt =
 												doubtsLiveLink &&
-												doubtAboutLiveLink(request.checksSummary, looksAt, live, mayStayUntried);
+												doubtAboutLiveLink(
+													request.checksSummary,
+													looksAt,
+													live,
+													behindLive(shut, mayStayUntried),
+												);
 											if (doubt) {
 												doubtsLiveLink = false;
 												throw new CloudToolRefusal(doubt);
@@ -1585,7 +1591,9 @@ export class CloudNativeCodingRuntime implements CloudNativeCodingDriver {
 										},
 									},
 									surfaceSession.toProve?.kind === "stranger" ? surfaceSession.toProve.wishes : undefined,
-									surfaceSession.toProve?.kind === "stranger" ? surfaceSession.toProve.keys : undefined,
+									surfaceSession.toProve?.kind === "stranger"
+										? [...(surfaceSession.toProve.keys ?? []), ...shut]
+										: undefined,
 								),
 							]
 						: [],
