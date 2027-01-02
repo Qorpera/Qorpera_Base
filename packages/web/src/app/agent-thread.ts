@@ -47,6 +47,7 @@ import {
 	onlyName,
 	piecesOf,
 	resultState,
+	sawWords,
 	startedBy,
 	stillOpenAfter,
 	type ThingFacts,
@@ -852,7 +853,7 @@ export class AgentThread implements ThreadSource {
 							[
 								waits || (view.words && view.of === handIn.handInId) ? "" : handIn.summary,
 								togetherWith(piecesOf(handIn)) ?? "",
-								handIn.state === "sent_back" ? (handIn.cannotOpen?.saw ?? "") : "",
+								handIn.state === "sent_back" && handIn.cannotOpen?.saw ? sawWords(handIn.cannotOpen.saw) : "",
 							]
 								.filter(Boolean)
 								.join(" ") || null,
