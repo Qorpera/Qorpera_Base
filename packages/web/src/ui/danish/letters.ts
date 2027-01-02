@@ -91,7 +91,6 @@ export const LETTERS: Readonly<Record<string, string>> = {
 		"{name} venter på svar, og ingen agent kan skrive til dem. En af jer er nødt til det.",
 	"The agent “{name}” wrote it down {time}. These are its words, not those of the one outside.":
 		"Agenten »{name}« skrev det ned {time}. Det er dens ord, ikke ord fra den udenfor.",
-	"“{words}”": "»{words}«",
 	"The letter it names: {from}, “{subject}”, {time}.": "Brevet, den henviser til: {from}, »{subject}«, {time}.",
 	"No letter stands behind this.": "Der står intet brev bag.",
 	"Open the agent": "Åbn agenten",

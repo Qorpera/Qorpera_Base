@@ -247,4 +247,8 @@ export const COMPANY_HOME: Record<string, string> = {
 	"The cloud refused this operation for your account.": "Det må din konto ikke.",
 	"Account usage could not be refreshed. Try again shortly.":
 		"Kontoens forbrug kunne ikke læses lige nu. Prøv igen om lidt.",
+	"Letter from {name}": "Brev fra {name}",
+	"{count} letters without an answer since {time}.": "{count} breve uden svar siden {time}.",
+	"Without an answer since {time}.": "Uden svar siden {time}.",
+	"“{words}”": "»{words}«",
 };

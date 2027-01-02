@@ -58,6 +58,7 @@ import {
 } from "../company-mail.ts";
 import { mailList, mailRow, mailSummary } from "../interface-mail.ts";
 import type { QuotedText } from "../quotes.ts";
+import { mailThreadIn } from "../router.ts";
 import { isShown, messageText, show, shownKey } from "./interface.ts";
 import { type DigitalPostClient, DigitalPostView } from "./settings-digital-post.ts";
 import { type HookAction, type HooksClient, HooksView } from "./settings-hooks.ts";
@@ -90,6 +91,7 @@ interface MailboxUi {
 	readonly profileId: string;
 	tab: Tab;
 	open: string | null;
+	asked: string | null;
 	letter: string | null;
 	letterAgent: string | null;
 	search: string;
@@ -454,6 +456,7 @@ export function renderMailbox(
 			profileId,
 			tab: "inbox",
 			open: null,
+			asked: null,
 			letter: null,
 			letterAgent: null,
 			search: "",
@@ -489,6 +492,19 @@ export function renderMailbox(
 		frameSignals.set(ui, company.signal);
 		if (company.signal.aborted) disposeUi(ui);
 		else company.signal.addEventListener("abort", () => disposeUi(ui), { once: true });
+	}
+	const asked = mailThreadIn(location.hash, profileId) ?? null;
+	if (asked !== null && asked !== ui.asked) {
+		ui.asked = asked;
+		ui.tab = "inbox";
+		ui.open = asked;
+		ui.letter = null;
+		ui.writing = false;
+		ui.note = "";
+		ui.uiVersion += 1;
+	} else if (ui.asked !== null && ui.open !== ui.asked) {
+		if (asked === ui.asked) history.replaceState(null, "", location.hash.slice(0, -asked.length - 1));
+		ui.asked = null;
 	}
 	const state = company.store.get();
 	const mail = state.mail;

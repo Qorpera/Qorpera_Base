@@ -146,6 +146,19 @@ export function thingHash(profileId: string, slug: string): string {
 	return `#/c/${profileId}/thing/${slug}`;
 }
 
+const MAIL_THREAD = /^[A-Za-z0-9_-]{43}$/;
+
+export function mailHash(profileId: string, slug: string, thread: string): string {
+	return `${surfaceHash(profileId, slug)}/${thread}`;
+}
+
+export function mailThreadIn(hash: string, profileId: string): string | undefined {
+	const [company, profile, section, , thread] = hash.replace(/^#\/?/, "").split(/[/?]/);
+	return company === "c" && profile?.toLowerCase() === profileId && section === "s" && MAIL_THREAD.test(thread ?? "")
+		? thread
+		: undefined;
+}
+
 /** The view of the company's website `slug` in the company `profileId`. */
 export function siteHash(profileId: string, slug: string): string {
 	return `#/c/${profileId}/site/${slug}`;

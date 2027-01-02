@@ -19,6 +19,7 @@ export const NEED_KINDS = [
 	"letter_failed",
 	"letter_unsure",
 	"agreement",
+	"letter_unanswered",
 ] as const;
 export const STILL_WHY = [
 	"paused",
@@ -82,6 +83,7 @@ export interface CompanyNeed {
 	readonly sessionId: string | null;
 	readonly conversationId: string | null;
 	readonly staffAgentId: string | null;
+	readonly mailThread?: string;
 	readonly since: string;
 }
 
@@ -259,15 +261,21 @@ export function parseWork(value: unknown): CompanyWork[] {
 	];
 }
 
+const MAIL_THREAD = /^[A-Za-z0-9_-]{43}$/;
+// WHY: anybody outside writes their name and subject as they like, blank or without an end, and that must not hide their letter.
+const written = (value: unknown): unknown =>
+	typeof value === "string" ? [...value.trim()].slice(0, 300).join("") || null : value;
+
 function parseNeed(value: unknown): CompanyNeed[] {
 	const need = cloudRecord(value, "company need");
 	const kind = known(need.kind, NEED_KINDS);
-	if (!kind) return [];
+	const mailThread = typeof need.mailThread === "string" && MAIL_THREAD.test(need.mailThread) && need.mailThread;
+	if (!kind || (kind === "letter_unanswered" && !mailThread)) return [];
 	return [
 		{
 			kind,
-			title: text(need.title, "company need title"),
-			what: text(need.what, "company need"),
+			title: text(mailThread ? written(need.title) : need.title, "company need title"),
+			what: text(mailThread ? written(need.what) : need.what, "company need"),
 			count: boundedInteger(need.count, "company need count", 0, MANY),
 			surfaceSlug: text(need.surfaceSlug, "company need interface"),
 			surfaceTitle: text(need.surfaceTitle, "company need interface"),
@@ -275,6 +283,7 @@ function parseNeed(value: unknown): CompanyNeed[] {
 			conversationId: maybeUuid(need.conversationId, "company need conversation"),
 			staffAgentId: maybeUuid(need.staffAgentId, "company need agent"),
 			since: timestamp(need.since, "company need time"),
+			...(mailThread ? { mailThread } : {}),
 		},
 	];
 }
