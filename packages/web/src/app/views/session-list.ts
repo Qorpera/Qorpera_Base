@@ -1,6 +1,6 @@
 import type { CompanyNeed, CompanySessionsView, CompanyWork } from "../../cloud/company-sessions.ts";
 import { agentFigure, figureElement } from "../../ui/avatar.ts";
-import { h } from "../../ui/dom.ts";
+import { h, icon } from "../../ui/dom.ts";
 import { presentationLocale, t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
 import {
@@ -14,7 +14,7 @@ import {
 	workLine,
 	workName,
 } from "../company-words.ts";
-import { surfaceHash } from "../router.ts";
+import { mailHash, surfaceHash } from "../router.ts";
 import { surfaceBySlug, surfacesOf } from "../surfaces-store.ts";
 import { sessionCrew } from "./surface-crew.ts";
 
@@ -47,10 +47,20 @@ interface Target {
 	readonly sessionId: string | null;
 	readonly conversationId: string | null;
 	readonly staffAgentId: string | null;
+	readonly mailThread?: string;
+}
+
+function inboxOf(company: CompanyController): string {
+	return (
+		surfacesOf(company)?.state.surfaces.find(
+			(surface) => surface.archetype === "ops" && (surface.slug === "inbox" || surface.icon === "mail"),
+		)?.slug ?? "inbox"
+	);
 }
 
 export function targetHref(company: CompanyController, target: Target): string | undefined {
 	const profileId = company.profile.profileId;
+	if (target.mailThread) return mailHash(profileId, inboxOf(company), target.mailThread);
 	if (target.surfaceSlug) return surfaceHash(profileId, target.surfaceSlug);
 	if (target.conversationId) return `#/c/${profileId}/chat/${target.conversationId}`;
 	if (target.staffAgentId) return `#/c/${profileId}/staff/${target.staffAgentId}`;
@@ -216,12 +226,12 @@ export class SessionList {
 
 	#need(need: CompanyNeed, names: CompanyNames, now: number): RowModel {
 		const age = needAge(need, now);
-		const id = need.sessionId ?? need.conversationId ?? need.surfaceSlug ?? need.kind;
+		const id = need.mailThread ?? need.sessionId ?? need.conversationId ?? need.surfaceSlug ?? need.kind;
 		return {
 			key: `needs:${need.kind}:${id}`,
 			tone: "needs",
 			name: needName(need, names),
-			line: needLine(need),
+			line: needLine(need, now),
 			...(age ? { tag: age } : {}),
 			mine: false,
 			quiet: false,
@@ -251,7 +261,11 @@ export class SessionList {
 			return kept.el;
 		}
 		const figure =
-			kept?.figureKey === figureKey && !broken ? kept.figure : sessionFigure(this.#company, model.figureOf, alive);
+			kept?.figureKey === figureKey && !broken
+				? kept.figure
+				: model.target.mailThread
+					? h("span", { class: "session-row-letter" }, icon("mail"))
+					: sessionFigure(this.#company, model.figureOf, alive);
 		const copy = h(
 			"span",
 			{ class: "session-row-copy" },

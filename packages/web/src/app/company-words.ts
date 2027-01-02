@@ -100,6 +100,7 @@ export function workLine(work: CompanyWork, names: CompanyNames, now: number): s
 }
 
 export function needName(need: CompanyNeed, names: CompanyNames): string {
+	if (need.kind === "letter_unanswered") return t("Letter from {name}", { name: need.title ?? t("Unknown sender") });
 	if (need.staffAgentId) return names.agent(need.staffAgentId);
 	return need.title ?? need.surfaceTitle ?? t("A session");
 }
@@ -114,7 +115,7 @@ export function needAge(need: CompanyNeed, now: number): string | undefined {
 	return shown(need.since, now) > DAY ? formatPresentationDate(new Date(need.since), "short-date") : undefined;
 }
 
-export function needLine(need: CompanyNeed): string {
+export function needLine(need: CompanyNeed, now = Date.now()): string {
 	const more = need.count > 1 ? ` +${need.count - 1}` : "";
 	switch (need.kind) {
 		case "card":
@@ -138,6 +139,14 @@ export function needLine(need: CompanyNeed): string {
 			return need.what
 				? `${t("Stopped, and this is not confirmed: {what}", { what: need.what })}${more}`
 				: t("Stopped before it was done");
+		case "letter_unanswered": {
+			const time = whenWords(need.since, now);
+			const open =
+				need.count > 1
+					? t("{count} letters without an answer since {time}.", { count: need.count, time })
+					: t("Without an answer since {time}.", { time });
+			return need.what ? `${open} ${t("“{words}”", { words: need.what })}` : open;
+		}
 	}
 }
 

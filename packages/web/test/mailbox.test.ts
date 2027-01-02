@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import { CompanyController } from "../src/app/company.ts";
 import { CompanyMail } from "../src/app/company-mail.ts";
+import { mailThreadIn } from "../src/app/router.ts";
 import { disposeMailbox, isMailDraftEmpty, type MailboxManage, renderMailbox } from "../src/app/views/mailbox.ts";
 import type { EventHook } from "../src/cloud/event-hooks.ts";
 import {
@@ -590,6 +591,33 @@ describe("a thread", () => {
 		// Back to the Inbox.
 		button(main, "Back to Inbox")!.click();
 		expect(main.querySelector(".mailbox-thread")).toBeNull();
+	});
+
+	it("opens the one conversation a link names, and lets go of it once it is closed", async () => {
+		const at = (item = "") => `#/c/${profileA.profileId}/s/inbox${item ? `/${item}` : ""}`;
+		cleanup.push(() => history.replaceState(null, "", "#/"));
+		history.replaceState(null, "", at(thread(2)));
+		const { main, fake, controller } = await mailbox((mail) => {
+			mail.threads = [summary(1), summary(2)];
+		});
+		let times = 0;
+		const again = () => controller.store.set({ error: `again ${++times}` });
+		await vi.waitFor(() => expect(main.querySelector(".mailbox-thread")).not.toBeNull());
+		expect(calls(fake, "qorpera_member_mail_thread").at(-1)).toMatchObject({ p_thread: thread(2) });
+		button(main, "Back to Inbox")!.click();
+		expect([main.querySelector(".mailbox-thread"), location.hash]).toEqual([null, at()]);
+		again();
+		expect(main.querySelector(".mailbox-thread")).toBeNull();
+		expect(
+			["not-a-conversation", "", "m".repeat(44)].map((item) => mailThreadIn(at(item), profileA.profileId)),
+		).toEqual([undefined, undefined, undefined]);
+		expect(mailThreadIn(at(thread(2)), id(1))).toBeUndefined();
+		history.replaceState(null, "", at("not-a-conversation"));
+		again();
+		expect(main.querySelector(".mailbox-thread")).toBeNull();
+		history.replaceState(null, "", at(thread(2)));
+		again();
+		await vi.waitFor(() => expect(main.querySelector(".mailbox-thread")).not.toBeNull());
 	});
 
 	it("shows an account thread's mail only as who used the account, with nothing to answer", async () => {

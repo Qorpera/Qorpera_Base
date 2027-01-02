@@ -7,12 +7,14 @@ import {
 	dayWords,
 	loginWords,
 	needLine,
+	needName,
 	stateWords,
 	stillWords,
 	thingLine,
 	undoneLine,
 	workLine,
 } from "../src/app/company-words.ts";
+import { parseRoute } from "../src/app/router.ts";
 import { attachSurfaces } from "../src/app/surfaces-store.ts";
 import { CompanyHome, type CompanyHomeHost } from "../src/app/views/company-home.ts";
 import { SessionList } from "../src/app/views/session-list.ts";
@@ -188,6 +190,27 @@ describe("what a session is doing", () => {
 		expect(needLine(need({ kind: "card", what: "Which address?", count: 3 }))).toBe("Which address? +2");
 	});
 
+	it("says who wrote and since when nobody has answered, as a letter and never as one of ours", () => {
+		const letter = (changes: Partial<CompanyNeed> = {}) =>
+			need({
+				kind: "letter_unanswered",
+				title: "Anna",
+				what: null,
+				surfaceSlug: null,
+				surfaceTitle: null,
+				sessionId: null,
+				since: back(60 * 20),
+				mailThread: "m".repeat(43),
+				...changes,
+			});
+		expect(needName(letter(), names)).toBe("Letter from Anna");
+		expect(needName(letter({ title: null }), names)).toBe("Letter from Unknown sender");
+		expect(needLine(letter(), NOW)).toMatch(/^Without an answer since yesterday [^.]+\.$/);
+		expect(needLine(letter({ count: 3, what: "The brakes" }), NOW)).toMatch(
+			/^3 letters without an answer since yesterday [^.]+\. “The brakes”$/,
+		);
+	});
+
 	it("names what stopped work has made", () => {
 		expect(needLine(need({ kind: "failed", what: null }))).toBe("Stopped before it was done");
 		expect(needLine(need({ kind: "failed", what: "A shorter page" }))).toBe(
@@ -315,6 +338,20 @@ describe("the read", () => {
 		expect(vi.mocked(cloud.rpc).mock.calls[0]?.slice(0, 2)).toEqual([
 			"qorpera_read_company_sessions",
 			{ p_profile_id: profileA.profileId },
+		]);
+	});
+
+	it("reads a letter nobody has answered only with its conversation, and leaves the kinds it does not know", () => {
+		const answer = { schema: "qorpera.company-sessions/v1", ...wire() } as unknown as { needs: object[] };
+		const letter = { ...need(), kind: "letter_unanswered", sessionId: null, mailThread: "m".repeat(43) };
+		answer.needs = [
+			letter,
+			{ ...letter, mailThread: null },
+			{ ...letter, mailThread: "short" },
+			{ ...letter, kind: "new" },
+		];
+		expect(parseCompanySessions(answer).needs.map(({ kind, mailThread }) => [kind, mailThread])).toEqual([
+			["letter_unanswered", "m".repeat(43)],
 		]);
 	});
 
@@ -681,6 +718,34 @@ describe("the company's page", () => {
 });
 
 describe("the sessions in the rail", () => {
+	it("opens the conversation of a letter nobody has answered, and shows it as a letter and not as an agent", async () => {
+		const mailThread = `${"Mm_-".repeat(10)}abc`;
+		const letter = need({
+			kind: "letter_unanswered",
+			title: "Anna <b>Krog</b>",
+			what: null,
+			surfaceSlug: null,
+			surfaceTitle: null,
+			sessionId: null,
+			since: back(60),
+			mailThread,
+		});
+		const { company } = await opened(view());
+		const list = new SessionList(company);
+		list.update(view({ needs: [letter, { ...letter, mailThread: "n".repeat(43) }] }), NOW);
+		const rows = [...list.el.querySelectorAll<HTMLAnchorElement>(".session-row")];
+		expect(rows.map((row) => linkHref(row))).toEqual([
+			`#/c/${profileA.profileId}/s/inbox/${mailThread}`,
+			`#/c/${profileA.profileId}/s/inbox/${"n".repeat(43)}`,
+		]);
+		expect(rows[0]!.querySelector("strong")!.textContent).toBe("Letter from Anna <b>Krog</b>");
+		expect(rows[0]!.querySelector(".session-row-letter")).not.toBeNull();
+		rows[0]!.click();
+		expect(location.hash).toBe(`#/c/${profileA.profileId}/s/inbox/${mailThread}`);
+		expect(parseRoute(location.hash)).toMatchObject({ section: "surface", id: "inbox" });
+		location.hash = "";
+	});
+
 	it("takes an old sign out of the green, and a silent one out of what works now", async () => {
 		const { company } = await opened(view());
 		const list = new SessionList(company);

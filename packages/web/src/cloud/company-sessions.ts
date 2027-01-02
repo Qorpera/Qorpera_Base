@@ -14,6 +14,7 @@ export const NEED_KINDS = [
 	"publish",
 	"publish_failed",
 	"failed",
+	"letter_unanswered",
 ] as const;
 export const STILL_WHY = [
 	"paused",
@@ -77,6 +78,7 @@ export interface CompanyNeed {
 	readonly sessionId: string | null;
 	readonly conversationId: string | null;
 	readonly staffAgentId: string | null;
+	readonly mailThread?: string;
 	readonly since: string;
 }
 
@@ -239,10 +241,13 @@ function parseWork(value: unknown): CompanyWork[] {
 	];
 }
 
+const MAIL_THREAD = /^[A-Za-z0-9_-]{43}$/;
+
 function parseNeed(value: unknown): CompanyNeed[] {
 	const need = cloudRecord(value, "company need");
 	const kind = known(need.kind, NEED_KINDS);
-	if (!kind) return [];
+	const mailThread = typeof need.mailThread === "string" && MAIL_THREAD.test(need.mailThread) && need.mailThread;
+	if (!kind || (kind === "letter_unanswered" && !mailThread)) return [];
 	return [
 		{
 			kind,
@@ -255,6 +260,7 @@ function parseNeed(value: unknown): CompanyNeed[] {
 			conversationId: maybeUuid(need.conversationId, "company need conversation"),
 			staffAgentId: maybeUuid(need.staffAgentId, "company need agent"),
 			since: timestamp(need.since, "company need time"),
+			...(mailThread ? { mailThread } : {}),
 		},
 	];
 }
