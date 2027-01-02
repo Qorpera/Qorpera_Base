@@ -43,6 +43,7 @@ import {
 	listed,
 	madeAfter,
 	needsALogin,
+	noLongerFitted,
 	onlyName,
 	piecesOf,
 	resultState,
@@ -752,9 +753,9 @@ export class AgentThread implements ThreadSource {
 			case "dropped":
 				return { says: t("Not used"), good: false, acts: [] };
 			case "sent_back":
-				return { says: t("It no longer fitted. The agent is mending it."), good: false, acts: [] };
+				return { says: noLongerFitted(this.#room.state.page?.thread), good: false, acts: [] };
 			default:
-				return { says: resultState(handIn, facts), good: false, acts: [] };
+				return { says: resultState(handIn, facts, this.#room.state.page?.thread), good: false, acts: [] };
 		}
 	}
 
@@ -852,7 +853,7 @@ export class AgentThread implements ThreadSource {
 							]
 								.filter(Boolean)
 								.join(" ") || null,
-						state: resultState(handIn, facts),
+						state: resultState(handIn, facts, this.#room.state.page?.thread),
 						...(back.asked || (handIn.answered && !waits)
 							? {
 									note: [back.asked, handIn.answered ? this.#whoSaid(handIn.answered) : ""]

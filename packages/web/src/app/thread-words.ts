@@ -275,10 +275,43 @@ export function cannotOpenWords({ kind, saw }: ThreadCannotOpen): string {
 	return [t("Nobody has been able to open this, so nobody can say yes to it yet."), why[kind]()].join(" ");
 }
 
+export type MendingThread = Pick<ThreadSummary, "now" | "whyCode" | "needsYou" | "startedBy">;
+
+function notMending({ now, whyCode, needsYou, startedBy }: MendingThread): string | undefined {
+	switch (now) {
+		case "working":
+		case "next":
+		case "waits_for_place":
+		case "being_tried":
+			return undefined;
+		case "rests":
+			return t("Its agent rests, and goes on with it afterwards.");
+		case "needs_you":
+			return t("Its agent waits for an answer first.");
+		case "back":
+			if (whyCode === "back_not_starting")
+				return needsYou > 0
+					? t("Its agent waits for a word from you.")
+					: t("Its agent waits for a word from {name}.", { name: startedBy });
+			return t("Nobody is at it just now.");
+		case "stopping":
+		case "stopped":
+		case "paused":
+		case "ended":
+			return t("Nobody is at it just now.");
+	}
+}
+
+export function noLongerFitted(thread: MendingThread | undefined): string {
+	const idle = thread && notMending(thread);
+	return idle ? `${t("It no longer fitted.")} ${idle}` : t("It no longer fitted. The agent is mending it.");
+}
+
 export function resultState(
 	handIn: Pick<ThreadHandIn, "state" | "mayDecide"> &
 		Partial<Pick<ThreadHandIn, "changedAt" | "takeBack" | "cannotOpen">>,
 	thing: ThingFacts,
+	thread?: MendingThread,
 ): string {
 	const goes = handIn.state === "live" ? takeBackState(handIn.takeBack) : undefined;
 	if (goes) return goes;
@@ -287,8 +320,11 @@ export function resultState(
 		refused: () => t("Did not pass the check"),
 		unchanged: () => t("Changed nothing"),
 		trying: () => t("Another agent is trying it"),
-		sent_back: () =>
-			handIn.cannotOpen ? t("It does not start, and its agent is at it again") : t("Is being mended"),
+		sent_back: () => {
+			const idle = thread && notMending(thread);
+			if (idle) return `${handIn.cannotOpen ? t("It does not start.") : t("It came back.")} ${idle}`;
+			return handIn.cannotOpen ? t("It does not start, and its agent is at it again") : t("Is being mended");
+		},
 		waiting: () => (handIn.mayDecide ? t("Waits for your yes") : t("Waits for a member's yes")),
 		landing: () => t("On its way in"),
 		landed: () => (thing.hasAddress ? t("Approved, not live yet") : t("In use")),
@@ -409,16 +445,24 @@ export function entryLook(
 				...event(title ? t("Sent back to be mended: {title}", { title }) : t("Sent back to be mended")),
 				...why,
 			};
-		case "moved":
-			return event(
-				handIn?.state === "sent_back" || handIn?.state === "asked"
-					? title
-						? t("{title} no longer fits what is live. The agent is mending it.", { title })
-						: t("It no longer fits what is live. The agent is mending it.")
-					: title
+		case "moved": {
+			if (handIn?.state !== "sent_back" && handIn?.state !== "asked")
+				return event(
+					title
 						? t("Something newer has come in beside it: {title}", { title })
 						: t("Something newer has come in beside it"),
+				);
+			const idle = notMending(page.thread);
+			if (idle)
+				return event(
+					`${title ? t("{title} no longer fits what is live.", { title }) : t("It no longer fits what is live.")} ${idle}`,
+				);
+			return event(
+				title
+					? t("{title} no longer fits what is live. The agent is mending it.", { title })
+					: t("It no longer fits what is live. The agent is mending it."),
 			);
+		}
 		case "not_landed":
 			return event(
 				title

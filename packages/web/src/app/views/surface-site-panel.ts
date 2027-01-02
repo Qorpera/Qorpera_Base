@@ -26,7 +26,7 @@ import {
 import { conversationTimestampLabel } from "../../ui/conversation-timestamps.ts";
 import { h, icon } from "../../ui/dom.ts";
 import { phrase, t } from "../../ui/preferences.ts";
-import { clashLine, leftOutLine } from "../surface-clashes.ts";
+import { clashLine, leftOutLine, threadClashWords } from "../surface-clashes.ts";
 import { claudeCannotStart } from "../surface-claude.ts";
 import { isExternallyHostedWebsite } from "../surface-kinds.ts";
 import { waitLine, waitsToRun } from "../surface-usage.ts";
@@ -1138,16 +1138,14 @@ export class SurfaceSitePanel {
 			const leftOut = leftOutLine(primary?.kept?.leftOut);
 			const combinable =
 				leftOut && primary && store.reconciliationFor(surface.id, primary.toggledChangeIds)?.status === "failed";
-			const byThread =
-				combinable &&
-				store
-					.workspace(surface.id)
-					?.activeSessions.some(
+			const ofThreads = combinable
+				? (store.workspace(surface.id)?.activeSessions ?? []).filter(
 						(session) =>
 							session.originKind === "thread" &&
 							session.changes.some((change) => primary.toggledChangeIds.includes(change.id)),
-					);
-			if (byThread)
+					)
+				: [];
+			if (ofThreads.length)
 				return h(
 					"div",
 					{ class: "surface-site-publish-idle" },
@@ -1155,7 +1153,7 @@ export class SurfaceSitePanel {
 					h(
 						"span",
 						{ class: "surface-site-note", role: "status" },
-						`${leftOut} ${t("The thread is mending it.")}`,
+						`${leftOut} ${threadClashWords(ofThreads, primary?.kept?.leftOut ?? [])}`,
 					),
 				);
 			return h(

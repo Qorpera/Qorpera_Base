@@ -1909,7 +1909,19 @@ describe("the website site panel", () => {
 		await settle();
 		expect(panel().querySelector('[data-key="retry-preview"]')).toBeNull();
 		expect(note()).toBe(
-			"Old menu is left out, because it can't be combined with the rest. The thread is mending it.",
+			"Old menu is left out, because it can't be combined with the rest. The thread has been told.",
+		);
+		const together = activeSessions.map((item) => ({
+			...item,
+			clashes: item.clashes?.map(() => ({ sessionId: HERO, title: "Prices" })),
+		}));
+		store.store.set({
+			workspaces: { ...workspaces, [SURFACE]: { ...space, activeSessions: together as typeof activeSessions } },
+		});
+		await settle();
+		expect(panel().querySelector('[data-key="retry-preview"]')).toBeNull();
+		expect(note()).toBe(
+			"Old menu is left out, because it can't be combined with the rest. Switch off what is left out to go on with the rest. The thread brings it up to date once the rest is live.",
 		);
 		store.store.set({ workspaces });
 		await settle();

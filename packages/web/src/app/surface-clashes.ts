@@ -26,3 +26,16 @@ export function leftOutLine(leftOut: readonly SurfaceWorkLeftOut[] | undefined):
 		count: leftOut.length - 1,
 	});
 }
+
+export function threadClashWords(
+	ofThreads: readonly Pick<SurfaceSession, "id" | "clashes">[],
+	leftOut: readonly SurfaceWorkLeftOut[],
+): string {
+	// WHY: a thread hears only of a clash with what is live, so of two that both still wait nobody is mending either.
+	if (ofThreads.some(({ clashes }) => clashes?.some(({ sessionId }) => sessionId === null)))
+		return t("The thread has been told.");
+	const goOn = t("Switch off what is left out to go on with the rest.");
+	return leftOut.every(({ sessionId }) => ofThreads.some(({ id }) => id === sessionId))
+		? `${goOn} ${t("The thread brings it up to date once the rest is live.")}`
+		: goOn;
+}

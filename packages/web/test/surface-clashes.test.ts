@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from "vitest";
-import { clashLine, leftOutLine } from "../src/app/surface-clashes.ts";
+import { clashLine, leftOutLine, threadClashWords } from "../src/app/surface-clashes.ts";
 import { waitLine } from "../src/app/surface-usage.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
 import { session } from "./surface-fixtures.ts";
@@ -39,5 +39,18 @@ describe("waiting work that does not go together", () => {
 		expect(leftOutLine(four)).toBe("Menu and 3 more are left out, because they can't be combined with the rest.");
 		setLanguagePreference("da");
 		expect(leftOutLine(four)).toBe("Menu og 3 mere er udeladt, fordi de ikke kan kombineres med resten.");
+	});
+
+	it("says of a thread's change that it has been told only when it no longer fits what is live", () => {
+		const own = (id: string, clashes: { sessionId: string | null; title: string | null }[] = []) => ({ id, clashes });
+		const live = { sessionId: null, title: null };
+		const waiting = { sessionId: "b", title: "Prices" };
+		const out = [{ sessionId: "a", title: "Hours" }];
+		const goOn = "Switch off what is left out to go on with the rest.";
+		const after = `${goOn} The thread brings it up to date once the rest is live.`;
+		expect(threadClashWords([own("a", [live])], out)).toBe("The thread has been told.");
+		expect(threadClashWords([own("a", [waiting]), own("b")], out)).toBe(after);
+		expect(threadClashWords([own("b", [{ sessionId: "a", title: "Hours" }])], out)).toBe(goOn);
+		expect(threadClashWords([own("a")], [...out, { sessionId: "c", title: "Menu" }])).toBe(goOn);
 	});
 });

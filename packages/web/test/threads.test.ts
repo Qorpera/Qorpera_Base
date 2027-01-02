@@ -25,6 +25,7 @@ import {
 	keysWords,
 	madeAfter,
 	mayNotWriteWords,
+	noLongerFitted,
 	nowWords,
 	piecesOf,
 	resultState,
@@ -1733,6 +1734,55 @@ describe("what needs a person", () => {
 			expect(surfaces.setPreviewSelection).toHaveBeenCalledOnce();
 			expect(text(".thread-yes-note")).toContain("No machine could be had for it.");
 			expect(text(".thread-yes-acts button")).toBe("Open it again");
+		});
+
+		it.each([
+			["working", {}, "", true],
+			["next", {}, "", true],
+			["waits_for_place", {}, "", true],
+			["being_tried", {}, "", true],
+			["rests", {}, "Its agent rests, and goes on with it afterwards.", false],
+			["needs_you", {}, "Its agent waits for an answer first.", false],
+			["back", { whyCode: "back_not_starting", needsYou: 1 }, "Its agent waits for a word from you.", false],
+			["back", { whyCode: "back_not_starting", needsYou: 0 }, "Its agent waits for a word from Ada.", false],
+			["back", { whyCode: "back_stuck", needsYou: 1 }, "Nobody is at it just now.", false],
+			["stopping", {}, "Nobody is at it just now.", false],
+			["stopped", {}, "Nobody is at it just now.", false],
+			["paused", {}, "Nobody is at it just now.", false],
+			["ended", {}, "Nobody is at it just now.", false],
+		] as const)("says that a piece is being mended only while somebody is at it: %s %o", (now, more, idle, mends) => {
+			const thread = { ...PAGE.thread, whyCode: null, needsYou: 0, startedBy: "Ada", now, ...more };
+			const facts = { hasAddress: true } as never;
+			const stopped = { ...stuck("does_not_start"), state: "sent_back" as const };
+			const back = { ...SITE, state: "sent_back" as const };
+			const moved = { ...PAGE.entries[0]!, kind: "moved", handInId: back.handInId, about: { title: "Prices" } };
+			const look = entryLook(moved as ThreadEntry, { thread, handIns: [back] }, new Set());
+			expect([
+				resultState(stopped, facts, thread),
+				resultState(back, facts, thread),
+				noLongerFitted(thread),
+			]).toEqual(
+				mends
+					? [
+							"It does not start, and its agent is at it again",
+							"Is being mended",
+							"It no longer fitted. The agent is mending it.",
+						]
+					: [`It does not start. ${idle}`, `It came back. ${idle}`, `It no longer fitted. ${idle}`],
+			);
+			expect(look).toEqual({
+				as: "event",
+				says: `Prices no longer fits what is live. ${mends ? "The agent is mending it." : idle}`,
+			});
+		});
+
+		it("says under what an agent made that it waits for a word, once three versions did not start", async () => {
+			const thread = { ...PAGE.thread, now: "back" as const, whyCode: "back_not_starting", needsYou: 1, asks: null };
+			await opened(page({ thread, handIns: [{ ...stuck("does_not_start"), state: "sent_back" }] }), {
+				state: "live",
+			});
+			expect(text(".thread-thing li")).toContain("It does not start. Its agent waits for a word from you.");
+			expect(text(".thread-thing li")).not.toContain("at it again");
 		});
 
 		it("offers no old version anyway, and says of one that went back that it does not start", async () => {
