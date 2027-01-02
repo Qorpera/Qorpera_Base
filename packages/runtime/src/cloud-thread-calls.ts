@@ -248,13 +248,10 @@ export function parseThreadTurn(
 					approved: list(turn.approved, "turn.approved", 50).map((item, at) => {
 						const label = `turn.approved[${at}]`;
 						const call = parseRecord(item, label);
-						const given = text(call.arguments, `${label}.arguments`, 65_536);
-						// WHY: these words are repeated character for character, so nothing here may trim or join them.
-						if (/[\r\n]/.test(given)) throw new WireValueError(`${label}.arguments`);
 						return {
 							tool: text(call.tool, `${label}.tool`, 200),
 							title: text(call.title, `${label}.title`, 2_000),
-							arguments: given,
+							arguments: text(call.arguments, `${label}.arguments`, 65_536),
 							by: text(call.by, `${label}.by`, 200),
 							at: text(call.at, `${label}.at`, 64),
 							...(call.until === undefined ? {} : { until: text(call.until, `${label}.until`, 64) }),

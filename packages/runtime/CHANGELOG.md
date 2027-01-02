@@ -3,6 +3,7 @@
 ## [Unreleased]
 - A thread's letter is held before anybody judges it when somebody else here has just written to the same person, or when it has sent that very letter before (`qorpera_thread_letter_asks`; `cloud-thread-runtime.ts`, migration `20261001541000`). It hears who wrote what, and sends again with `knowsOf` if its own is still needed; the reviewer then reads the other letters beside it. An agent that is no thread can leave `knowsOf` out.
 - A thread reads beside a letter that came in which agent answers it, and in which routine (`hasIt`; `cloud-thread-calls.ts`, `cloud-thread-words.ts`, migration `20261001544000`).
+- The briefs of a stranger who tries something, or looks at what somebody found, keep the words of others on one line also behind U+0085, U+2028 and U+2029 (`quotedOnOneLine`; `cloud-found-false.ts`, `cloud-to-prove.ts`).
 - A thread reads which of its calls have a member's yes, with the exact arguments (`approved`; `cloud-thread-words.ts`), and hears when it asks that the answer comes back to it.
 - A thread reads how each of its letters stands (`cloud-thread-words.ts`): waiting for a yes, allowed, on its way, out, perhaps out, or not out, and who changed its words. One that waits or may be out it is told not to write again.
 - A thread reads beside an open hand-in which company database its preview does not read, because nobody has named it for agents (`previewWithoutDatabase`; `cloud-thread-calls.ts`, `cloud-thread-words.ts`).
