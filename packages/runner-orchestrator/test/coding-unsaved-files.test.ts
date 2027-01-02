@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { withUnsavedWords } from "../src/coding-channel-proxy.ts";
-import { type CodingFolderBoundary, codingFolderOnlyToldFiles } from "../src/coding-folder-control.ts";
+import { type CodingFolderBoundary, codingFolderToldFiles } from "../src/coding-folder-control.ts";
+import { createCodingNasStorage } from "../src/coding-storage.ts";
 import { CodingFilesUnsaved, CodingUnsavedFiles } from "../src/coding-unsaved-files.ts";
 
 const made: string[] = [];
@@ -19,7 +20,9 @@ const OTHER = "3f0c6c1e-6b1c-4b52-9f56-2d6a3c8c1a02";
 const A = `code/surfaces/shop/worktrees/${WORKER}/a.txt`;
 const B = `code/surfaces/shop/worktrees/${WORKER}/b.txt`;
 
-async function book(options: { root?: string; now?: () => number } = {}) {
+async function book(
+	options: { root?: string; now?: () => number; assert?: (signal: AbortSignal) => Promise<void> } = {},
+) {
 	const root = options.root ?? join(await realpath(await mkdtemp(join(tmpdir(), "unsaved-"))), "folder-unsaved");
 	if (!options.root) made.push(join(root, ".."));
 	const reports: Record<string, unknown>[] = [];
@@ -51,16 +54,92 @@ describe("files the company folder did not take from a session", () => {
 		expect(files.words(WORKER)?.text).toContain(`not saved: "/company/${B}".`);
 	});
 
-	it("names five files and counts the rest", async () => {
+	it("names every file, in as many commands as it takes", async () => {
 		const { files } = await book();
-		note(
-			files,
-			Array.from({ length: 7 }, (_, n) => `${A}${n}`),
-		);
+		const all = Array.from({ length: 120 }, (_, n) => `${A}${n}`);
+		note(files, all);
+		const said: string[] = [];
+		for (let words = files.words(WORKER); words; words = files.words(WORKER)) {
+			said.push(words.text);
+			words.said();
+		}
+		expect(said).toHaveLength(3);
+		expect(said[0]).toContain(`Qorpera: 50 files you wrote were not saved: "/company/${A}0", `);
+		expect(said[0]).toContain("Qorpera: 70 more files were not saved. Your next command names them.\n");
+		expect(said[2]).not.toContain("more files");
+		expect(all.filter((path) => !said.some((text) => text.includes(`"/company/${path}"`)))).toEqual([]);
+	});
+
+	it("names with the next command what a hand-in only counted, and sends nothing back for it again", async () => {
+		const { files } = await book();
+		const all = Array.from({ length: 7 }, (_, n) => `${A}${n}`);
+		note(files, all);
+		const back = new CodingFilesUnsaved("a".repeat(40), { lost: all });
+		expect(back.summary).toContain(`"/company/${A}4" and 2 more, which your next commands name was not saved`);
+		files.sentBack(WORKER, all, back.named);
+		expect(files.of(WORKER).every((file) => file.sentBack)).toBe(true);
 		const text = files.words(WORKER)?.text ?? "";
-		expect(text).toContain(`7 files you wrote were not saved: "/company/${A}0", `);
-		expect(text).toContain(`"/company/${A}4" and 2 more. They had`);
-		expect(text).not.toContain(`${A}5`);
+		expect(text).toContain(`2 files you wrote were not saved: "/company/${A}5", "/company/${A}6".`);
+	});
+
+	it("says of a file outside the repositories only what is true there", async () => {
+		const { files } = await book();
+		note(files, ["docs/plan.md"]);
+		expect(files.words(WORKER)?.text).toBe(
+			'Qorpera: a file you wrote was not saved: "/company/docs/plan.md". It had been changed since you last read it, by another session, a person or a change that landed, and the folder keeps that text. Read the file again, put both texts together and save it.\n',
+		);
+		note(files, [A]);
+		const lines = files.words(WORKER)?.text.trimEnd().split("\n") ?? [];
+		expect(lines).toHaveLength(2);
+		expect(lines[0]).toContain("your text is in your commit");
+		expect(lines[1]).not.toContain("commit");
+		const { summary } = new CodingFilesUnsaved("a".repeat(40), { outside: ["docs/plan.md"] });
+		expect(summary).toContain('Your text of "/company/docs/plan.md" was not saved; the company folder has theirs.');
+		expect(summary).not.toContain("commit");
+	});
+
+	it("says whether it wrote every file down", async () => {
+		const { files } = await book();
+		const full = Array.from({ length: 200 }, (_, n) => `docs/${n}.md`);
+		const paths = { denied: [], saved: [], whole: true };
+		expect(files.note(WORKER, { ...paths, conflicts: full })).toBe(true);
+		expect(files.note(WORKER, { ...paths, conflicts: ["docs/3.md"] })).toBe(true);
+		expect(files.note(WORKER, { ...paths, conflicts: [A] })).toBe(false);
+		expect(files.note(WORKER, { ...paths, conflicts: [], denied: ["CLAUDE.md"] })).toBe(false);
+		expect(files.note(OTHER, { ...paths, conflicts: [], denied: ["moved", "moved/a.md"] })).toBe(true);
+	});
+
+	it("shows a name that would turn the reading round", async () => {
+		const { files } = await book();
+		note(files, ["docs/a\u202egnp.exe", "docs/b\u2028c"]);
+		const text = files.words(WORKER)?.text ?? "";
+		expect(text).toContain('"/company/docs/a\\u202egnp.exe", "/company/docs/b\\u2028c"');
+		expect(text).not.toMatch(/[\u2028\u202e]/);
+	});
+
+	it("loses the sessions nobody has heard of for the longest when the record grows too big, and passes over a broken one", async () => {
+		const first = await book();
+		const long = "x".repeat(900);
+		const workers = Array.from({ length: 30 }, () => randomUUID());
+		for (const worker of workers)
+			note(
+				first.files,
+				Array.from({ length: 200 }, (_, n) => `docs/${n}${long}`),
+				[],
+				worker,
+			);
+		await first.files.written();
+		expect(first.reports).toEqual([]);
+		const kept = join(first.root, "unsaved.json");
+		expect((await stat(kept)).size).toBeLessThan(4 * 1024 * 1024);
+		const record = JSON.parse(await readFile(kept, "utf8"));
+		record.sessions.unshift({ workerId: "nobody" });
+		await writeFile(kept, JSON.stringify(record), { mode: 0o600 });
+		const second = await book({ root: first.root });
+		await second.files.load(signal());
+		expect(second.reports).toEqual([]);
+		expect(second.files.of(workers[0] as string)).toEqual([]);
+		expect(second.files.of(workers.at(-1) as string)).toHaveLength(200);
 	});
 
 	it("forgets a file once it was saved, and begins anew when it is refused again", async () => {
@@ -121,6 +200,41 @@ describe("files the company folder did not take from a session", () => {
 		expect([files.of(OTHER).length, files.of(WORKER).length]).toEqual([0, 1]);
 	});
 
+	it.runIf(process.platform === "linux" && !!process.geteuid?.())(
+		"never makes another writer's check of the storage fail, with a storage object of its own",
+		async () => {
+			const root = await realpath(await mkdtemp(join(tmpdir(), "unsaved-nas-")));
+			made.push(root);
+			const policy = {
+				schema: "qorpera.coding-nas-policy/v1" as const,
+				mountPoint: root,
+				rootPath: root,
+				source: "10.0.0.2:/coding",
+				serverAddress: "10.0.0.2",
+			};
+			const mountInfo = `42 1 0:44 / ${root} rw,nosuid,nodev - nfs4 10.0.0.2:/coding rw,vers=4.1,hard,proto=tcp,addr=10.0.0.2\n`;
+			const readMountMetadata = async () => ({ mountInfo, fdInfo: "mnt_id:\t42\n" });
+			const storage = () => createCodingNasStorage(policy, { readMountMetadata });
+			const [theirs, own] = [storage(), storage()];
+			const control = await theirs.prepareControl();
+			const failures = async (checks: ReturnType<typeof storage>) => {
+				const { files, reports } = await book({
+					root: join(control, `folder-${randomUUID()}`),
+					assert: (signal) => checks.assertControl(signal),
+				});
+				let others = 0;
+				for (let n = 0; n < 40; n++) {
+					note(files, [`docs/${n}.md`]);
+					await theirs.assertControl().catch(() => others++);
+				}
+				await files.written();
+				return others + reports.length;
+			};
+			expect(await failures(own)).toBe(0);
+			expect(await failures(theirs)).toBeGreaterThan(0);
+		},
+	);
+
 	it("goes on in memory when it cannot be kept or read, and says so without a path", async () => {
 		const fresh = await book();
 		await fresh.files.load(signal());
@@ -143,7 +257,7 @@ describe("files the company folder did not take from a session", () => {
 	it("tells work that comes back which text stands where", () => {
 		const head = "a".repeat(40);
 		const both = new CodingFilesUnsaved(head, { committed: [A], lost: [B] }).summary;
-		expect(both).toContain("Not handed in yet. Somebody else has changed files in it since you last read them.");
+		expect(both).toContain("Not handed in yet. Somebody else has changed files you wrote since you last read them.");
 		expect(both).toContain(`Your text of "/company/${A}" is in your commit aaaaaaaaaaaa and would replace theirs`);
 		expect(both).toContain(`Your text of "/company/${B}" was not saved, and it is not in your commit either`);
 		expect(both).toContain("put both texts together and commit. Then hand the work in again.");
@@ -255,7 +369,7 @@ describe("files the company folder did not take from a session", () => {
 			members: long.map(member),
 		});
 		expect(Buffer.byteLength(summary)).toBeLessThan(4000);
-		expect(summary).toContain("and 4 more");
+		expect(summary).toContain("and 4 more, which your next commands name");
 		expect(summary).toContain("hand the work in again");
 	});
 });
@@ -312,22 +426,24 @@ describe("a boundary that left only such files", () => {
 			reads,
 			views: [
 				{ viewId: randomUUID(), unsaved: 4 },
-				{ viewId, ...view },
+				{ viewId, recorded: true, ...view },
 			],
 		}) as CodingFolderBoundary;
 	it.each([
-		[of({ unsaved: 2, conflicts: 2 }), true],
-		[of({ unsaved: 2, conflicts: 1 }), false],
-		[of({ unsaved: 2, denied: 2 }), true],
-		[of({ unsaved: 3, conflicts: 1, denied: 2 }), true],
-		[of({ unsaved: 3, denied: 2 }), false],
-		[of({ unsaved: 1 }), false],
-		[of({ unsaved: 0 }), false],
-		[of({ unsaved: 1, conflicts: 1, refused: "stopped" }), false],
-		[of({ error: "BUSY" }), false],
-		[of({ unsaved: 1, conflicts: 1 }, "unproven"), false],
-	])("%#", (boundary, only) => {
-		expect(codingFolderOnlyToldFiles(boundary, viewId)).toBe(only);
-		expect(codingFolderOnlyToldFiles(boundary, undefined)).toBe(false);
+		[of({ unsaved: 2, conflicts: 2 }), "pass"],
+		[of({ unsaved: 2, conflicts: 1 }), undefined],
+		[of({ unsaved: 2, denied: 2 }), "pass"],
+		[of({ unsaved: 3, conflicts: 1, denied: 2 }), "pass"],
+		[of({ unsaved: 3, conflicts: 1, denied: 2, deniedInCheckouts: 1 }), "blocked"],
+		[of({ unsaved: 3, denied: 2, deniedInCheckouts: 2 }), undefined],
+		[of({ unsaved: 2, conflicts: 2, recorded: undefined }), undefined],
+		[of({ unsaved: 1 }), undefined],
+		[of({ unsaved: 0 }), undefined],
+		[of({ unsaved: 1, conflicts: 1, refused: "stopped" }), undefined],
+		[of({ error: "BUSY" }), undefined],
+		[of({ unsaved: 1, conflicts: 1 }, "unproven"), undefined],
+	])("%#", (boundary, told) => {
+		expect(codingFolderToldFiles(boundary, viewId)).toBe(told);
+		expect(codingFolderToldFiles(boundary, undefined)).toBeUndefined();
 	});
 });

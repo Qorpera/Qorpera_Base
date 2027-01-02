@@ -4795,7 +4795,9 @@ describe("a coding session on the folder model", () => {
 				f.boundary.mockResolvedValueOnce({
 					machine: f.machine.machineId,
 					reads: "released" as const,
-					views: [{ viewId: f.viewId, unsaved: 1, unsavedOutcome: "conflict", conflicts: 1, ...counts }],
+					views: [
+						{ viewId: f.viewId, unsaved: 1, unsavedOutcome: "conflict", conflicts: 1, recorded: true, ...counts },
+					],
 				});
 				unsaved.note(f.claim.workerId, { conflicts: [`${checkout}/a.txt`], denied: [], saved: [], whole: true });
 			};
@@ -4867,7 +4869,7 @@ describe("a coding session on the folder model", () => {
 				f.boundary.mockResolvedValueOnce({
 					machine: f.machine.machineId,
 					reads: "released" as const,
-					views: [{ viewId: f.viewId, unsaved: 1, unsavedOutcome: "denied", denied: 1 }],
+					views: [{ viewId: f.viewId, unsaved: 1, unsavedOutcome: "denied", denied: 1, recorded: true }],
 				});
 				f.unsaved.note(f.claim.workerId, { conflicts: [], denied: ["CLAUDE.md"], saved: [], whole: true });
 			};
@@ -4888,23 +4890,80 @@ describe("a coding session on the folder model", () => {
 			expect(await told.hands()).toMatchObject({ landed: told.landed });
 		});
 
-		it("holds work back every time while a file for members lies changed in a checkout", async () => {
+		it("holds work back every time while a file for members lies changed in a checkout, and says which", async () => {
 			const f = await unread();
 			for (const _ of [1, 2]) {
 				f.boundary.mockResolvedValueOnce({
 					machine: f.machine.machineId,
 					reads: "released" as const,
-					views: [{ viewId: f.viewId, unsaved: 1, unsavedOutcome: "denied" }],
+					views: [
+						{
+							viewId: f.viewId,
+							unsaved: 1,
+							unsavedOutcome: "denied",
+							denied: 1,
+							deniedInCheckouts: 1,
+							recorded: true,
+						},
+					],
 				});
-				expect(await f.hands()).toEqual(new Error("CODING_FOLDER_BOUNDARY_HELD:UNSAVED_DENIED"));
+				f.unsaved.note(f.claim.workerId, {
+					conflicts: [],
+					denied: [`${f.checkout}/AGENTS.md`],
+					saved: [],
+					whole: true,
+				});
+				const back = await f.hands();
+				expect(back).toBeInstanceOf(CodingFilesUnsaved);
+				const { summary } = back as CodingFilesUnsaved;
+				expect(summary).toContain(`"/company/${f.checkout}/AGENTS.md" was not saved: this file is for members`);
+				expect(summary).toContain(
+					"out of your commits: until then nothing can be handed in. Then hand the work in again.",
+				);
+				expect(summary).not.toContain("only this once");
 			}
 			expect(f.land).not.toHaveBeenCalled();
+		});
+
+		it("holds work back as before when a file could not be written down", async () => {
+			const f = await unread();
+			f.conflict({ recorded: undefined });
+			expect(await f.hands()).toEqual(new Error("CODING_FOLDER_BOUNDARY_HELD:UNSAVED_CONFLICT"));
+			expect(f.land).not.toHaveBeenCalled();
+		});
+
+		it("names a changed file outside the repositories at the hand-in, once, and sends nothing back for it again", async () => {
+			const f = await unread();
+			f.unsaved.note(f.claim.workerId, { conflicts: ["docs/plan.md"], denied: [], saved: [], whole: true });
+			const back = await f.hands();
+			expect(back).toBeInstanceOf(CodingFilesUnsaved);
+			expect((back as CodingFilesUnsaved).summary).toContain('Your text of "/company/docs/plan.md" was not saved');
+			expect(f.differing).not.toHaveBeenCalled();
+			expect(await f.hands()).toMatchObject({ landed: f.landed });
+		});
+
+		it("sends work back once for more files than it can name, and the next command names the rest", async () => {
+			const names = Array.from({ length: 8 }, (_, n) => `${n}.txt`);
+			const f = await unread({ differing: names });
+			f.unsaved.note(f.claim.workerId, {
+				conflicts: names.map((name) => `${f.checkout}/${name}`),
+				denied: [],
+				saved: [],
+				whole: true,
+			});
+			expect(((await f.hands()) as CodingFilesUnsaved).summary).toContain(
+				"and 3 more, which your next commands name",
+			);
+			expect(await f.hands()).toMatchObject({ landed: f.landed });
+			expect(f.unsaved.words(f.claim.workerId)?.text).toContain(
+				`3 files you wrote were not saved: "/company/${f.checkout}/5.txt"`,
+			);
 		});
 
 		it("looks only at files of the repository that is handed in", async () => {
 			const f = await unread();
 			f.unsaved.note(f.claim.workerId, {
-				conflicts: ["docs/plan.md", `${f.checkout}-old/a.txt`],
+				conflicts: [`${f.checkout}-old/b.txt`, `${f.checkout}-old/a.txt`],
 				denied: [],
 				saved: [],
 				whole: true,

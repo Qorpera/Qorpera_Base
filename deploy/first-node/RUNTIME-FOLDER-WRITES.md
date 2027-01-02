@@ -184,7 +184,10 @@ always preserve non-`saved` outcomes. Then:
   end of its next command, and gives work with such a file in it back once before it is handed in. A later report that
   saved the path takes it off, and so does a hand-in whose commit and checkout agree. A `denied` path, which comes with
   every report for as long as it lies there, is written down and told once in the same way. Outside `code/` it holds no
-  hand-in back after that; in a checkout it does, because it would land with the commit. A report that was not refused
+  hand-in back after that; in a checkout it does, because it would land with the commit. A hand-in passes only when every
+  path of the report is in the record, which holds 200 of a session, 1,000 sessions, 30 days and 4 MiB; past that the
+  sessions heard of least recently go. The record checks the storage through an object of its own, as every writer must:
+  that check refuses a second caller. A report that was not refused
   whole and is too short to have been cut takes it off when it no longer names it;
 - **refused, denied, or not applied** (its folder was not made, the save did not get through) for a unit carrying new
   bytes: the change stays pending in this view, the report says why, and the next boundary tries it again. An agent

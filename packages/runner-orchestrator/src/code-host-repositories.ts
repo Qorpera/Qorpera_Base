@@ -60,7 +60,7 @@ import { attachCodeSession, type CodeAreaBroker } from "./code-host-seed.ts";
 import { pinCodeSiteTree } from "./code-host-sites.ts";
 import {
 	ensureSurfaceStarterRepository,
-	pathsNotAsCommitted,
+	pathsWrittenOverByCommit,
 	verifyStagedSurfaceBranch,
 } from "./code-host-surfaces.ts";
 import type { CodeHostJobs } from "./code-host-views.ts";
@@ -476,7 +476,7 @@ export class CodeHostRepositories implements CodingFolderRepositories, CodingThr
 	): Promise<readonly string[]> {
 		const { repository, workerId } = session.claim;
 		return await this.#job(session, signal, (job) =>
-			pathsNotAsCommitted(job, { repository, workerId, headSha, paths }),
+			pathsWrittenOverByCommit(job, { repository, workerId, headSha, paths }),
 		);
 	}
 
