@@ -84,4 +84,15 @@ begin
 	perform pg_temp.old_says(pg_temp.nc_works() = 1, '11: with both gone it is work of one session, and is fitted as before', pg_temp.nc_works());
 end $$;
 rollback to savepoint nc_ready;
+
+do $$
+declare v_ids constant uuid[] := pg_temp.old_ids(pg_temp.old_waits(pg_temp.cis_dana(), 'Menu', '2', 'src/a.ts')); v_change public.qorpera_surface_changes%rowtype;
+begin
+	select change.* into strict v_change from public.qorpera_surface_changes as change where change.id = v_ids[1];
+	v_change.clashes := jsonb_build_array(jsonb_build_object('change', null, 'base', 'main', 'head', v_change.head_sha));
+	perform pg_temp.old_says(public.qorpera_surface_change_misfits(v_change, 'main'), '12: whoever asks whether a change still fits main, as the agent threads do, gets an answer', v_change.clashes);
+	v_change.clashes := jsonb_build_array(jsonb_build_object('change', v_change.id, 'base', 'main', 'head', v_change.head_sha));
+	perform pg_temp.old_says(not public.qorpera_surface_change_misfits(v_change, 'main'), '12: and a clash with other waiting work is none with main', v_change.clashes);
+end $$;
+rollback to savepoint nc_ready;
 rollback;
