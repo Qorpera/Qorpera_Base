@@ -594,6 +594,7 @@ export const THREAD_LETTER_SIGNS = [
 	"failed",
 	"lapsed",
 	"fell",
+	"others",
 ] as const;
 export interface ThreadLetterSign {
 	readonly kind: (typeof THREAD_LETTER_SIGNS)[number];
