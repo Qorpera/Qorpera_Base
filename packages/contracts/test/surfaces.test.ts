@@ -490,6 +490,21 @@ describe("surfaces contracts", () => {
 			"previewFrame.kept.previewId",
 		);
 		expect(() => parseSurfacePreviewFrameState({ ...failed, fixing: "yes" })).toThrow("previewFrame.fixing");
+
+		const names = ["MAIL_KEY", "STRIPE_KEY"];
+		const without = parseSurfacePreviewFrameState({
+			...failed,
+			startedWithout: names,
+			kept: { ...kept, startedWithout: names },
+		});
+		expect([without.startedWithout, without.kept?.startedWithout]).toEqual([names, names]);
+		const all = parseSurfacePreviewFrameState({
+			...failed,
+			startedWithout: null,
+			kept: { ...kept, startedWithout: null },
+		});
+		expect("startedWithout" in all || "startedWithout" in (all.kept ?? {})).toBe(false);
+		expect(() => parseSurfacePreviewFrameState({ ...failed, startedWithout: "STRIPE_KEY" })).toThrow();
 	});
 
 	it("parses write_file ops that reference a stored folder file", () => {

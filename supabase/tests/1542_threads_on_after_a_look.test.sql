@@ -252,7 +252,7 @@ do $$
 declare v_role text; v_call text;
 begin
 	foreach v_role in array array['anon', 'authenticated', 'service_role', 'qorpera_secret_broker'] loop
-		foreach v_call in array array['qorpera_threads_secret_names(uuid)', 'qorpera_threads_secrets_seen(uuid)', 'qorpera_threads_secrets_not_released(uuid)', 'qorpera_switch_threads_on(uuid,text[],text)', 'qorpera_release_thread_secret(uuid,text,text)', 'qorpera_thread_secrets_looked_at()',
+		foreach v_call in array array['qorpera_threads_secret_names(uuid)', 'qorpera_threads_secrets_seen(uuid)', 'qorpera_threads_secrets_not_released(uuid)', 'qorpera_switch_threads_on(uuid,text[],text,text[])', 'qorpera_release_thread_secret(uuid,text,text)', 'qorpera_thread_secrets_looked_at()',
 			'qorpera_coding_secret_released(public.qorpera_coding_sessions,uuid)', 'qorpera_thread_secret_names(public.qorpera_coding_sessions,uuid)'] loop
 			perform pg_temp.base_assert(not has_function_privilege(v_role, 'public.' || v_call, 'execute'), '12: ' || v_role || ' may call ' || v_call); end loop;
 		perform pg_temp.base_assert(not has_table_privilege(v_role, 'public.qorpera_thread_secrets', 'select'), '12: ' || v_role || ' reads the list');
