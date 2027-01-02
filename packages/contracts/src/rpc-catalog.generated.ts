@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1043,
 	lastMigration: "20261001547000_build_the_newest_change_alone.sql",
-	migrationsSha256: "e3522a344875dcb8061102d88bd89ad78b74d0c45e8e84776ec73b4337c69fb3",
-	rpcCount: 3540,
+	migrationsSha256: "67833857c07b05c9a5ac155dc87d6d7972f0906f69a6899755ccb07a4f3a7972",
+	rpcCount: 3541,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3221,6 +3221,7 @@ export const RPC_CATALOG = {
 	qorpera_surface_build_waiter_fail: { overloads: [{ r: ["p_kind","p_id","p_detail"], o: [] }], roles: [] },
 	qorpera_surface_cancel_coding_workers: { overloads: [{ r: ["p_session_ids"], o: ["p_reason"] }], roles: [] },
 	qorpera_surface_change_file_company_path: { overloads: [{ r: ["p_folder_root","p_op_path"], o: [] }], roles: [] },
+	qorpera_surface_change_misfits: { overloads: [{ r: ["p_change","p_main"], o: [] }], roles: [] },
 	qorpera_surface_changes_release_files_trigger: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_changes_sync_files_trigger: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_checks_failure: { overloads: [{ r: ["p_session"], o: [] }], roles: [] },

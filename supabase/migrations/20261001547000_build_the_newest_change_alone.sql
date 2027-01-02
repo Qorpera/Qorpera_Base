@@ -67,7 +67,7 @@ begin
 		requested_by_user_id = coalesce(requested_by_user_id, v_session.created_by_user_id, v_surface.created_by_user_id)
 	where id = v_preview.id;
 end $$;
-drop function public.qorpera_surface_change_misfits(public.qorpera_surface_changes, text);
+-- WHY: qorpera_surface_change_misfits stays, though nothing here asks it any more: the agent threads' trigger on a change's clashes does.
 
 create function public.qorpera_surface_hold_unasked_repair(p_surface_id uuid, p_change_ids uuid[], p_conflict_paths text[])
 returns public.qorpera_surface_reconciliations language plpgsql security definer set search_path = '' as $$
