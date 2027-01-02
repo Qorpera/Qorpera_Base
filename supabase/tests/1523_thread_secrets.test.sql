@@ -43,6 +43,8 @@ create function pg_temp.ts_used() returns bigint language sql as $$
 $$;
 create function pg_temp.ts_refused() returns text language sql immutable as $$ select '42501 coding repository is unavailable to this session' $$;
 
+savepoint ts_ready;
+
 do $$
 declare v_claim jsonb; v_binding jsonb; v jsonb; v_worker uuid; v_shop text; v_portal text; v_name text; v_used bigint; v_other uuid; v_stranger jsonb; v_company uuid; v_authority uuid;
 begin
@@ -67,6 +69,8 @@ begin
 	perform pg_temp.ts_secret('06', null, 'notes_key', array['company/desk']);
 	perform pg_temp.ts_secret('07', null, 'elsewhere_key', array['surfaces/elsewhere']);
 	perform pg_temp.ts_secret('08', null, 'ungranted_key');
+	insert into public.qorpera_thread_secrets(secret_id, profile_id, name, seen_version, released_version, released_at, released_by) select secret.id, secret.profile_id, upper(secret.secret_name), secret.current_version, secret.current_version, clock_timestamp(), 'Dana'
+	from public.qorpera_cloud_secrets as secret where secret.profile_id = pg_temp.clp_company() on conflict (secret_id) do nothing;
 	perform pg_temp.tr_checks_out(v_claim);
 
 	perform pg_temp.ts_is('1: the home, as before', pg_temp.ts_gets(v_worker), 'company/desk: DATABASE_URL=02 NOTES_KEY=06 PERSONAL_KEY=04');
