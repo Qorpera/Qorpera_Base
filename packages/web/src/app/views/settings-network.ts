@@ -7,7 +7,16 @@ import {
 } from "../../cloud/network-rules.ts";
 import { button, h, icon, notice, replace } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
-import { covers, nameProblemWords, namesIn, READY_NAMES, type ReadyNames } from "../network-names.ts";
+import {
+	buildsFromParts,
+	covers,
+	nameProblemWords,
+	namesIn,
+	READY_NAMES,
+	type ReadyNames,
+	STARTERS,
+} from "../network-names.ts";
+import { asWritten } from "../punycode.ts";
 
 const LOOK_MS = 10_000;
 
@@ -20,14 +29,22 @@ export interface NetworkRulesHost {
 	save(shown: NetworkRulesShown, rules: Rules, signal: AbortSignal): Promise<"saved" | "changed">;
 }
 
-export type NetworkStanding = "open" | "held" | "soon" | "not_held";
+export type NetworkStanding = "open" | "held" | "soon" | "not_everywhere" | "not_held";
 
 // WHY: whatever is not known for certain counts as not in force, for somebody relies on it.
 export function networkStanding(shown: NetworkRulesShown, state: NetworkRulesState | undefined): NetworkStanding {
 	const { mode, block } = shown.rules;
 	if (mode === "open" && !block.length) return "open";
 	if (!state?.hosts) return "not_held";
-	return state.held && state.version === shown.version ? "held" : "soon";
+	if (state.version !== shown.version) return "not_everywhere";
+	return state.held ? "held" : state.soon ? "soon" : "not_everywhere";
+}
+
+function atDots(name: string): (string | HTMLElement)[] {
+	return name
+		.split(/(?<=\.)/)
+		.flatMap((part) => [part, h("wbr")])
+		.slice(0, -1);
 }
 
 function standingLine(standing: NetworkStanding): HTMLElement | null {
@@ -38,6 +55,11 @@ function standingLine(standing: NetworkStanding): HTMLElement | null {
 			return notice("ok", t("In force. Every server your agents run on holds it."));
 		case "soon":
 			return notice("neutral", t("Saved. It is in force within a minute."));
+		case "not_everywhere":
+			return notice(
+				"danger",
+				t("Saved, but not in force on every server. Do not count on it until it says so here."),
+			);
 		case "not_held":
 			return notice(
 				"danger",
@@ -159,6 +181,16 @@ export class NetworkRulesView {
 		this.#input.focus();
 	}
 
+	#pick(mode: Rules["mode"]): void {
+		const { allow } = this.#now();
+		const saved = this.#shown!.rules.allow;
+		const untouched = !saved.length && JSON.stringify(allow) === JSON.stringify(STARTERS);
+		this.#change({
+			mode,
+			allow: mode === "only-listed" && !allow.length ? STARTERS : mode === "open" && untouched ? saved : allow,
+		});
+	}
+
 	#tick(ready: ReadyNames, on: boolean): void {
 		const { mode, allow } = this.#now();
 		this.#change({
@@ -198,7 +230,7 @@ export class NetworkRulesView {
 		const narrower = saved.mode === "open" || saved.allow.some((name) => !draft.allow.includes(name));
 		return [
 			!this.#state?.hosts
-				? t("The servers do not hold such a list yet. It is saved, and it stops nothing until they do.")
+				? t("The servers do not hold such a list yet. Once you save it, it stops nothing until they do.")
 				: narrower
 					? t("When you save, work that is going on is cut off from everything else at once.")
 					: "",
@@ -283,7 +315,7 @@ export class NetworkRulesView {
 					value: mode,
 					checked: now.mode === mode,
 					disabled: !manages || this.#busy,
-					onchange: () => this.#change({ ...this.#now(), mode }),
+					onchange: () => this.#pick(mode),
 				}),
 				h("span", null, label),
 			);
@@ -307,14 +339,8 @@ export class NetworkRulesView {
 							h(
 								"li",
 								null,
-								h(
-									"span",
-									null,
-									...name
-										.split(/(?<=\.)/)
-										.flatMap((part) => [part, h("wbr")])
-										.slice(0, -1),
-								),
+								h("span", null, ...atDots(asWritten(name) ?? name)),
+								asWritten(name) ? h("small", null, ...atDots(name)) : null,
 								name.startsWith("*.") ? h("small", null, t("only what is under it")) : null,
 								manages
 									? h(
@@ -348,6 +374,15 @@ export class NetworkRulesView {
 				{ class: "settings-network-note" },
 				t("A name goes for everything under it as well: example.com also opens shop.example.com."),
 			),
+			buildsFromParts(now.allow)
+				? null
+				: h(
+						"p",
+						{ class: "settings-network-before" },
+						t(
+							"The agents can not fetch the parts the projects are built from, and work that needs them does not get through.",
+						),
+					),
 			manages
 				? h(
 						"fieldset",

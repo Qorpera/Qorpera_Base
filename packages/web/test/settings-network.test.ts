@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { NETWORK_RULES_PATH } from "@qorpera/cloud-client/network-rules";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { covers, nameProblemWords, namesIn, READY_NAMES } from "../src/app/network-names.ts";
+import { covers, nameProblemWords, namesIn, READY_NAMES, STARTERS } from "../src/app/network-names.ts";
+import { asWritten } from "../src/app/punycode.ts";
 import { type NetworkRulesHost, NetworkRulesView, networkStanding } from "../src/app/views/settings-network.ts";
 import { type Cloud, CloudRpcError } from "../src/cloud/client.ts";
 import {
@@ -51,11 +52,36 @@ describe("the name of a website somebody writes", () => {
 		["https://shop.qorpera.site", "ours"],
 		["what ever?!", "inside"],
 		["under_score.example", "not_a_name"],
+		["co.uk", "shared"],
+		["https://www.com.au/", "shared"],
+		["*.github.io", "shared"],
+		["vercel.app", "shared"],
 		["*.*.example", "not_a_name"],
 	])("is not taken from %s", (typed, problem) => {
 		const [found] = namesIn(typed);
 		expect(found).toMatchObject({ problem });
 		expect(nameProblemWords(found as never)).toContain((found as { typed: string }).typed);
+	});
+
+	it("is taken where it stands below a shared ending, and where it only looks like one", () => {
+		const names = ["shop.co.uk", "me.github.io", "co.example", "com.dk.example", "id.me.example", "t.co"];
+		expect(namesIn(names.join(" "))).toEqual(names.map((name) => ({ name })));
+	});
+
+	it.each([
+		["xn--blbr-roah.dk", "blåbær.dk"],
+		["xn--mnchen-3ya.de", "münchen.de"],
+		[
+			"shop.xn--p1b6ci4b4b3a.xn--11b5bs3a9aj6g",
+			"shop.\u0909\u0926\u093e\u0939\u0930\u0923.\u092a\u0930\u0940\u0915\u094d\u0937\u093e",
+		],
+		["*.xn--blbr-roah.dk", "*.blåbær.dk"],
+		["example.com", undefined],
+		["xn--not%code.dk", undefined],
+		["xn--a.dk", undefined],
+	])("is shown the way it is written: %s", (name, written) => {
+		expect(asWritten(name)).toBe(written);
+		if (written) expect(namesIn(written)).toEqual([{ name }]);
 	});
 
 	it("is not ours only because it ends like ours", () => {
@@ -83,7 +109,14 @@ describe("whether it is in force", () => {
 		["a list the hosts ignore", shown("only-listed"), IGNORES, "not_held"],
 		["a list the hosts ignore, whatever else is said", shown("only-listed"), { ...IGNORES, held: true }, "not_held"],
 		["a list they hold", shown("only-listed"), HOLDS, "held"],
-		["a newer one than they hold", { ...shown("only-listed"), version: "v2" }, HOLDS, "soon"],
+		["a newer one than they hold", { ...shown("only-listed"), version: "v2" }, HOLDS, "not_everywhere"],
+		[
+			"a newer one than the database knows",
+			{ ...shown("only-listed"), version: "v2" },
+			{ ...HOLDS, held: false, soon: true },
+			"not_everywhere",
+		],
+		["one they have not managed in a minute", shown("only-listed"), { ...HOLDS, held: false }, "not_everywhere"],
 		["one they are about to hold", shown("only-listed"), { ...HOLDS, held: false, soon: true }, "soon"],
 		["names refused by hand, ignored", shown("open", [], ["b.example"]), IGNORES, "not_held"],
 		["names refused by hand, held", shown("open", [], ["b.example"]), HOLDS, "held"],
@@ -238,10 +271,18 @@ describe("the websites in Settings", () => {
 	});
 
 	it("says before it is saved what stops at that moment, and that an empty list means no website", async () => {
-		const { pick, warned, add, names, press, host, says } = await opened(shown("open"), HOLDS);
+		const { pick, warned, add, all, names, press, host, now, says } = await opened(shown("open"), HOLDS);
 		expect(says()).not.toContain("The list");
 		pick("only-listed");
+		expect(names()).toEqual(STARTERS);
+		expect(warned()).toEqual(["When you save, work that is going on is cut off from everything else at once."]);
+		pick("open");
+		expect(warned()).toEqual([]);
+		expect(says()).not.toContain("Undo");
+		pick("only-listed");
+		for (const name of STARTERS) all(`[aria-label="Remove ${name}"]`)[0]!.click();
 		expect(warned()).toEqual([
+			"The agents can not fetch the parts the projects are built from, and work that needs them does not get through.",
 			"When you save, work that is going on is cut off from everything else at once.",
 			"The list is empty. Then the agents can reach no website at all.",
 		]);
@@ -249,12 +290,16 @@ describe("the websites in Settings", () => {
 		expect(names()).toEqual(["example.com"]);
 		expect([input.value, document.activeElement]).toEqual(["localhost", input]);
 		expect(says()).toContain("“localhost” is no website on the internet.");
-		expect(warned()).toEqual(["When you save, work that is going on is cut off from everything else at once."]);
+		expect(warned()).toEqual([
+			"The agents can not fetch the parts the projects are built from, and work that needs them does not get through.",
+			"When you save, work that is going on is cut off from everything else at once.",
+		]);
+		now.state = { version: "v2", hosts: true, held: false, soon: true };
 		press("Save");
 		await settle();
 		expect(host.save.mock.calls[0]![1]).toEqual({ mode: "only-listed", allow: ["example.com"] });
 		expect(says()).toContain("Saved. It is in force within a minute.");
-		expect(warned()).toEqual([]);
+		expect(warned()).toHaveLength(1);
 	});
 
 	it("says nothing of cutting off where the servers hold no list, nor where one only adds to it", async () => {
@@ -262,9 +307,9 @@ describe("the websites in Settings", () => {
 		ignoring.pick("only-listed");
 		ignoring.add("example.com");
 		expect(ignoring.warned()).toEqual([
-			"The servers do not hold such a list yet. It is saved, and it stops nothing until they do.",
+			"The servers do not hold such a list yet. Once you save it, it stops nothing until they do.",
 		]);
-		const wider = await opened(shown("only-listed", ["a.example"]), HOLDS);
+		const wider = await opened(shown("only-listed", ["a.example", ...STARTERS]), HOLDS);
 		wider.add("b.example");
 		expect(wider.warned()).toEqual([]);
 		wider.all<HTMLButtonElement>('[aria-label="Remove a.example"]')[0]!.click();
@@ -336,6 +381,8 @@ describe("the websites in Settings", () => {
 		expect(long.all(".settings-network-list li > span")[0]!.innerHTML).toBe(
 			"release-assets.<wbr>githubusercontent.<wbr>com",
 		);
+		const danish = await opened(shown("only-listed", ["xn--blbr-roah.dk"]), HOLDS);
+		expect(danish.all(".settings-network-list li")[0]!.textContent).toBe("blåbær.dkxn--blbr-roah.dk");
 		const { folder } = folderWith('mode = "shut"\n');
 		const broken = await opened(shown("open"), HOLDS);
 		broken.host.read.mockImplementation((signal) => readNetworkRules(folder, signal));

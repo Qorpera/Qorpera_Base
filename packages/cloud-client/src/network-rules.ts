@@ -132,6 +132,7 @@ export function parseNetworkRulesFile(text: string): NetworkRulesParseResult {
 }
 
 const LISTED_WITH_COMMENT = /^\s*(?:"([^"]+)"|'([^']+)')\s*,?\s*(#.*?)\s*$/;
+const LIST_END_WITH_COMMENT = /^[^\]#]*\]\s*(#.*?)\s*$/;
 const MODE_WITH_COMMENT = /^\s*(?:"?mode"?)\s*=\s*(?:"[^"]*"|'[^']*')\s*(#.*?)\s*$/;
 
 export function writeNetworkRules(text: string | null, rules: Pick<NetworkRulesFile, "mode" | "allow">): string {
@@ -144,20 +145,25 @@ export function writeNetworkRules(text: string | null, rules: Pick<NetworkRulesF
 	});
 	const comments = new Map<string, string>();
 	let modeComment = "";
+	let listComment = "";
 	for (const { key, at, end } of placed) {
 		if (at === null || end === null) continue;
 		if (key === "mode") modeComment = MODE_WITH_COMMENT.exec(lines[at]!)?.[1] ?? "";
-		else
+		else {
+			listComment = LIST_END_WITH_COMMENT.exec(lines[end]!)?.[1] ?? "";
 			for (const line of lines.slice(at + 1, end)) {
 				const found = LISTED_WITH_COMMENT.exec(line);
 				if (found) comments.set((found[1] ?? found[2])!, found[3]!);
 			}
+		}
 	}
 	const written = {
 		mode: `mode = "${rules.mode}"${modeComment ? ` ${modeComment}` : ""}`,
-		allow: rules.allow.length
-			? `allow = [\n${rules.allow.map((name) => `\t"${name}",${comments.has(name) ? ` ${comments.get(name)}` : ""}`).join("\n")}\n]`
-			: "allow = []",
+		allow: `${
+			rules.allow.length
+				? `allow = [\n${rules.allow.map((name) => `\t"${name}",${comments.has(name) ? ` ${comments.get(name)}` : ""}`).join("\n")}\n]`
+				: "allow = []"
+		}${listComment ? ` ${listComment}` : ""}`,
 	};
 	const there = placed.filter(({ at }) => at !== null).sort((a, b) => b.at! - a.at!);
 	for (const { key, at, end } of there) lines.splice(at!, end! - at! + 1, written[key]);

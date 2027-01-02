@@ -5,7 +5,32 @@ const ADDRESS = /^(?:\[.*\]|\d+(?:\.\d+){3})$/;
 const INSIDE = /(?:^|\.)(?:localhost|local|internal|lan|home\.arpa|ts\.net)$/;
 const OURS = /(?:^|\.)qorpera\.(?:com|site)$/;
 
-export type NameProblem = "address" | "inside" | "ours" | "not_a_name";
+const SHARED_BY_A_COUNTRY =
+	/^(?:ac|co|com|edu|gob|gov|gouv|govt|gv|id|ltd|me|mil|ne|net|nom|or|org|plc|sch)\.[a-z]{2}$/;
+const SHARED_BY_A_HOST = new Set([
+	"amazonaws.com",
+	"appspot.com",
+	"azurewebsites.net",
+	"blogspot.com",
+	"cloudfront.net",
+	"firebaseapp.com",
+	"fly.dev",
+	"github.io",
+	"gitlab.io",
+	"herokuapp.com",
+	"myshopify.com",
+	"netlify.app",
+	"onrender.com",
+	"pages.dev",
+	"surge.sh",
+	"vercel.app",
+	"web.app",
+	"windows.net",
+	"wordpress.com",
+	"workers.dev",
+]);
+
+export type NameProblem = "address" | "inside" | "ours" | "shared" | "not_a_name";
 
 export type NameFound = { readonly name: string } | { readonly problem: NameProblem; readonly typed: string };
 
@@ -23,6 +48,7 @@ function nameIn(typed: string): NameFound {
 	if (OURS.test(host)) return { problem: "ours", typed };
 	// WHY: a page's www. leads to the name without it and back, and a list with only one of them stops half-way.
 	const bare = !under && host.split(".").length > 2 ? host.replace(/^www\./, "") : host;
+	if (SHARED_BY_A_COUNTRY.test(bare) || SHARED_BY_A_HOST.has(bare)) return { problem: "shared", typed };
 	const name = under ? `*.${bare}` : bare;
 	return isNetworkRulesName(name) ? { name } : { problem: "not_a_name", typed };
 }
@@ -52,6 +78,8 @@ export function nameProblemWords({
 			return t("“{typed}” is ours and need not be listed. What the agents need from us goes another way.", {
 				typed,
 			});
+		case "shared":
+			return t("“{typed}” is no single website, but an ending that many share. Write the whole name.", { typed });
 		case "not_a_name":
 			return t("“{typed}” is not the name of a website. Write it like example.com.", { typed });
 	}
@@ -90,6 +118,14 @@ export const READY_NAMES: readonly ReadyNames[] = [
 		without: () => t("Without it they can not fetch ready-made machines, such as a database to try things on."),
 	},
 ];
+
+export const STARTERS: readonly string[] = READY_NAMES.filter(({ id }) => id === "npm" || id === "github").flatMap(
+	({ names }) => names,
+);
+
+export function buildsFromParts(listed: readonly string[]): boolean {
+	return ["registry.npmjs.org", "github.com"].every((name) => covers(listed, name));
+}
 
 export function covers(listed: readonly string[], name: string): boolean {
 	return listed.some((entry) =>

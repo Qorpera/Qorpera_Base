@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1042,
 	lastMigration: "20261001558000_whether_the_hosts_hold_the_network_rules.sql",
-	migrationsSha256: "af0602fec070655ae66c27d8c6cef41bb0b3993d9e303a61ff4757fc05194638",
-	rpcCount: 3539,
+	migrationsSha256: "1a81f2e3032030b6e8213872470ef4fda19d20e22a740102f963004c097a04c5",
+	rpcCount: 3540,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -74,6 +74,7 @@ export const RPC_CATALOG = {
 	qorpera_advance_routine_next_due: { overloads: [{ r: ["p_routine_id","p_expected_version","p_trigger_id","p_expected_last_scheduled_for","p_next_due_at"], o: [] }], roles: ["service_role"] },
 	qorpera_agent_creatable_path_kind: { overloads: [{ r: ["p_path"], o: [] }], roles: [] },
 	qorpera_agent_exit_network_rules: { overloads: [{ r: ["p_companies"], o: [] }], roles: [] },
+	qorpera_agent_exit_rules_applied: { overloads: [{ r: ["p_value"], o: [] }], roles: [] },
 	qorpera_agent_hired_by_run: { overloads: [{ r: ["p_environment_id","p_staff_agent_id"], o: [] }], roles: [] },
 	qorpera_agent_mail_receipt: { overloads: [{ r: ["p_mail","p_threaded"], o: [] }], roles: [] },
 	qorpera_agent_pair_key: { overloads: [{ r: ["p_a","p_b"], o: [] }], roles: [] },

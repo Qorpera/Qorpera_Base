@@ -401,6 +401,19 @@ describe("QorperaOS/rules/network.toml as a company state file", () => {
 		}
 	});
 
+	it.each([
+		['allow = ["a.example"] # keep me\n', "# keep me"],
+		['allow = [\n\t"a.example", # code\n] # keep [me], too\n', "# keep [me], too"],
+		["allow = [] # none yet\n", "# none yet"],
+	])("keeps the comment behind a list: %s", (text, comment) => {
+		for (const allow of [["a.example", "b.example"], []]) {
+			const written = writeNetworkRules(text, { mode: "only-listed", allow });
+			expect(written.split("\n").find((line) => line.includes("]") && !line.includes("code"))).toMatch(/\] #/);
+			expect(written).toContain(`] ${comment}`);
+			expect(parseNetworkRulesFile(written).file?.allow).toEqual(allow);
+		}
+	});
+
 	it("writes a thousand names, and the same ones again without a change", () => {
 		const allow = Array.from({ length: NETWORK_RULES_MAX_NAMES }, (_, index) => `n${index}.example`);
 		const once = writeNetworkRules(null, { mode: "only-listed", allow });

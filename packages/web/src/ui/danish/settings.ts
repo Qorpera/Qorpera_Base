@@ -992,8 +992,8 @@ export const SETTINGS: Record<string, string> = {
 	"“{name}” is on the list already.": "»{name}« står allerede på listen.",
 	"The list takes at most {count} names.": "Listen kan højst have {count} navne.",
 	"Somebody has changed it meanwhile. This is how it stands now.": "Nogen har ændret det imens. Sådan står det nu.",
-	"The servers do not hold such a list yet. It is saved, and it stops nothing until they do.":
-		"Serverne holder ikke sådan en liste endnu. Den bliver gemt, og den stopper ikke noget, før de gør.",
+	"The servers do not hold such a list yet. Once you save it, it stops nothing until they do.":
+		"Serverne holder ikke sådan en liste endnu. Når du har gemt den, stopper den ikke noget, før de gør.",
 	"When you save, work that is going on is cut off from everything else at once.":
 		"Når du gemmer, bliver arbejde, der er i gang, straks afskåret fra alt andet.",
 	"The list is empty. Then the agents can reach no website at all.":
@@ -1045,4 +1045,10 @@ export const SETTINGS: Record<string, string> = {
 	Docker: "Docker",
 	"A website that shares its address with one on the list can still be reached.":
 		"Et websted, der deler adresse med et på listen, kan stadig nås.",
+	"Saved, but not in force on every server. Do not count on it until it says so here.":
+		"Gemt, men den gælder ikke på alle servere. Regn ikke med den, før det står her.",
+	"“{typed}” is no single website, but an ending that many share. Write the whole name.":
+		"»{typed}« er ikke ét websted, men en endelse, som mange deler. Skriv hele navnet.",
+	"The agents can not fetch the parts the projects are built from, and work that needs them does not get through.":
+		"Agenterne kan ikke hente de dele, projekterne er bygget af, og arbejde, der skal bruge dem, kommer ikke igennem.",
 };

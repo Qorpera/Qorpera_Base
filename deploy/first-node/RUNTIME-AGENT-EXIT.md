@@ -366,14 +366,22 @@ server name check.
     that runs. All resolvers log to the exit's one `dns.log`. `verify` fails when the reconciler's
     status is stale or names a problem: no usable rules, a resolver not answering, a map it cannot read or set.
 - **Whether it is held (20261001558000).** An exit from before E8b ignores the file and can still be healthy, and one
-  whose rules reader cannot read the database stays healthy for a while with the old rules. So an exit that holds the
-  rules says until when: every company's rules saved by that time are in force on this host. The node observer passes
-  it on as `rulesHeldAt` in its report, a time or null; missing is null. The exit writes it in a file of its own,
-  never as a new key in `health.json`: an observer from before refuses a file with a key it does not know.
-  `qorpera_read_network_rules_state(company)` tells a company's members `hosts` (every host that counts holds such
-  rules at all), `held` (the saved version is in force, with 5 seconds for two clocks) and `soon`. Every enabled host
-  counts, and any other with a machine of the company, asleep too. The migration comes before the observer that sends
-  the time. Until then Settings says that a saved rule is not in force.
+  whose rules reader cannot read the database stays healthy for a while with the old rules. So each exit says which
+  version it has applied, company by company, and no clock is compared with another.
+  - The node observer passes it on as `rulesApplied` in its report: an object from company id to the version the rules
+    reader got with the rules, or null beside a company that is open or whose first rules are not applied yet. Every
+    company with a machine on the host is named, asleep or awake. One that is not named has no machine there, and its
+    first one gets no network before its rules are applied. Where applying fails, the company keeps its old version.
+  - Missing or null as a whole: this exit applies no rules, or cannot say which. So is it with more than 500
+    companies. A value the database cannot read counts as null and never costs the host its report.
+  - The exit writes it in a file of its own, never as a new key in `health.json`: an observer from before refuses a
+    file with a key it does not know.
+  - `qorpera_read_network_rules_state(company)` tells a company's members `hosts` (every host that counts applies
+    rules at all), `held` (none of them has another version than the saved one) and `soon` (less than a minute since
+    the save). A report counts for a minute after it reached the database, and only if the exit is healthy in it. Every
+    enabled host counts, and any other with a machine of the company.
+  - The migration comes before the observer that sends the key. Until then Settings says that a saved rule is not in
+    force.
 - **Block list:** the exit's DNS refuses a blocked name for that company's machines. No address is blocked, so other
   sites behind the same CDN are untouched. A machine that reaches a site by address, or through its own encrypted
   DNS, gets past a block list.
