@@ -128,7 +128,7 @@ begin
 		perform pg_temp.po_is('5: nor what stopped it before it was there to be opened: ' || v_said.error, pg_temp.po_card() || ' ' || (pg_temp.tr_hand_in('shop')).state, jsonb_build_object('kind', v_said.kind)::text || ' waiting');
 		if v_said.says is not null then perform pg_temp.po_is('5: and a yes waits for that too: ' || v_said.kind, pg_temp.po_yes(), pg_temp.po_no(v_said.says)); end if;
 	end loop;
-	perform pg_temp.base_assert(public.qorpera_thread_waits_for((pg_temp.tr_thread()).id) like 'Waits for a yes: "Work 2" since % UTC. Nobody has been able to open "Work 2" yet, and nobody can say yes to it until then.', '4: what it waits for says so: ' || public.qorpera_thread_waits_for((pg_temp.tr_thread()).id));
+	perform pg_temp.po_is('4: what holds it up says so', public.qorpera_thread_held_up((pg_temp.tr_thread()).id), 'Nobody has been able to open "Work 2" yet, and nobody can say yes to it until then.');
 	perform pg_temp.po_is('4: its thread is not told that it should mend it', pg_temp.po_reads(v_last), 'nothing');
 	v_preview := pg_temp.po_opens(array[v_hand_in.change_id]);
 	perform pg_temp.po_is('5: opened again it is made again', pg_temp.po_card(), 'opens');

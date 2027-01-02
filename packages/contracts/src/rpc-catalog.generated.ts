@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1057,
-	lastMigration: "20261001549500_a_yes_to_what_was_shown.sql",
-	migrationsSha256: "698ef9c226ac6530c1a911d43873c6d9277cc52f27f55bdd1dc702633fb00a8a",
-	rpcCount: 3734,
+	migrationCount: 1058,
+	lastMigration: "20261001549600_what_cannot_be_opened_and_what_is_on_its_way.sql",
+	migrationsSha256: "96da546cf9c6ad50c75952ff779139f242993f9a4199a4ac6de65d5b8cc820c2",
+	rpcCount: 3737,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3515,11 +3515,13 @@ export const RPC_CATALOG = {
 	qorpera_thread_hears: { overloads: [{ r: ["p_thread_id"], o: [] }], roles: [] },
 	qorpera_thread_held: { overloads: [{ r: ["p_thread_id"], o: [] }], roles: [] },
 	qorpera_thread_held_count: { overloads: [{ r: ["p_held"], o: [] }], roles: [] },
+	qorpera_thread_held_up: { overloads: [{ r: ["p_thread_id"], o: [] }], roles: [] },
 	qorpera_thread_held_with_work: { overloads: [{ r: ["p_thread_id"], o: ["p_surface_id","p_writes"] }], roles: [] },
 	qorpera_thread_holds: { overloads: [{ r: ["p_hand_in"], o: [] }, { r: ["p_held","p_part"], o: [] }], roles: [] },
 	qorpera_thread_is_open: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_thread_is_tried: { overloads: [{ r: ["p_thread_id","p_at"], o: [] }], roles: [] },
 	qorpera_thread_keeps_checkouts: { overloads: [{ r: ["p_worker_id"], o: [] }], roles: [] },
+	qorpera_thread_lands: { overloads: [{ r: ["p_thread_id"], o: [] }], roles: [] },
 	qorpera_thread_lately: { overloads: [{ r: ["p_thread","p_heard","p_newest"], o: [] }], roles: [] },
 	qorpera_thread_leaves: { overloads: [{ r: ["p_binding","p_heard_to","p_leaves"], o: [] }], roles: ["service_role"] },
 	qorpera_thread_letter_subject: { overloads: [{ r: ["p_arguments"], o: [] }], roles: [] },
@@ -3559,6 +3561,7 @@ export const RPC_CATALOG = {
 	qorpera_thread_secrets_looked_at: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_thread_sent_letters: { overloads: [{ r: ["p_thread","p_newest"], o: [] }], roles: [] },
 	qorpera_thread_settled: { overloads: [{ r: ["p_thread_id","p_repository"], o: [] }], roles: [] },
+	qorpera_thread_shut: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_thread_since: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_thread_speaker: { overloads: [{ r: ["p_entry"], o: [] }], roles: [] },
 	qorpera_thread_speaks: { overloads: [{ r: ["p_thread","p_entry"], o: [] }], roles: [] },
