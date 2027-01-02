@@ -6,6 +6,13 @@ import {
 	relayControlRefusal,
 } from "./cloud-native-tool-boundary.ts";
 
+// WHY: JSON leaves these line breaks as they are, and what follows one would stand on a line of its own in the brief.
+export const quotedOnOneLine = (text: string): string =>
+	JSON.stringify(text).replace(
+		/[\u007f-\u009f\u2028\u2029]/g,
+		(character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
+	);
+
 export interface FindingTurn {
 	readonly kind: "finding";
 	readonly says: string;
@@ -75,7 +82,7 @@ export function foundSoFar(turn: FoundTurn): string {
 				? "A stranger saw the same, so that sentence is settled."
 				: "A stranger did not see it, so that sentence is open again, for somebody else.";
 	return [
-		`This session set out to show ${JSON.stringify(turn.says)} and found it false: ${JSON.stringify(turn.saw)} ${looked}`,
+		`This session set out to show ${quotedOnOneLine(turn.says)} and found it false: ${quotedOnOneLine(turn.saw)} ${looked}`,
 		turn.looked && turn.owes
 			? "Before any new work, say what it will show: `coding_report_progress`, `toProveFalse.instead`, with `says` and `shownWhen`. Without new work, leave what is handed in as it is."
 			: "",
@@ -100,16 +107,16 @@ export const FINDING_INSTRUCTIONS = [
 export function findingBrief(turn: FindingTurn, place: string): string {
 	const unpack = (sha: string) => `\`T=$(mktemp -d) && git archive ${sha} | tar -x -C "$T" && echo "$T"\``;
 	const versions = turn.liveSha
-		? `The version of ${JSON.stringify(place)} they looked at holds a change of their own. Unpack it into a new folder with ${unpack(turn.commitSha)}, and the version that is live now, without their change, with ${unpack(turn.liveSha)}. If you see it only in theirs, it may be their change that breaks it: then it does not speak against the sentence, and you say so.`
-		: `They looked at ${JSON.stringify(place)} as it is live now. Unpack it into a new folder with ${unpack(turn.commitSha)}.`;
+		? `The version of ${quotedOnOneLine(place)} they looked at holds a change of their own. Unpack it into a new folder with ${unpack(turn.commitSha)}, and the version that is live now, without their change, with ${unpack(turn.liveSha)}. If you see it only in theirs, it may be their change that breaks it: then it does not speak against the sentence, and you say so.`
+		: `They looked at ${quotedOnOneLine(place)} as it is live now. Unpack it into a new folder with ${unpack(turn.commitSha)}.`;
 	return `# You look at what somebody found
-Somebody set out to show this, and came to believe that it is not so: ${JSON.stringify(turn.says)}
-The part they doubt: ${JSON.stringify(turn.part)}
-What they say they saw: ${JSON.stringify(turn.saw)}
-How you can see the same: ${JSON.stringify(turn.repeat)}
+Somebody set out to show this, and came to believe that it is not so: ${quotedOnOneLine(turn.says)}
+The part they doubt: ${quotedOnOneLine(turn.part)}
+What they say they saw: ${quotedOnOneLine(turn.saw)}
+How you can see the same: ${quotedOnOneLine(turn.repeat)}
 You do not know them. ${versions} You may read the company's files under /company.${
 		turn.before
-			? `\nEarlier somebody else tried the sentence and said no: ${JSON.stringify(turn.before)} That can have had another cause, so it is no answer to your question.`
+			? `\nEarlier somebody else tried the sentence and said no: ${quotedOnOneLine(turn.before)} That can have had another cause, so it is no answer to your question.`
 			: ""
 	}
 
