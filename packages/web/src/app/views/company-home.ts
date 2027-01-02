@@ -25,10 +25,11 @@ import {
 	wentLiveLine,
 	whenWords,
 } from "../company-words.ts";
-import { decidedWords } from "../decided-words.ts";
+import { decidedAndTakenBack, tookBackWords } from "../decided-words.ts";
 import { everybodyOf } from "../everybody.ts";
 import { lettersHash, navigate, siteHash, surfaceHash, thingHash, threadHash } from "../router.ts";
 import { surfaceBySlug, surfacesOf } from "../surfaces-store.ts";
+import { calledAs } from "../thread-words.ts";
 import { threadsOf, threadsOn } from "../threads.ts";
 import { AgreementCards, type AgreementsHost } from "./agreements.ts";
 import { OldList } from "./old-list.ts";
@@ -598,8 +599,8 @@ export class CompanyHome {
 									null,
 									[
 										t("Went live {time}", { time: clockWords(piece.at, now) }),
-										decidedWords(piece.decided, names, now),
-										piece.undone ? t("It has been taken back.") : "",
+										decidedAndTakenBack(piece.decided, names, now),
+										piece.undone && !piece.decided?.takenBack ? t("It has been taken back.") : "",
 									]
 										.filter(Boolean)
 										.join(" · "),
@@ -767,13 +768,21 @@ export class CompanyHome {
 		const href = this.#hrefOf(thing);
 		const mayDecide = this.#company.store.get().team?.capabilities.write === true;
 		const maker = threadsOf(this.#company)?.state.view?.threads.find((item) => item.threadId === thing.threadId);
-		const line = thingLine(thing, now, mayDecide, maker?.name);
+		const made = maker && calledAs(maker);
+		const line = thingLine(thing, now, mayDecide, made);
+		const names = companyNames(this.#company);
+		const { gone } = thing;
 		const decided =
 			thing.decided !== undefined &&
-			(thing.decided || ["live", "elsewhere"].includes(thing.state)) &&
+			(thing.decided || gone || ["live", "elsewhere"].includes(thing.state)) &&
 			thing.kind !== "mail" &&
 			thing.at
-				? decidedWords(thing.decided, companyNames(this.#company), now)
+				? [
+						thing.decided || !gone ? decidedAndTakenBack(thing.decided, names, now) : "",
+						gone ? tookBackWords(gone, names, now, gone.title) : "",
+					]
+						.filter(Boolean)
+						.join(" ")
 				: "";
 		const known = surfacesOf(this.#company);
 		const title =
@@ -781,7 +790,7 @@ export class CompanyHome {
 				? (surfaceBySlug(known.state, thing.slug)?.title ?? thing.title)
 				: thing.title;
 		const card = this.#blankCard(thing.id, href);
-		const shown = JSON.stringify([presentationLocale(), thing, title, href, mayDecide, maker?.name]);
+		const shown = JSON.stringify([presentationLocale(), thing, title, href, mayDecide, made]);
 		if (card.shown === shown) {
 			for (const [part, words] of [
 				[".company-thing-line-words", line],

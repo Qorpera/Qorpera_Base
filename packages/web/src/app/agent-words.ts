@@ -1,4 +1,8 @@
+import type { ThreadLetterOfAnother, ThreadLetterSign } from "@qorpera/contracts";
 import { t } from "../ui/preferences.ts";
+import { clockWords } from "./company-words.ts";
+import { youWhoDid } from "./own-name.ts";
+import { listed } from "./thread-words.ts";
 
 // WHY: these are the sentences the platform writes to an agent. They stand in its conversation because it reads them there, and a person reads what happened instead.
 const LETTER = String.raw`your letter to (.+?), "(?:[^"\\]|\\.)*"`;
@@ -31,6 +35,68 @@ export interface Did {
 	readonly saw?: string;
 }
 
+function another(
+	{ by, byUserId, to, at, subject, state }: ThreadLetterOfAnother,
+	me: string | null,
+	now: number,
+): string {
+	const said = {
+		name: byUserId !== null && byUserId === me ? youWhoDid() : by,
+		to,
+		subject,
+		time: clockWords(at, now),
+	};
+	switch (state) {
+		case "sent":
+			return t("{name} wrote to {to} {time}: “{subject}”.", said);
+		case "maybe_sent":
+			return t("{name} may have written to {to} {time}: “{subject}”.", said);
+		case "on_its_way":
+			return t("{name} has a letter to {to} on its way: “{subject}”.", said);
+	}
+}
+
+export function letterSays(letter: ThreadLetterSign, name: string, me: string | null, now: number): Did {
+	const to = listed(letter.to);
+	const about = (says: string): Did => ({
+		says: letter.subject ? t("{says}: “{subject}”", { says, subject: letter.subject }) : says,
+		...(letter.word ? { saw: letter.word } : {}),
+	});
+	switch (letter.kind) {
+		case "yes":
+			return about(t("{name} said yes to the letter to {to}", { name, to }));
+		case "no":
+			return about(t("{name} said no to the letter to {to}", { name, to }));
+		case "corrected":
+			return about(t("{name} changed the letter to {to} and sent it", { name, to }));
+		case "again":
+			return about(
+				name === youWhoDid()
+					? t("You are sending the letter to {to} once more", { to })
+					: t("{name} sends the letter to {to} once more", { name, to }),
+			);
+		case "left":
+			return about(t("{name} left the letter to {to} as it is", { name, to }));
+		case "unsure":
+			return about(t("Nobody knows whether the letter to {to} arrived", { to }));
+		case "failed":
+			return about(t("The letter to {to} did not go out", { to }));
+		case "lapsed":
+			return about(t("The yes to the letter to {to} was never used and no longer holds", { to }));
+		case "fell":
+			return about(t("The letter to {to} was not sent and no longer waits", { to }));
+		case "others":
+			return {
+				says: [
+					t("The letter to {to} still waits for a yes.", { to }),
+					...(letter.others?.length
+						? letter.others.map((one) => another(one, me, now))
+						: [t("Somebody else here has written to them meanwhile.")]),
+				].join(" "),
+			};
+	}
+}
+
 export function memberDid(name: string, says: string): Did | undefined {
 	const to = (found: RegExpExecArray | null) => found?.[1] ?? found?.[2];
 	const yes = to(YES_LETTER.exec(says));
@@ -48,7 +114,13 @@ export function memberDid(name: string, says: string): Did | undefined {
 	const corrected = to(CORRECTED.exec(says));
 	if (corrected) return { says: t("{name} changed the letter to {to} and sent it", { name, to: corrected }) };
 	const again = to(AGAIN.exec(says));
-	if (again) return { says: t("{name} sends the letter to {to} once more", { name, to: again }) };
+	if (again)
+		return {
+			says:
+				name === youWhoDid()
+					? t("You are sending the letter to {to} once more", { to: again })
+					: t("{name} sends the letter to {to} once more", { name, to: again }),
+		};
 	const left = to(LEFT.exec(says));
 	if (left) return { says: t("{name} left the letter to {to} as it is", { name, to: left }) };
 	const unsure = to(UNSURE.exec(says));

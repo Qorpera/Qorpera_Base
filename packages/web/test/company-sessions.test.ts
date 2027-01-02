@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import type { Agreements } from "@qorpera/contracts";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { threadExample } from "../../contracts/test/thread-example.ts";
 import { CompanyController } from "../src/app/company.ts";
 import { attachAgreements, type CompanyAgreements } from "../src/app/company-agreements.ts";
@@ -18,7 +18,7 @@ import {
 	undoneLine,
 	workLine,
 } from "../src/app/company-words.ts";
-import { decidedWords } from "../src/app/decided-words.ts";
+import { decidedWords, tookBackWords } from "../src/app/decided-words.ts";
 import { lettersHash } from "../src/app/router.ts";
 import { attachSurfaces } from "../src/app/surfaces-store.ts";
 import { attachThreads, type Threads } from "../src/app/threads.ts";
@@ -35,8 +35,9 @@ import {
 	parseCompanySessions,
 	readCompanySessions,
 } from "../src/cloud/company-sessions.ts";
-import type { Decided } from "../src/cloud/decided.ts";
+import { type Decided, parseDecided } from "../src/cloud/decided.ts";
 import { linkHref } from "../src/ui/dom.ts";
+import { setLanguagePreference } from "../src/ui/preferences.ts";
 import { fixture, id, profileA, staff, stubFigureMotion, team, userA } from "./fixtures.ts";
 import { storeWith } from "./surface-fixtures.ts";
 
@@ -335,6 +336,15 @@ describe("the last 24 hours", () => {
 
 describe("the read", () => {
 	const wire = () => ({ ...JSON.parse(JSON.stringify(view({ working: [work()], made: [thing()] }))) });
+
+	it("reads what was taken back of a thing, and a thing where nothing was", () => {
+		const gone = { title: "Prices", byUserId: userA.id, at: back(5) };
+		const read = (more: object) =>
+			parseCompanySessions({ schema: "qorpera.company-sessions/v1", ...wire(), made: [{ ...thing(), ...more }] })
+				.made[0];
+		expect(read({ gone })?.gone).toEqual(gone);
+		expect(read({ gone: null })).not.toHaveProperty("gone");
+	});
 
 	it("reads the company's own answer and leaves out kinds it does not know", async () => {
 		const answer = { schema: "qorpera.company-sessions/v1", ...wire() };
@@ -716,6 +726,68 @@ describe("the company's page", () => {
 		expect(words).toEqual([expect.stringMatching(/^You said yes .+\.$/), "Who decided, we do not know."]);
 	});
 
+	it("says on the card who took back what was there, and does not then say that nobody knows who decided", async () => {
+		const yes = { how: "yes" as const, byUserId: userA.id, at: back(25) };
+		await opened(
+			view({
+				made: [
+					thing({ at: back(5), gone: { title: "Prices", byUserId: userA.id, at: back(5) } }),
+					thing({
+						id: id(820),
+						slug: "two",
+						state: "live",
+						at: back(5),
+						decided: yes,
+						gone: { title: "A map", byUserId: null, at: back(4) },
+					}),
+					thing({
+						id: id(821),
+						slug: "going",
+						state: "live",
+						at: back(5),
+						decided: { ...yes, takenBack: { byUserId: userA.id, at: null } },
+					}),
+				],
+			}),
+		);
+		const words = [...document.querySelectorAll(".company-thing-decided")].map((item) => item.textContent);
+		expect(words).toEqual([
+			expect.stringMatching(/^You took “Prices” back .+\.$/),
+			expect.stringMatching(/^You said yes .+\. “A map” was taken back .+\. By whom, we do not know\.$/),
+			expect.stringMatching(/^You said yes .+\. You took it back\.$/),
+		]);
+	});
+
+	it("says of a piece that went live who took it back", async () => {
+		const pieces = [
+			{
+				title: "Prices",
+				at: back(70),
+				decided: {
+					how: "yes" as const,
+					byUserId: userA.id,
+					at: back(75),
+					takenBack: { byUserId: userA.id, at: back(60) },
+				},
+				undone: true,
+			},
+		];
+		await opened(view({ day: day({ atWorkSeconds: 600, live: [wentLive({ changes: 1, pieces })] }) }));
+		expect(document.querySelector(".company-live-pieces li")?.textContent).toMatch(
+			/ · You said yes [^·]+\. You took it back [^·]+\.$/,
+		);
+	});
+
+	it("reads who took something back, and when nobody knows the minute", () => {
+		const taken = { byUserId: userA.id, at: null };
+		expect(parseDecided({ how: "yes", byUserId: userA.id, at: back(5), takenBack: taken })?.takenBack).toEqual(taken);
+		expect(parseDecided({ how: "yes", byUserId: userA.id, at: back(5) })).not.toHaveProperty("takenBack");
+		const named = { me: id(70), agent: () => "An agent", member: () => "Kim" };
+		expect(tookBackWords(taken, named, NOW)).toBe("Kim took it back.");
+		expect(tookBackWords(taken, { ...named, me: userA.id }, NOW)).toBe("You took it back.");
+		expect(tookBackWords(taken, named, NOW, "Prices")).toBe("Kim took “Prices” back.");
+	});
+
 	it("names a letter of one's own that did not arrive", () => {
 		const names = { me: userA.id, agent: () => "An agent", member: () => "Anna" };
 		const failed = need({
@@ -744,6 +816,10 @@ describe("the company's page", () => {
 			/Whether somebody said no, we do not know\.$/,
 		);
 		expect(said({ how: "no", byUserId: id(70), at })).toMatch(/^Kim said no .+\.$/);
+		onTestFinished(() => void setLanguagePreference("en"));
+		setLanguagePreference("da");
+		expect(said({ how: "dropped", byUserId: userA.id, at, with: "agent" })).toMatch(/, da du [^.]+\.$/);
+		expect(said({ how: "dropped", byUserId: userA.id, at, with: "thing" })).toMatch(/, da du [^.]+\.$/);
 	});
 
 	it("says of a letter nobody knows about that it may have been sent", () => {

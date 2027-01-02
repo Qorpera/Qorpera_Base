@@ -12,8 +12,9 @@ import type {
 	ThreadWish,
 } from "@qorpera/contracts";
 import { presentationLocale, t } from "../ui/preferences.ts";
-import { goalSays, memberDid, platformSays, roundSays } from "./agent-words.ts";
+import { goalSays, letterSays, memberDid, platformSays, roundSays } from "./agent-words.ts";
 import { clockWords, whenWords } from "./company-words.ts";
+import { youWhoDid } from "./own-name.ts";
 import { takeBackState } from "./take-back.ts";
 
 export type ThreadTone = "working" | "quiet" | "needs" | "plain" | "failed";
@@ -479,12 +480,20 @@ export function outcomesOf(
 	);
 }
 
+export interface Reader {
+	readonly id: string | null;
+	readonly named: (name: string) => boolean;
+}
+
+const NOBODY: Reader = { id: null, named: () => false };
+
 export function entryLook(
 	entry: ThreadEntry,
 	page: Pick<ThreadPage, "thread" | "handIns">,
 	answering: ReadonlySet<string>,
 	titled?: string,
 	factsOf?: (surfaceId: string) => ThingFacts,
+	reader: Reader = NOBODY,
 ): EntryLook {
 	const { from, says } = entry;
 	const own = from.kind === "thread" && from.number === page.thread.number;
@@ -500,6 +509,17 @@ export function entryLook(
 				: { as: "bubble", who: from.name, says };
 	switch (entry.kind) {
 		case "said": {
+			const name = from.kind === "member" && reader.named(from.name) ? youWhoDid() : from.name;
+			if (entry.letter === null)
+				return event(
+					from.kind === "platform"
+						? t("There is news of a letter")
+						: t("{name} answered about a letter", { name }),
+				);
+			if (entry.letter) {
+				const { says, saw } = letterSays(entry.letter, name, reader.id, Date.now());
+				return { ...event(says), ...(saw ? { saw } : {}) };
+			}
 			if (entry.agreement) return event(agreementLine(entry.agreement.kind, entry.agreement.number, from.name));
 			if (entry.withdraws !== null) return event(t("{name} took a wish back", { name: from.name }));
 			if (entry.standing?.over) return event(t("A word to everybody no longer holds"));
@@ -508,7 +528,7 @@ export function entryLook(
 				return told ? event(told) : { as: "none" };
 			}
 			if (from.kind === "member") {
-				const deed = memberDid(from.name, says);
+				const deed = memberDid(name, says);
 				if (deed) return { ...event(deed.says), ...(deed.saw ? { saw: deed.saw } : {}) };
 			}
 			return spoken();
@@ -799,6 +819,20 @@ export function wishAnswer({ done, did, met, saw }: ThreadWish): { readonly answ
 export function togetherWith(pieces: readonly YesPiece[]): string | undefined {
 	const others = pieces.slice(0, -1).map((piece) => piece.title);
 	return others.length ? t("Together with {titles}", { titles: listed(others) }) : undefined;
+}
+
+const CALLED_CHARS = 40;
+
+// WHY: as long as nobody gave an agent a name it is called by the first words of its goal, and those read as a part of the sentence they stand in.
+export function calledAs({ name, nameFrom }: Pick<ThreadSummary, "name" | "nameFrom">): string {
+	if (nameFrom !== "goal") return name;
+	const whole = name.replace(/[\s.,;:…]+$/, "");
+	if (whole.length <= CALLED_CHARS) return t("“{name}”", { name: whole === name ? name : `${whole}…` });
+	const words = whole
+		.slice(0, CALLED_CHARS + 1)
+		.replace(/\s+\S*$/, "")
+		.slice(0, CALLED_CHARS);
+	return t("“{name}”", { name: `${words.replace(/[\s.,;:…]+$/, "")}…` });
 }
 
 export function listed(titles: readonly string[]): string {

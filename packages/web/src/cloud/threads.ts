@@ -5,6 +5,7 @@ import {
 	THREAD_HAND_IN_STATES,
 	THREAD_LETTER_SIGNS,
 	THREAD_LIMITS,
+	THREAD_NAMES_FROM,
 	THREAD_NOW,
 	THREAD_STATES,
 	THREAD_WISH_ANSWERS,
@@ -22,6 +23,7 @@ import {
 } from "@qorpera/contracts";
 import type { Cloud } from "./client.ts";
 import { each, known, maybe, maybeUuid, text, time, words, yes } from "./company-sessions.ts";
+import { parseTakenBack } from "./decided.ts";
 import { boundedInteger, CloudShapeError, cloudRecord, cloudUuid, oneOf, timestamp } from "./parse.ts";
 import { parseTakeBack, parseTakesBack } from "./take-back.ts";
 
@@ -53,10 +55,12 @@ function parseShut(stuck: Record<string, unknown>): ThreadCannotOpen {
 
 export function parseThread(value: unknown): ThreadSummary {
 	const input = cloudRecord(value, "thread");
+	const nameFrom = known(input.nameFrom, THREAD_NAMES_FROM);
 	return {
 		threadId: cloudUuid(input.threadId, "thread"),
 		number: count(input.number, "thread"),
 		name: words(input.name, "thread name"),
+		...(nameFrom ? { nameFrom } : {}),
 		goal: words(input.goal, "thread goal"),
 		sign: text(input.sign, "thread sign"),
 		state: oneOf(input.state, THREAD_STATES, "thread state"),
@@ -145,6 +149,8 @@ export function parseThreads(value: unknown): ThreadsRead {
 	};
 }
 
+const LETTER_OF_ANOTHER = ["on_its_way", "sent", "maybe_sent"] as const;
+
 function parseLetterSign(value: unknown): ThreadLetterSign | null {
 	try {
 		const letter = cloudRecord(value, "thread letter");
@@ -156,6 +162,21 @@ function parseLetterSign(value: unknown): ThreadLetterSign | null {
 			to: each(letter.to, "thread letter", (one) => words(one, "thread letter")),
 			subject: maybe(letter.subject ?? null, (said) => words(said, "thread letter")),
 			word: maybe(letter.word ?? null, (said) => words(said, "thread letter")),
+			...(kind === "others"
+				? {
+						others: each(letter.others ?? [], "thread letter", (item) => {
+							const other = cloudRecord(item, "thread letter");
+							return {
+								by: words(other.by, "thread letter"),
+								byUserId: maybeUuid(other.byUserId ?? null, "thread letter"),
+								to: words(other.to, "thread letter"),
+								at: timestamp(other.at, "thread letter"),
+								subject: words(other.subject, "thread letter"),
+								state: oneOf(other.state, LETTER_OF_ANOTHER, "thread letter"),
+							};
+						}),
+					}
+				: {}),
 		};
 	} catch (error) {
 		if (error instanceof CloudShapeError) return null;
@@ -198,6 +219,7 @@ export function parseThreadEntry(value: unknown): ThreadEntry {
 				answeredBy: maybe(question.answeredBy, (seq) => count(seq, "thread question")),
 			};
 		}),
+		// WHY: null is a sign this page cannot read, and a line without one has no letter at all. Only the second may still go by its sentence.
 		...(input.letter === undefined || input.letter === null ? {} : { letter: parseLetterSign(input.letter) }),
 		about: maybe(input.about ?? null, (item) => {
 			const about = cloudRecord(item, "thread entry");
@@ -275,10 +297,12 @@ function parseHandIn(value: unknown): ThreadHandIn {
 		takesBack: parseTakesBack(input.takesBack),
 		answered: maybe(input.answered ?? null, (item) => {
 			const answered = cloudRecord(item, "thread answer");
+			const takenBack = parseTakenBack(answered.takenBack);
 			return {
 				yes: yes(answered.yes, "thread answer"),
 				byUserId: maybeUuid(answered.byUserId, "thread answer"),
-				at: timestamp(answered.at, "thread answer"),
+				at: time(answered.at, "thread answer"),
+				...(takenBack ? { takenBack } : {}),
 			};
 		}),
 		wishes: each(input.wishes ?? [], "thread wish", (item) => {

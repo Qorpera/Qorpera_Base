@@ -561,10 +561,14 @@ export interface ThreadWordOf {
 	readonly name: string;
 }
 
+export const THREAD_NAMES_FROM = ["goal", "agent", "member"] as const;
+export type ThreadNameFrom = (typeof THREAD_NAMES_FROM)[number];
+
 export interface ThreadSummary {
 	readonly threadId: string;
 	readonly number: number;
 	readonly name: string;
+	readonly nameFrom?: ThreadNameFrom;
 	readonly goal: string;
 	readonly sign: string | null;
 	readonly state: ThreadState;
@@ -680,7 +684,8 @@ export interface ThreadTakeBack {
 export interface ThreadHandInAnswered {
 	readonly yes: boolean;
 	readonly byUserId: string | null;
-	readonly at: string;
+	readonly at: string | null;
+	readonly takenBack?: { readonly byUserId: string | null; readonly at: string | null };
 }
 
 export const TAKES_BACK_ANSWERS = ["yes", "tries", "no"] as const;

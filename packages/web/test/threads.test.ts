@@ -16,7 +16,7 @@ import {
 	type ThreadSummary,
 	type ThreadWishOnCard,
 } from "@qorpera/contracts";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { threadExample } from "../../contracts/test/thread-example.ts";
 import { AgentThread } from "../src/app/agent-thread.ts";
 import { CompanyController } from "../src/app/company.ts";
@@ -1313,6 +1313,30 @@ describe("what needs a person", () => {
 				"Live since 10:00 AM",
 				expect.stringContaining("Anna answered meanwhile: yes"),
 			]);
+		});
+
+		it("says no where a colleague said no meanwhile", async () => {
+			const { controller, refresh } = await began(SITE, NEXT);
+			named(controller);
+			await press("No");
+			const answered = { yes: false, byUserId: id(900), at: back(0) };
+			await refresh(
+				page({ handIns: [{ ...SITE, state: "dropped", mayDecide: false, answered, changedAt: back(0) }] }),
+			);
+			expect(newer()).toBe("Anna answered meanwhile: no, 10:00 AM.See it");
+		});
+
+		it("says du where one has answered elsewhere meanwhile", async () => {
+			onTestFinished(() => void setLanguagePreference("en"));
+			setLanguagePreference("da");
+			const { controller, refresh } = await began(SITE, NEXT);
+			named(controller);
+			await press("Nej");
+			const answered = { yes: false, byUserId: userA.id, at: back(0) };
+			await refresh(
+				page({ handIns: [{ ...SITE, state: "dropped", mayDecide: false, answered, changedAt: back(0) }] }),
+			);
+			expect(newer()).toMatch(/^Du har svaret imens: nej, /);
 		});
 
 		it("says that it no longer waits when the work is gone, and keeps no form open", async () => {
@@ -3149,6 +3173,143 @@ describe("the list", () => {
 			);
 			await press("Put it on pause", ".thread-page-pause");
 			expect(document.querySelector<HTMLElement>(".thread-page-problem")!.hidden).toBe(false);
+		});
+	});
+
+	describe("what the database says of a press", () => {
+		const LETTER = { letterId: id(950), to: ["ole@example.com"], subject: "Your brakes", word: null } as const;
+
+		it("goes by the sign of a letter and not by its sentence, whoever the line is from", async () => {
+			const member = { kind: "member", name: "Anna", number: null } as const;
+			await opened(
+				page({
+					entries: [
+						entry(1, {
+							from: member,
+							says: "A sentence for the agent.",
+							letter: { ...LETTER, kind: "no", word: "Too long." },
+						}),
+						entry(2, { from: PLATFORM, says: "Another sentence.", letter: { ...LETTER, kind: "lapsed" } }),
+						entry(3, {
+							from: member,
+							says: 'Yes to your letter to kim@example.com, "Hello". It is on its way.',
+						}),
+					],
+					handIns: [],
+				}),
+			);
+			expect(all(".thread-event > span").map((item) => item.textContent)).toEqual([
+				"Anna said no to the letter to ole@example.com: “Your brakes”Too long.",
+				"The yes to the letter to ole@example.com was never used and no longer holds: “Your brakes”",
+				"Anna said yes to the letter to kim@example.com",
+			]);
+		});
+
+		it("never puts a sentence in somebody's mouth where the sign of a letter is one it does not know", async () => {
+			const member = { kind: "member", name: "Anna", number: null } as const;
+			const sentence = 'Yes to your letter to kim@example.com, "Hello". A sentence nobody here has seen.';
+			const raw = JSON.parse(
+				JSON.stringify(
+					page({
+						entries: [
+							entry(1, { from: member, says: sentence }),
+							entry(2, { from: PLATFORM, says: sentence }),
+							entry(3, { from: member, says: sentence }),
+						],
+						handIns: [],
+					}),
+				),
+			);
+			raw.entries[0].letter = { ...LETTER, kind: "a kind of tomorrow" };
+			raw.entries[1].letter = { ...LETTER, kind: "a kind of tomorrow" };
+			raw.entries[2].letter = null;
+			await opened(parseThreadPage(raw));
+			expect(all(".thread-event > span").map((item) => item.textContent)).toEqual([
+				"Anna answered about a letter",
+				"There is news of a letter",
+				"Anna said yes to the letter to kim@example.com",
+			]);
+			expect(text(".thread-log")).not.toContain("nobody here has seen");
+		});
+
+		it("says you to the one who reads it, by a sign as by a sentence", async () => {
+			const me = { kind: "member", name: "Ida", number: null } as const;
+			const said = page({
+				entries: [
+					entry(1, { from: me, letter: { ...LETTER, kind: "yes" } }),
+					entry(2, { from: me, letter: { ...LETTER, kind: "again" } }),
+					entry(3, {
+						from: me,
+						says: "I am sending my letter to kim@example.com once more. Do not send yours.",
+					}),
+				],
+				handIns: [],
+			});
+			const { controller, refresh } = await opened(said);
+			named(controller);
+			await refresh(said);
+			expect(all(".thread-event > span").map((item) => item.textContent)).toEqual([
+				"You said yes to the letter to ole@example.com: “Your brakes”",
+				"You are sending the letter to ole@example.com once more: “Your brakes”",
+				"You are sending the letter to kim@example.com once more",
+			]);
+		});
+
+		it("calls the one who reads it du, and never dig, where they did something", async () => {
+			onTestFinished(() => void setLanguagePreference("en"));
+			setLanguagePreference("da");
+			const me = { kind: "member", name: "Ida", number: null } as const;
+			const others = [
+				{ by: "Ida", byUserId: userA.id, to: "ole@example.com", at: back(5), subject: "Hej", state: "maybe_sent" },
+			] as const;
+			const kinds = ["yes", "no", "corrected", "again", "left"] as const;
+			const said = page({
+				entries: [
+					...kinds.map((kind, at) => entry(at + 1, { from: me, letter: { ...LETTER, kind } })),
+					entry(9, { from: PLATFORM, letter: { ...LETTER, kind: "others", others } }),
+				],
+				handIns: [],
+			});
+			const { controller, refresh } = await opened(said);
+			named(controller);
+			await refresh(said);
+			const lines = all(".thread-event > span").map((item) => item.textContent ?? "");
+			expect(lines).toHaveLength(6);
+			for (const line of lines.slice(0, 5)) expect(line).toMatch(/^Du [a-zæøå]+ /);
+			expect(lines[5]).toContain(" Du har måske skrevet til ole@example.com ");
+			expect(lines.join(" ")).not.toMatch(/\bdig\b/i);
+		});
+
+		it("says who took a piece back beside who said yes, also where nobody knows the minute", async () => {
+			const answered = { yes: true, byUserId: userA.id, at: null, takenBack: { byUserId: userA.id, at: null } };
+			const raw = JSON.parse(
+				JSON.stringify(page({ handIns: [{ ...SITE, state: "undone", mayDecide: false, answered }] })),
+			);
+			await opened(parseThreadPage(raw));
+			expect(text(".thread-thing")).toContain("You said yes. You took it back.");
+		});
+
+		it("reads who else has written, and keeps the line where one of them can not be read", () => {
+			const other = {
+				by: "Kim",
+				byUserId: null,
+				to: "ole@example.com",
+				at: back(5),
+				subject: "Hello",
+				state: "maybe_sent",
+			};
+			const read = (others: unknown) =>
+				parseThreadPage({
+					...JSON.parse(JSON.stringify(page({ entries: [entry(1, { from: PLATFORM, says: "While…" })] }))),
+					entries: [
+						{
+							...JSON.parse(JSON.stringify(entry(1, { from: PLATFORM, says: "While…" }))),
+							letter: { ...LETTER, kind: "others", others },
+						},
+					],
+				}).entries;
+			expect(read([other])[0]?.letter?.others).toEqual([other]);
+			expect(read([{ ...other, state: "unheard of" }])).toHaveLength(1);
 		});
 	});
 

@@ -9,6 +9,7 @@ import {
 	mayNotWriteWords,
 	notHeardYet,
 	outcomesOf,
+	type Reader,
 	type ThingFacts,
 	titlesOf,
 } from "../thread-words.ts";
@@ -62,6 +63,7 @@ export class ThreadTalk {
 	readonly #keys = new Map<HTMLElement, string>();
 	readonly #factsOf: (surfaceId: string) => ThingFacts;
 	readonly #resultOf: (handIn: ThreadHandIn) => ResultCard | undefined;
+	readonly #reader: () => Reader;
 	#answering = false;
 	#askShown: string | undefined;
 	readonly #answer = h("textarea", { class: "thread-no-why", rows: 2, maxLength: THREAD_LIMITS.wordChars });
@@ -71,9 +73,11 @@ export class ThreadTalk {
 		room: ThreadRoom,
 		factsOf: (surfaceId: string) => ThingFacts,
 		resultOf: (handIn: ThreadHandIn) => ResultCard | undefined,
+		reader: () => Reader,
 	) {
 		this.#room = room;
 		this.#resultOf = resultOf;
+		this.#reader = reader;
 		this.#factsOf = factsOf;
 		this.#scroll = h(
 			"div",
@@ -288,7 +292,7 @@ export class ThreadTalk {
 				? { as: "event", says: t("{name} took this back: “{words}”", { name: entry.from.name, words: gone.says }) }
 				: over
 					? { as: "event", says: t("It no longer holds for anybody: “{words}”", { words: over }) }
-					: entryLook(entry, page, answering, titles.get(entry.seq), this.#factsOf);
+					: entryLook(entry, page, answering, titles.get(entry.seq), this.#factsOf, this.#reader());
 			if (look.as === "none" && !result) continue;
 			const mark = withdrawn.has(entry.seq) ? t("Taken back") : (marks.get(entry.seq) ?? "");
 			const question = asked.get(entry.seq);
