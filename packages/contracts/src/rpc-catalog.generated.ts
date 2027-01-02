@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1041,
-	lastMigration: "20261001523500_company_as_sessions.sql",
-	migrationsSha256: "f4d0f91ce196cbeaaf3b8a09b54e2e9b8fd674a40164f56657788ccdd9c94e66",
-	rpcCount: 3538,
+	migrationCount: 1042,
+	lastMigration: "20261001558000_whether_the_hosts_hold_the_network_rules.sql",
+	migrationsSha256: "5c9a4789a9a3c80069446fd4eb2c2a82a100907b1b9f5508e7154370a0a1c404",
+	rpcCount: 3539,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2496,6 +2496,7 @@ export const RPC_CATALOG = {
 	qorpera_read_my_computer_plan: { overloads: [{ r: [], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_read_native_office_capture: { overloads: [{ r: ["p_binding","p_asset_id"], o: [] }], roles: ["service_role"] },
 	qorpera_read_native_wake: { overloads: [{ r: ["p_binding"], o: [] }], roles: ["service_role"] },
+	qorpera_read_network_rules_state: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_read_node_update: { overloads: [{ r: ["p_node_id","p_capability_revision","p_capability","p_release_sha256"], o: [] }], roles: ["anon","authenticated","service_role"] },
 	qorpera_read_plan_rooms: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_read_routine_code_checks: { overloads: [{ r: ["p_routine_id"], o: ["p_repo"] }], roles: ["service_role"] },

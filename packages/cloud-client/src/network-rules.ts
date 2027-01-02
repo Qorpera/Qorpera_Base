@@ -131,6 +131,54 @@ export function parseNetworkRulesFile(text: string): NetworkRulesParseResult {
 	return { ok: true, file: { kind: "network-rules", mode, block, allow }, problems: [] };
 }
 
+const LISTED_WITH_COMMENT = /^\s*(?:"([^"]+)"|'([^']+)')\s*,?\s*(#.*?)\s*$/;
+const MODE_WITH_COMMENT = /^\s*(?:"?mode"?)\s*=\s*(?:"[^"]*"|'[^']*')\s*(#.*?)\s*$/;
+
+export function writeNetworkRules(text: string | null, rules: Pick<NetworkRulesFile, "mode" | "allow">): string {
+	const lines = (text ?? "").split("\n");
+	const starts = text === null ? new Map<string, number>() : parseTomlSubset(text).lines;
+	const placed = (["mode", "allow"] as const).map((key) => {
+		const line = starts.get(key);
+		const at = line === undefined ? null : line - 1;
+		return { key, at, end: at === null ? null : statementEnd(lines, at) };
+	});
+	const comments = new Map<string, string>();
+	let modeComment = "";
+	for (const { key, at, end } of placed) {
+		if (at === null || end === null) continue;
+		if (key === "mode") modeComment = MODE_WITH_COMMENT.exec(lines[at]!)?.[1] ?? "";
+		else
+			for (const line of lines.slice(at + 1, end)) {
+				const found = LISTED_WITH_COMMENT.exec(line);
+				if (found) comments.set((found[1] ?? found[2])!, found[3]!);
+			}
+	}
+	const written = {
+		mode: `mode = "${rules.mode}"${modeComment ? ` ${modeComment}` : ""}`,
+		allow: rules.allow.length
+			? `allow = [\n${rules.allow.map((name) => `\t"${name}",${comments.has(name) ? ` ${comments.get(name)}` : ""}`).join("\n")}\n]`
+			: "allow = []",
+	};
+	const there = placed.filter(({ at }) => at !== null).sort((a, b) => b.at! - a.at!);
+	for (const { key, at, end } of there) lines.splice(at!, end! - at! + 1, written[key]);
+	const missing = placed.filter(({ at }) => at === null).map(({ key }) => written[key]);
+	const kept = lines.join("\n").replace(/\s+$/, "");
+	return `${[kept, ...missing].filter(Boolean).join("\n")}\n`;
+}
+
+function statementEnd(lines: readonly string[], at: number): number {
+	for (let end = at; end < lines.length; end++) {
+		if (end > at && !lines[end]!.includes("]")) continue;
+		try {
+			parseTomlSubset(lines.slice(at, end + 1).join("\n"));
+			return end;
+		} catch (error) {
+			if (!(error instanceof TomlSubsetError)) throw error;
+		}
+	}
+	return at;
+}
+
 function clip(value: string): string {
 	return clipShownText(value, 60, 57);
 }

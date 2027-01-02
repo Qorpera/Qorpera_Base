@@ -333,6 +333,7 @@ insert into api_function_allowlist(signature, anon, authenticated, reason) value
 	('public.qorpera_read_member_company_snapshot_path(uuid,uuid,text)', false, true, 'member: self-scoped or pure helper'),
 	('public.qorpera_read_member_chat(uuid,uuid,bigint,integer)', false, true, 'member: auth.uid() + both are members; only the caller''s own chat with that member (20260930715000)'),
 	('public.qorpera_read_my_computer_plan()', false, true, 'member: auth.uid() + membership/ownership'),
+	('public.qorpera_read_network_rules_state(uuid)', false, true, 'member: auth.uid() + membership; whether the hosts hold the company''s network rules (20261001558000)'),
 	('public.qorpera_read_node_update(uuid,bigint,text,text)', true, true, 'internal: node capability secret (sha256 match)'),
 	('public.qorpera_read_session_events(uuid,bigint,integer)', false, true, 'member: self-scoped or pure helper'),
 	('public.qorpera_read_session_events_tail(uuid,bigint,integer)', false, true, 'member: CLIENT-CONTRACT; authorizes through qorpera_read_session_events, which returns only what the caller may read'),
