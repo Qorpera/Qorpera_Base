@@ -146,16 +146,21 @@ export function parseThreads(value: unknown): ThreadsRead {
 }
 
 function parseLetterSign(value: unknown): ThreadLetterSign | null {
-	const letter = cloudRecord(value, "thread letter");
-	const kind = known(letter.kind, THREAD_LETTER_SIGNS);
-	if (!kind) return null;
-	return {
-		kind,
-		letterId: cloudUuid(letter.letterId, "thread letter"),
-		to: each(letter.to, "thread letter", (one) => words(one, "thread letter")),
-		subject: maybe(letter.subject ?? null, (said) => words(said, "thread letter")),
-		word: maybe(letter.word ?? null, (said) => words(said, "thread letter")),
-	};
+	try {
+		const letter = cloudRecord(value, "thread letter");
+		const kind = known(letter.kind, THREAD_LETTER_SIGNS);
+		if (!kind) return null;
+		return {
+			kind,
+			letterId: cloudUuid(letter.letterId, "thread letter"),
+			to: each(letter.to, "thread letter", (one) => words(one, "thread letter")),
+			subject: maybe(letter.subject ?? null, (said) => words(said, "thread letter")),
+			word: maybe(letter.word ?? null, (said) => words(said, "thread letter")),
+		};
+	} catch (error) {
+		if (error instanceof CloudShapeError) return null;
+		throw error;
+	}
 }
 
 export function parseThreadEntry(value: unknown): ThreadEntry {
