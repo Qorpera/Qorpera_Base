@@ -3,9 +3,11 @@ import { reviveFigures } from "../../ui/avatar.ts";
 import { button, h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
+import { threadHash } from "../router.ts";
 import type { SentenceWords } from "../session-words.ts";
 import type { MadeThing, ManageThread, OpenThread, ThreadSource } from "../thread.ts";
 import { carriesWords } from "../thread-words.ts";
+import { AgreementCards } from "./agreements.ts";
 import { foundCard } from "./found-card.ts";
 import { LetterList } from "./letters.ts";
 import { sessionFigure } from "./session-list.ts";
@@ -64,6 +66,11 @@ export class ThreadPage {
 	#settingsProblem: string | undefined;
 	#disposed = false;
 	readonly #ahead = h("div", { class: "thread-cards-ahead" });
+	readonly #agreements = new AgreementCards({
+		answer: async (agreement, answer, says) => this.#source.thread().agreements?.answer(agreement, answer, says),
+		threadHref: (threadId) => threadHash(this.#company.profile.profileId, threadId),
+		mailbox: () => undefined,
+	});
 	readonly #yes = new Map<string, YesCard>();
 
 	constructor(company: CompanyController, source: ThreadSource, navigation?: ThreadPageNavigation) {
@@ -376,7 +383,14 @@ export class ThreadPage {
 		const choice = (name: "talk" | "made", label: string) =>
 			h(
 				"button",
-				{ type: "button", "aria-pressed": String(tab === name), onclick: () => this.#drawTabs(name) },
+				{
+					type: "button",
+					"aria-pressed": String(tab === name),
+					onclick: () => {
+						this.#drawTabs(name);
+						if (name === "talk") this.#source.talk.dispatchEvent(new CustomEvent("thread-opened"));
+					},
+				},
 				label,
 			);
 		const focused = this.#tabs.contains(document.activeElement);
@@ -400,9 +414,13 @@ export class ThreadPage {
 		this.update();
 	}
 
-	#drawCards({ yes, found, stands, manage }: OpenThread): void {
+	#drawCards({ yes, found, stands, manage, agreements }: OpenThread): void {
 		const { cards } = this.#source;
 		if (this.#ahead.parentElement !== cards) cards.prepend(this.#ahead);
+		if (this.#agreements.el.parentElement !== cards) cards.append(this.#agreements.el);
+		this.#agreements.update(agreements?.view, Date.now());
+		if (agreements) this.#agreements.el.dataset.card = "agreements";
+		else delete this.#agreements.el.dataset.card;
 		this.#draw(this.#ahead, found || stands ? [found, stands] : undefined, () => [
 			found ? foundCard(found) : null,
 			stands

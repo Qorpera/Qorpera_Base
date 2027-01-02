@@ -155,7 +155,6 @@ export const LETTERS: Readonly<Record<string, string>> = {
 		"Ordene bliver ikke gemt længere, så det kan ikke sendes igen.",
 	"It may have reached them. Send it anyway?": "Det kan være nået frem. Send det alligevel?",
 	"You left it at that.": "Du lod det ligge.",
-	"written by {name}, sent by {sender}": "skrevet af {name}, sendt af {sender}",
 	"The letters from the company's own addresses stand here. What an app sends by itself does not.":
 		"Her står brevene fra virksomhedens egne adresser. Det, en app selv sender, står ikke her.",
 	"What else does not stand here?": "Hvad står ellers ikke her?",

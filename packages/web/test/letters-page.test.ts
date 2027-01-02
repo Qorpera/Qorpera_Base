@@ -241,7 +241,7 @@ describe("the letters", () => {
 		await to(letters([unsure({ by: "Kim" })]));
 		expect(text(".letter-answers")).toContain("It goes out once more as it is, under the name Kim.");
 		await to(letters([letter({ by: "Kim", sentBy: "Ida" })]));
-		expect(text(".letter summary small")).toContain("written by Kim, sent by Ida");
+		expect(text(".letter summary small")).toContain("written by “Kim”, sent by Ida");
 	});
 
 	it("offers neither where the failed letter is somebody else's to solve", async () => {

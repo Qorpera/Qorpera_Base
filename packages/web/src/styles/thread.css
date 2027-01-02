@@ -52,7 +52,7 @@
 
 .thread-talk { display: flex; flex: 1; flex-direction: column; min-height: 0; }
 .thread-scroll { flex: 1; min-height: 0; padding: 16px 22px 14px; overflow-y: auto; overflow-anchor: none; outline: none; }
-.thread-lane { display: grid; grid-template-columns: minmax(0, 1fr); align-content: end; max-width: 640px; min-height: 100%; margin: 0 auto; }
+.thread-lane { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; max-width: 640px; min-height: 100%; margin: 0 auto; }
 .thread-lane > .btn { justify-self: center; margin-bottom: 14px; }
 .thread-lane > .btn[hidden] { display: none; }
 .thread-log { display: grid; grid-template-columns: minmax(0, 1fr); gap: 13px; }
@@ -83,6 +83,8 @@
 .thread-yes p { display: grid; gap: 1px; }
 .thread-yes-head, .thread-yes-rest { display: grid; gap: 9px; }
 .thread-yes-rest:empty, .thread-yes-picture[hidden] { display: none; }
+.thread-yes-rest { display: contents; }
+.thread-yes-rest > .thread-yes-acts { position: sticky; bottom: -14px; z-index: 1; margin: 0 -17px -15px; padding: 10px 17px 15px; border-radius: 0 0 16px 16px; background: var(--bg); }
 .thread-yes h3.is-good { color: var(--success, #00795a); }
 :root[data-theme="dark"] .thread-yes h3.is-good { color: #3fcb97; }
 .thread-yes-picture { display: grid; gap: 7px; }
@@ -164,6 +166,10 @@
 .thread-page-state > button:hover { color: var(--text); }
 .thread-thing li > .thread-thing-note { color: var(--text); font-weight: 560; }
 .thread-cards-ahead:empty { display: none; }
+.thread-cards > .agreements { margin-top: 16px; }
+.thread-not-begun { color: var(--text-muted); font-size: 14px; line-height: 20px; }
+.thread-not-begun[hidden] { display: none; }
+.thread-yes-thing a { color: inherit; }
 .thread-yes-thing { margin-bottom: -7px; color: var(--text-muted); font-size: 12.5px; line-height: 16px; }
 .thread-yes :is(p, div) > strong { font-size: 13.5px; font-weight: 620; line-height: 19px; }
 .thread-yes-change span, .thread-yes-seen p, .thread-yes-may { color: var(--text-muted); font-size: 13px; line-height: 18px; overflow-wrap: anywhere; }
@@ -275,9 +281,7 @@
 .thing-page-side strong { overflow: hidden; font-size: 13px; font-weight: 620; line-height: 17px; text-overflow: ellipsis; }
 .thing-page-side :is(button, a > span) > span { color: var(--text-muted); font-size: 12px; line-height: 16px; }
 .thing-page-side .thread-page-nothing { margin: 0 10px; }
-.thread-thing li .btn { grid-column: 1 / -1; justify-self: start; min-height: 0; margin-top: 1px; padding: 2px 0; border: 0; background: none; color: var(--text-muted); font-size: 12px; }
-.thread-thing li .btn:hover { color: var(--text); text-decoration: underline; }
-.thread-thing li .btn.btn-danger { color: var(--danger); }
+.thread-thing li .btn { grid-column: 1 / -1; justify-self: start; min-height: 32px; margin-top: 7px; padding: 6px 13px; border-radius: 999px; font-size: 13px; font-weight: 600; }
 .thread-thing-line .btn { flex: none; }
 .new-thread form, .new-thread > .thread-page-nothing { display: grid; gap: 12px; width: min(620px, 100% - 44px); margin: 15vh auto 0; }
 .new-thread label { font-size: 24px; font-weight: 680; line-height: 30px; }
@@ -333,6 +337,8 @@
 	.thread-page .surface-answer, .thread-yes-acts .btn { min-height: 42px; font-size: 15px; }
 	.thread-page .surface-drawer-input { font-size: 16px; }
 	.thread-page-made { padding: 16px 14px 24px; }
+	.thread-page-made > h2 { display: none; }
+	.thread-thing li .btn { min-height: 40px; font-size: 15px; }
 	.thread-page h2, .thread-thing li strong, .thread-sentence strong, .thread-thing-line a { font-size: 15.5px; line-height: 21px; }
 	.thread-thing li :is(p, span), .thread-thing-line span, .thread-sentence :is(h3, p) { font-size: 14px; line-height: 20px; }
 	.thing-page-body { display: flex; flex-direction: column; overflow-y: auto; }

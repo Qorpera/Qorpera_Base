@@ -45,6 +45,7 @@ export class ThreadTalk {
 	readonly #earlier = button(t("Show earlier"), () => void this.#readEarlier(), { small: true });
 	readonly #log = h("div", { class: "thread-log", role: "log", "aria-live": "polite" });
 	readonly #sent = h("div", { class: "thread-sent" });
+	readonly #notBegun = h("p", { class: "thread-not-begun", hidden: true });
 	readonly #question = h("div", { class: "thread-question" });
 	readonly #doing = h("p", { class: "thread-doing", role: "status", hidden: true });
 	readonly #scroll: HTMLElement;
@@ -81,6 +82,7 @@ export class ThreadTalk {
 				"div",
 				{ class: "thread-lane" },
 				this.#earlier,
+				this.#notBegun,
 				this.#log,
 				this.#sent,
 				this.#question,
@@ -108,6 +110,7 @@ export class ThreadTalk {
 				this.#write();
 			}
 		});
+		this.el.addEventListener("thread-opened", () => this.#toWhatWaits());
 		this.#scroll.addEventListener("scroll", () => {
 			if (this.#opened && this.#scroll.scrollTop < AT_TOP && room.state.earlier === "idle") void this.#readEarlier();
 		});
@@ -227,6 +230,11 @@ export class ThreadTalk {
 				: t("Say something");
 		this.#input.setAttribute("aria-label", this.#input.placeholder);
 		this.#drawQuestion(asked, page.mayWrite);
+		this.#notBegun.hidden = entries.length + sent.length > 0 || before !== null;
+		const notBegun = page.mayWrite
+			? t("It has not begun yet. You can write to it already, and it reads that first.")
+			: t("It has not begun yet.");
+		if (this.#notBegun.textContent !== notBegun) this.#notBegun.textContent = notBegun;
 		const doing = page.thread.now === "working" ? (page.thread.doing ?? t("At work.")) : "";
 		this.#doing.hidden = !doing;
 		if (this.#doing.textContent !== doing) this.#doing.textContent = doing;
@@ -362,11 +370,11 @@ export class ThreadTalk {
 		}
 	}
 
-	#result(entry: ThreadEntry, { thing, title, says, good, note, act }: ResultCard): HTMLElement {
+	#result(entry: ThreadEntry, { thing, title, says, good, note, act, href }: ResultCard): HTMLElement {
 		return h(
 			"section",
 			{ class: "thread-outcome", "data-seq": String(entry.seq), "aria-label": `${thing}: ${title}` },
-			h("span", { class: "thread-yes-thing" }, thing),
+			h("span", { class: "thread-yes-thing" }, href ? h("a", { href }, thing) : thing),
 			h("strong", null, title),
 			h(
 				"div",
@@ -442,9 +450,8 @@ export class ThreadTalk {
 								: h(
 										"div",
 										{ class: "thread-ask-options" },
-										asked.question.options.map((option, index) =>
+										asked.question.options.map((option) =>
 											button(option, () => this.#says(asked, option), {
-												primary: index === 0,
 												disabled: !mayWrite,
 											}),
 										),

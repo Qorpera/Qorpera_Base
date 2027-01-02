@@ -136,4 +136,26 @@ describe("what we have promised somebody outside", () => {
 		]);
 		expect(text(".agreement .letters-note")).toBe("We do not remind you of it by mail yet.");
 	});
+
+	it("takes no second answer for a moment, for the next one lies under the same finger", async () => {
+		const { host, to } = shown([agreement()]);
+		host.answer.mockImplementationOnce(async () => {
+			to([agreement({ state: "taken", needsYou: false, mayAnswer: ["cannot", "done"] })]);
+			return undefined;
+		});
+		await press("Seen, I do it");
+		const open = () => all(".agreement .letter-acts button").map((item) => !(item as HTMLButtonElement).disabled);
+		expect(open()).toEqual([false, false]);
+		await press("I can not");
+		expect(document.querySelector(".agreement textarea")).toBeNull();
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(open()).toEqual([true, true]);
+	});
+
+	it("stands nowhere, heading and all, while there is none", () => {
+		const { to } = shown([]);
+		expect(document.querySelector<HTMLElement>(".agreements")!.hidden).toBe(true);
+		to([agreement()]);
+		expect(document.querySelector<HTMLElement>(".agreements")!.hidden).toBe(false);
+	});
 });

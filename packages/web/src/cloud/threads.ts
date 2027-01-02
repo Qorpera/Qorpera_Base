@@ -99,7 +99,10 @@ export function parseThread(value: unknown): ThreadSummary {
 			: {
 					wordOf: maybe(input.wordOf, (item) => {
 						const word = cloudRecord(item, "thread word");
-						return { you: yes(word.you, "thread word"), name: words(word.name, "thread word") };
+						return {
+							you: yes(word.you, "thread word"),
+							name: typeof word.name === "string" ? word.name.trim() : "",
+						};
 					}),
 				}),
 		startedBy: words(input.startedBy, "thread start"),

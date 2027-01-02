@@ -65,6 +65,7 @@ export interface CompanyWork {
 	readonly startedAt: string | null;
 	readonly signAt: string | null;
 	readonly askedBy: string | null;
+	readonly threadId?: string;
 	readonly waits: {
 		readonly for: "usage" | "sign_in" | "sign" | "start";
 		readonly until: string | null;
@@ -248,6 +249,7 @@ export function parseWork(value: unknown): CompanyWork[] {
 			startedAt: time(work.startedAt, "company work start"),
 			signAt: time(work.signAt, "company work sign"),
 			askedBy: maybeUuid(work.askedBy, "company work member"),
+			...(work.threadId ? { threadId: cloudUuid(work.threadId, "company work thread") } : {}),
 			waits: waits
 				? {
 						for: known(waits.for, ["usage", "sign_in", "sign", "start"] as const) ?? "start",

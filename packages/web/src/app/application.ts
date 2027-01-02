@@ -4293,6 +4293,8 @@ export function mountApplication(
 									answerLetter: (letter, yes) => answerLetter(controller, letter, yes),
 									correctLetter: (letter, sendId, subject, text) =>
 										correctLetter(cloud, letter, sendId, subject, text),
+									answerAgreement: async (agreement, answer, says) =>
+										agreementsOf(controller)?.answer(agreement.agreementId, agreement.version, answer, says),
 								})
 							: new loaded.SessionThread(controller, surfaces, id, {
 									read: (signal) => readSessionPage(cloud, id, signal),

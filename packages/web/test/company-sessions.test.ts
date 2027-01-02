@@ -494,7 +494,7 @@ describe("the company's page", () => {
 	it("says in the company's own words what it is after, or that nothing is written", async () => {
 		const { to } = await opened(view());
 		expect(text(".company-aim")).toBe("Wheelhouse");
-		expect(text(".company-aim-line")).toBe("It has not written what it is trying to do.");
+		expect(text(".company-aim-line")).toBe("You have not written yet what you want to achieve.");
 		await to(
 			view({
 				aim: { says: "Ten customers who pay", line: "Three so far.", at: back(30), from: "aim" },
@@ -900,7 +900,7 @@ describe("the company's page", () => {
 	it("counts another member's private work without a word of it", async () => {
 		await opened(view({ working: [work()], workingElsewhere: 1 }));
 		expect(text(".company-aim-line")).toBe(
-			"It has not written what it is trying to do. 2 at work right now. 1 in another member's private talk.",
+			"You have not written yet what you want to achieve. 2 at work right now. 1 in another member's private talk.",
 		);
 	});
 });
@@ -1029,5 +1029,45 @@ describe("the sessions in the rail", () => {
 		home.openOld();
 		expect(old.open).toBe(true);
 		expect(document.activeElement).toBe(old.querySelector("summary"));
+	});
+
+	it("offers the one thing to do where nobody has written what the company is after, and only to who may write", async () => {
+		const { home } = await opened(view());
+		const offer = () =>
+			[...document.querySelectorAll<HTMLButtonElement>(".company-home-head button")].find((item) => !item.hidden);
+		offer()!.click();
+		const input = document.querySelector<HTMLTextAreaElement>(".company-ask-input")!;
+		expect([offer()!.textContent, input.value, document.activeElement === input]).toEqual([
+			"Write what you want to achieve",
+			"This is what we want to achieve: ",
+			true,
+		]);
+		home.dispose();
+		document.body.replaceChildren();
+		await opened(view({ aim: { says: "Ten customers", line: null, at: new Date().toISOString(), from: "aim" } }));
+		expect(offer()).toBeUndefined();
+		document.body.replaceChildren();
+		await opened(view(), {}, (company) =>
+			company.store.set({ team: { ...team, capabilities: { ...team.capabilities, write: false } } }),
+		);
+		expect(offer()).toBeUndefined();
+	});
+
+	it("says that the company worked a little, where it did", async () => {
+		await opened(view({ day: day({ atWorkSeconds: 38 }) }));
+		expect(text(".company-day-facts dd strong")).toBe("Less than a minute");
+	});
+
+	it("reads its facts again as soon as an agent begins or ends", async () => {
+		const abort = new AbortController();
+		const read = vi.fn(async () => view());
+		const sessions = new CompanySessions(read, abort.signal);
+		sessions.setActive(true);
+		await vi.advanceTimersByTimeAsync(10_000);
+		const before = read.mock.calls.length;
+		sessions.hint("threads");
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(read.mock.calls.length).toBe(before + 1);
+		abort.abort();
 	});
 });

@@ -7,6 +7,7 @@ import { presentationLocale, t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
 import { needsModelAccount } from "../company.ts";
 import { agreementsOf } from "../company-agreements.ts";
+import { companyNow } from "../company-now.ts";
 import { companySessionsOf } from "../company-sessions.ts";
 import {
 	atWorkWords,
@@ -118,6 +119,11 @@ export class CompanyHome {
 	readonly #lifetime = new AbortController();
 	readonly #title = h("h1", { class: "company-aim" });
 	readonly #line = h("p", { class: "company-aim-line" });
+	readonly #writeAim = button(
+		t("Write what you want to achieve"),
+		() => this.ask(`${t("This is what we want to achieve:")} `),
+		{ small: true },
+	);
 	readonly #stale = h("div", { class: "company-stale", hidden: true });
 	readonly #still = h("section", { class: "company-still", hidden: true });
 	readonly #keys = h("div", { class: "company-stale", hidden: true });
@@ -178,7 +184,7 @@ export class CompanyHome {
 		);
 		this.el = h("section", { class: "page company-home" }, this.#inner);
 		this.#parts = {
-			head: h("header", { class: "company-home-head" }, this.#title, this.#line),
+			head: h("header", { class: "company-home-head" }, this.#title, this.#line, this.#writeAim),
 			ask: h(
 				"section",
 				{ class: "company-ask", "aria-label": label },
@@ -279,7 +285,8 @@ export class CompanyHome {
 	update(): void {
 		if (this.#lifetime.signal.aborted) return;
 		const now = Date.now();
-		const { view, failed } = companySessionsOf(this.#company)?.state ?? { failed: false };
+		const failed = companySessionsOf(this.#company)?.state.failed ?? false;
+		const view = companyNow(this.#company);
 		const writable = this.#company.store.get().team?.capabilities.write !== false;
 		this.#writable = writable;
 		this.#input.disabled = !writable || this.#sending;
@@ -335,7 +342,14 @@ export class CompanyHome {
 				view,
 				now,
 				undefined,
-				threads?.on ? threadRows(this.#company.profile.profileId, threads.threads, now) : undefined,
+				threads?.on
+					? threadRows(
+							this.#company.profile.profileId,
+							threads.threads,
+							now,
+							agreementsOf(this.#company)?.state.view,
+						)
+					: undefined,
 			);
 		}
 		this.#drawMade(view, now);
@@ -360,7 +374,7 @@ export class CompanyHome {
 		this.#title.classList.toggle("is-long", title.length > LONG_AIM);
 		const old = aim && now - Date.parse(aim.at) > WRITTEN_LONG_AGO_MS;
 		const line = [
-			!view ? "" : !aim ? t("It has not written what it is trying to do.") : aim.line,
+			!view ? "" : !aim ? t("You have not written yet what you want to achieve.") : aim.line,
 			old ? t("Written {time}.", { time: whenWords(aim.at, now) }) : "",
 			view && !threadsOn(this.#company) && view.working.length + view.workingElsewhere > 0 ? atWorkWords(view) : "",
 		]
@@ -368,6 +382,7 @@ export class CompanyHome {
 			.join(" ");
 		if (this.#line.textContent !== line) this.#line.textContent = line;
 		this.#line.hidden = !line;
+		this.#writeAim.hidden = !view || Boolean(aim) || !this.#writable;
 	}
 
 	#drawStill(view: CompanySessionsView | undefined, now: number): void {
