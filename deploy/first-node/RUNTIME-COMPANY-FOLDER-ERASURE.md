@@ -197,6 +197,16 @@ Both jobs follow the repo's optional-pg_cron pattern (20260930002600:199-225), s
 is absent. A large agent folder (50,000 versions, 1,000 per
 step) takes about 25 minutes (about four at 5 seconds); the commit scan of a large environment takes longer (§4.3), and status shows it.
 
+A step that fails leaves its erasure waiting an hour, with the error in `last_error` and the line
+`Folder erasure <id> failed` in the database log. From the third failure in a row (`failures`, `failing_since`) the log
+also has one line for each erasure and day, which is for the operator (since 20261001529000):
+`qorpera_folder_erasures: erasure <id> of company <id> failed 3 times in a row since <time>: <error>`. A step that goes
+through begins the count again. Which ones fail now:
+
+```sql
+select id, profile_id, failures, failing_since, last_error from public.qorpera_folder_erasures where failures > 0;
+```
+
 `qorpera_folder_erasure_status(p_environment_id, p_actor, p_erasure_id)` (service role, through the member route, for
 the company's owners and admins): state and counters per phase, for the web's "Erase".
 
