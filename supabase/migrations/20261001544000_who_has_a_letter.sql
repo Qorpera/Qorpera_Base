@@ -6,6 +6,7 @@ begin
 		raise exception '20261001544000_who_has_a_letter is already applied' using errcode = '55000'; end if;
 end $$;
 
+-- WHY: the same two rules stand in qorpera_routine_occurrence_lifecycle, whose text every release reads before it activates. They are left there as they are, and test 1552 holds the two together.
 create function public.qorpera_routine_ran_out(p_routine public.qorpera_cloud_routines, p_at timestamptz)
 returns text language sql stable security definer set search_path = '' as $$
 	select case when p_routine.expires_at is not null and p_at >= p_routine.expires_at then 'expired'
@@ -100,10 +101,7 @@ $patch$],
 				or public$patch$],
 	array['public.qorpera_folder_event_wakes_company(uuid,integer)', $patch$			if (coalesce(v_listener.l -> 'trigger' ->> 'replyPolicy', 'required') = 'required' and v_session is null)
 				or not exists (select 1 from public.qorpera_profile_members where profile_id = v_profile
-					and user_id = (v_listener.l ->> 'requester')::uuid) then$patch$, $patch$			if public.qorpera_event_listener_stopped(v_cursor, v_first.received_at) in ('member', 'conversation') then$patch$],
-	array['public.qorpera_routine_occurrence_lifecycle()', $patch$	if v_routine.expires_at is not null and new.scheduled_for >= v_routine.expires_at then$patch$, $patch$	if public.qorpera_routine_ran_out(v_routine, new.scheduled_for) = 'expired' then$patch$],
-	array['public.qorpera_routine_occurrence_lifecycle()', $patch$	if v_routine.max_occurrences is not null
-		and public.qorpera_routine_occurrence_count(new.routine_id) >= v_routine.max_occurrences then$patch$, $patch$	if public.qorpera_routine_ran_out(v_routine, new.scheduled_for) = 'used_up' then$patch$]];
+					and user_id = (v_listener.l ->> 'requester')::uuid) then$patch$, $patch$			if public.qorpera_event_listener_stopped(v_cursor, v_first.received_at) in ('member', 'conversation') then$patch$]];
 begin
 	for v_i in 1 .. array_length(v_patches, 1) loop
 		v_definition := pg_catalog.pg_get_functiondef(v_patches[v_i][1]::regprocedure);
