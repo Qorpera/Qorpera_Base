@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { companyStatePathProblems, parseCompanyStateFile } from "../src/company-state-files.ts";
-import { isNetworkRulesName, NETWORK_RULES_PATH, parseNetworkRulesFile } from "../src/network-rules.ts";
+import {
+	isNetworkRulesName,
+	NETWORK_RULES_MAX_NAMES,
+	NETWORK_RULES_PATH,
+	parseNetworkRulesFile,
+	writeNetworkRules,
+} from "../src/network-rules.ts";
 
 function ok(text: string) {
 	const result = parseNetworkRulesFile(text);
@@ -331,5 +337,87 @@ describe("QorperaOS/rules/network.toml as a company state file", () => {
 		expect(companyStatePathProblems("QorperaOS/rules/network.toml")).toEqual([]);
 		expect(companyStatePathProblems("QorperaOS/rules/network", true)).toEqual([]);
 		expect(companyStatePathProblems("QorperaOS/rules/drafts/network.toml", true)).toEqual([]);
+	});
+
+	it("writes another mode and another list, and leaves the rest as somebody wrote it", () => {
+		const text = [
+			"# The bookkeeper asked for this.",
+			'mode = "open" # until the new site is up',
+			"",
+			'block = ["casino.example", "*.torrents.example"] # never',
+			"allow = [",
+			'\t"github.com", # the code',
+			"\t# parts",
+			"\t'registry.npmjs.org',",
+			"]",
+			"# The end.",
+			"",
+		].join("\n");
+		const written = writeNetworkRules(text, { mode: "only-listed", allow: ["github.com", "pypi.org"] });
+		expect(written).toBe(
+			[
+				"# The bookkeeper asked for this.",
+				'mode = "only-listed" # until the new site is up',
+				"",
+				'block = ["casino.example", "*.torrents.example"] # never',
+				"allow = [",
+				'\t"github.com", # the code',
+				'\t"pypi.org",',
+				"]",
+				"# The end.",
+				"",
+			].join("\n"),
+		);
+		expect(parseNetworkRulesFile(written)).toMatchObject({
+			ok: true,
+			file: {
+				mode: "only-listed",
+				block: ["casino.example", "*.torrents.example"],
+				allow: ["github.com", "pypi.org"],
+			},
+		});
+	});
+
+	it.each([
+		["no file", null],
+		["an empty one", ""],
+		["only comments", "# Nothing yet\n"],
+		["only a list", 'allow = ["a.example"]'],
+		["a list on one line", 'mode="open"\nallow=["a.example","b.example"]\n'],
+		["the keys the other way round", "allow = [\n\"a.example\"\n]\nblock = []\nmode = 'only-listed'\n"],
+		[
+			"a name with a bracket in a comment",
+			'allow = [\n\t"a.example", # [old]\n\t"b.example"\n]\nblock = ["c.example"]\n',
+		],
+		["quoted keys and carriage returns", '"mode" = "open"\r\n"allow" = ["a.example"]\r\n'],
+	])("writes what can be read again, from %s", (_what, text) => {
+		for (const rules of [
+			{ mode: "only-listed", allow: ["x.example", "*.y.example"] },
+			{ mode: "open", allow: [] },
+		] as const) {
+			const before = text === null ? undefined : parseNetworkRulesFile(text).file;
+			const read = parseNetworkRulesFile(writeNetworkRules(text, rules));
+			expect(read.file).toEqual({ kind: "network-rules", ...rules, block: before?.block ?? [] });
+		}
+	});
+
+	it.each([
+		['allow = ["a.example"] # keep me\n', "# keep me"],
+		['allow = [\n\t"a.example", # code\n] # keep [me], too\n', "# keep [me], too"],
+		["allow = [] # none yet\n", "# none yet"],
+	])("keeps the comment behind a list: %s", (text, comment) => {
+		for (const allow of [["a.example", "b.example"], []]) {
+			const written = writeNetworkRules(text, { mode: "only-listed", allow });
+			expect(written.split("\n").find((line) => line.includes("]") && !line.includes("code"))).toMatch(/\] #/);
+			expect(written).toContain(`] ${comment}`);
+			expect(parseNetworkRulesFile(written).file?.allow).toEqual(allow);
+		}
+	});
+
+	it("writes a thousand names, and the same ones again without a change", () => {
+		const allow = Array.from({ length: NETWORK_RULES_MAX_NAMES }, (_, index) => `n${index}.example`);
+		const once = writeNetworkRules(null, { mode: "only-listed", allow });
+		expect(parseNetworkRulesFile(once).file?.allow).toEqual(allow);
+		expect(writeNetworkRules(once, { mode: "only-listed", allow })).toBe(once);
 	});
 });

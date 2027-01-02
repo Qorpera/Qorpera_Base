@@ -83,6 +83,7 @@ function sdkRpcs(f: { cloud: Cloud }): string[] {
 	return rpcNames(f).filter(
 		(name) =>
 			name !== "qorpera_list_review_rules" &&
+			name !== "qorpera_read_network_rules_state" &&
 			!name.startsWith("qorpera_member_mail_") &&
 			name !== "qorpera_member_digital_post" &&
 			name !== "qorpera_member_interface_pages" &&
@@ -229,6 +230,7 @@ describe("settings session lifecycle", () => {
 				rpcNames(f).filter(
 					(name) =>
 						name !== "qorpera_list_review_rules" &&
+						name !== "qorpera_read_network_rules_state" &&
 						name !== "qorpera_read_works_for" &&
 						name !== "qorpera_get_member_phone_settings",
 				),
@@ -1588,7 +1590,7 @@ describe("settings session lifecycle", () => {
 		[...f.root.querySelectorAll("button")].find((button) => button.textContent === "Retry company")!.click();
 		await draw();
 		expect(f.root.querySelector(".settings-team")!.textContent).not.toContain("Team temporarily unavailable");
-		expect(f.root.querySelector(".settings-rules-slot + .settings-company-exit > .company-exit")?.textContent).toBe(
+		expect(f.root.querySelector(".settings-network-slot + .settings-company-exit > .company-exit")?.textContent).toBe(
 			"Delete company",
 		);
 		expect(sdkRpcs(f)).toEqual([]);

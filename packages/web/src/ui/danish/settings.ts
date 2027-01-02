@@ -981,4 +981,74 @@ export const SETTINGS: Record<string, string> = {
 		"Du har allerede en Claude API-nøgle, så denne blev ikke gemt. Brug Udskift nøgle på den i stedet.",
 	"The key you were replacing is gone. Add the new one with Add account.":
 		"Den nøgle, du var ved at udskifte, er væk. Tilføj den nye med Tilføj konto.",
+	"Websites the agents may reach": "Websteder, agenterne må nå",
+	"In force. Every server your agents run on holds it.": "Gælder. Alle servere, dine agenter kører på, holder den.",
+	"Saved. It is in force within a minute.": "Gemt. Den gælder inden for et minut.",
+	"Saved, but not in force. The servers do not hold it yet, so the agents can still reach all websites.":
+		"Gemt, men gælder ikke. Serverne holder den ikke endnu, så agenterne kan stadig nå alle websteder.",
+	"Add a website": "Tilføj et websted",
+	"“{name}” is refused by what stands in the file by hand.":
+		"»{name}« er afvist af det, der står skrevet i filen i hånden.",
+	"“{name}” is on the list already.": "»{name}« står allerede på listen.",
+	"The list takes at most {count} names.": "Listen kan højst have {count} navne.",
+	"Somebody has changed it meanwhile. This is how it stands now.": "Nogen har ændret det imens. Sådan står det nu.",
+	"The servers do not hold such a list yet. Once you save it, it stops nothing until they do.":
+		"Serverne holder ikke sådan en liste endnu. Når du har gemt den, stopper den ikke noget, før de gør.",
+	"When you save, work that is going on is cut off from everything else at once.":
+		"Når du gemmer, bliver arbejde, der er i gang, straks afskåret fra alt andet.",
+	"The list is empty. Then the agents can reach no website at all.":
+		"Listen er tom. Så kan agenterne slet ikke nå noget websted.",
+	"What is written in QorperaOS/rules/network.toml can not be read, so it can not be changed here.":
+		"Det, der står i QorperaOS/rules/network.toml, kan ikke læses, så det kan ikke ændres her.",
+	"Reading which websites the agents may reach.": "Læser, hvilke websteder agenterne må nå.",
+	"It goes for the machines your agents work on: their browser, their programs and their code.":
+		"Det gælder de maskiner, dine agenter arbejder på: deres browser, deres programmer og deres kode.",
+	"Always refused, written in the file by hand: {names}": "Altid afvist, skrevet i filen i hånden: {names}",
+	"Only an owner or an admin changes this.": "Kun en ejer eller administrator kan ændre det.",
+	"All websites": "Alle websteder",
+	"Only those on the list": "Kun dem på listen",
+	"The list": "Listen",
+	"only what is under it": "kun det, der ligger under",
+	"There is nothing on the list.": "Der står ikke noget på listen.",
+	"A name goes for everything under it as well: example.com also opens shop.example.com.":
+		"Et navn gælder også alt under det: eksempel.dk åbner også butik.eksempel.dk.",
+	"Often needed by a company that builds websites": "Det har en virksomhed, der bygger websteder, ofte brug for",
+	"What that means": "Det betyder",
+	"The agents can open no other pages and fetch nothing from them.":
+		"Agenterne kan ikke åbne andre sider og ikke hente noget fra dem.",
+	"Only https works. Git over SSH and packages over plain http, as apt often fetches them, stop also on a website on the list.":
+		"Kun https virker. Git over SSH og pakker over almindelig http, som apt tit henter dem, stopper også på et websted på listen.",
+	"Searching the web still works, because the AI's provider does it. So do mail and the accounts you have connected: the list does not hold them back.":
+		"Søgning på nettet virker stadig, for den laver AI-leverandøren. Det gør mail og de konti, I har forbundet, også: Listen holder dem ikke tilbage.",
+	"A page where anybody can write is still a way out, GitHub and npm too.":
+		"En side, hvor alle kan skrive, er stadig en vej ud, også GitHub og npm.",
+	"The websites were not saved.": "Webstederne blev ikke gemt.",
+	"“{typed}” is an address in numbers, and those change. Write the name of the website.":
+		"»{typed}« er en adresse i tal, og dem skifter et websted. Skriv navnet på webstedet.",
+	"“{typed}” is no website on the internet. The agents' machines can not open it, listed or not.":
+		"»{typed}« er ikke et websted på internettet. Agenternes maskiner kan ikke åbne det, hverken med eller uden listen.",
+	"“{typed}” is ours and need not be listed. What the agents need from us goes another way.":
+		"»{typed}« er vores og skal ikke på listen. Det, agenterne bruger fra os, går en anden vej.",
+	"“{typed}” is not the name of a website. Write it like example.com.":
+		"»{typed}« er ikke navnet på et websted. Skriv det som eksempel.dk.",
+	"Without it they can not fetch the parts that most websites are built from.":
+		"Uden den kan de ikke hente de dele, de fleste websteder er bygget af.",
+	"Without it they can not fetch code and programs that others have put there.":
+		"Uden den kan de ikke hente kode og programmer, som andre har lagt der.",
+	"Without it they can not fetch parts for programs in Python.":
+		"Uden den kan de ikke hente dele til programmer i Python.",
+	"Without it they can not fetch ready-made machines, such as a database to try things on.":
+		"Uden den kan de ikke hente færdige maskiner, for eksempel en database at prøve på.",
+	"example.com": "eksempel.dk",
+	npm: "npm",
+	Python: "Python",
+	Docker: "Docker",
+	"A website that shares its address with one on the list can still be reached.":
+		"Et websted, der deler adresse med et på listen, kan stadig nås.",
+	"Saved, but not in force on every server. Do not count on it until it says so here.":
+		"Gemt, men den gælder ikke på alle servere. Regn ikke med den, før det står her.",
+	"“{typed}” is no single website, but an ending that many share. Write the whole name.":
+		"»{typed}« er ikke ét websted, men en endelse, som mange deler. Skriv hele navnet.",
+	"The agents can not fetch the parts the projects are built from, and work that needs them does not get through.":
+		"Agenterne kan ikke hente de dele, projekterne er bygget af, og arbejde, der skal bruge dem, kommer ikke igennem.",
 };

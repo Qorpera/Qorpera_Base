@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1041,
-	lastMigration: "20261001523500_company_as_sessions.sql",
-	migrationsSha256: "f4d0f91ce196cbeaaf3b8a09b54e2e9b8fd674a40164f56657788ccdd9c94e66",
-	rpcCount: 3538,
+	migrationCount: 1042,
+	lastMigration: "20261001558000_whether_the_hosts_hold_the_network_rules.sql",
+	migrationsSha256: "919dd368682c423b29737e9db6c5d8b63e2d921f557f20c356b7c7d8a1edfb52",
+	rpcCount: 3540,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -74,6 +74,7 @@ export const RPC_CATALOG = {
 	qorpera_advance_routine_next_due: { overloads: [{ r: ["p_routine_id","p_expected_version","p_trigger_id","p_expected_last_scheduled_for","p_next_due_at"], o: [] }], roles: ["service_role"] },
 	qorpera_agent_creatable_path_kind: { overloads: [{ r: ["p_path"], o: [] }], roles: [] },
 	qorpera_agent_exit_network_rules: { overloads: [{ r: ["p_companies"], o: [] }], roles: [] },
+	qorpera_agent_exit_rules_applied: { overloads: [{ r: ["p_value"], o: [] }], roles: [] },
 	qorpera_agent_hired_by_run: { overloads: [{ r: ["p_environment_id","p_staff_agent_id"], o: [] }], roles: [] },
 	qorpera_agent_mail_receipt: { overloads: [{ r: ["p_mail","p_threaded"], o: [] }], roles: [] },
 	qorpera_agent_pair_key: { overloads: [{ r: ["p_a","p_b"], o: [] }], roles: [] },
@@ -2496,6 +2497,7 @@ export const RPC_CATALOG = {
 	qorpera_read_my_computer_plan: { overloads: [{ r: [], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_read_native_office_capture: { overloads: [{ r: ["p_binding","p_asset_id"], o: [] }], roles: ["service_role"] },
 	qorpera_read_native_wake: { overloads: [{ r: ["p_binding"], o: [] }], roles: ["service_role"] },
+	qorpera_read_network_rules_state: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_read_node_update: { overloads: [{ r: ["p_node_id","p_capability_revision","p_capability","p_release_sha256"], o: [] }], roles: ["anon","authenticated","service_role"] },
 	qorpera_read_plan_rooms: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_read_routine_code_checks: { overloads: [{ r: ["p_routine_id"], o: ["p_repo"] }], roles: ["service_role"] },

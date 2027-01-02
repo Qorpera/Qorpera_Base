@@ -6,6 +6,7 @@ import { createWebConnectors } from "../../cloud/connectors.ts";
 import { createWebDefaultModels } from "../../cloud/default-models.ts";
 import { createWebGeminiKey } from "../../cloud/gemini-key.ts";
 import { createWebNativeSubscription } from "../../cloud/native-subscription.ts";
+import { readNetworkRules, readNetworkRulesState, saveNetworkRules } from "../../cloud/network-rules.ts";
 import { createWebReviewRules } from "../../cloud/review-rules.ts";
 import type { HostedProfile, HostedStaffAgent } from "../../cloud/types.ts";
 import { agentFigure } from "../../ui/avatar.ts";
@@ -29,6 +30,7 @@ import { DefaultModelsView } from "./settings-default-models.ts";
 import { DiagnosticsView } from "./settings-diagnostics.ts";
 import { GeminiKeyView } from "./settings-gemini-key.ts";
 import { GoodWillView, MyGoodWillView } from "./settings-good-will.ts";
+import { NetworkRulesView } from "./settings-network.ts";
 import {
 	markSettingsPlace,
 	type SettingsCategory,
@@ -112,6 +114,7 @@ export class SettingsView {
 	#accountSubscriptions: AccountSubscriptionsView | undefined;
 	#services: ServicesView | undefined;
 	#rules: RulesView | undefined;
+	#network: NetworkRulesView | undefined;
 	#brand: CompanyBrandView | undefined;
 	/** The company's good will, on the Company tab. */
 	#goodWill: GoodWillView | undefined;
@@ -330,6 +333,7 @@ export class SettingsView {
 		this.#accountSubscriptions?.dispose();
 		this.#services?.dispose();
 		this.#rules?.dispose();
+		this.#network?.dispose();
 		this.#goodWill?.dispose();
 		this.#myGoodWill?.dispose();
 		this.#diagnostics?.dispose();
@@ -635,6 +639,8 @@ export class SettingsView {
 		this.#services = undefined;
 		this.#rules?.dispose();
 		this.#rules = undefined;
+		this.#network?.dispose();
+		this.#network = undefined;
 		this.#brand = undefined;
 		this.#goodWill?.dispose();
 		this.#goodWill = undefined;
@@ -656,12 +662,42 @@ export class SettingsView {
 				}
 				this.#services?.update();
 				this.#rules?.update();
+				this.#network?.update();
 				if (this.#tab === "company") this.#drawCompany();
 			});
 			if (owned) void company.start();
 		}
 		this.#filterTabs();
 		this.#select(this.#tab);
+	}
+
+	#companyFolder(company: CompanyController, lifetime: AbortSignal) {
+		const { team, accessLost } = company.store.get();
+		if (!team || accessLost) throw new Error(t("Company access changed."));
+		return new WebCompanyFiles(this.#api.cloud, company.profile, company.userId, team.role, lifetime, () => {
+			if (this.#company !== company || company.store.get().accessLost) throw new Error(t("Company access changed."));
+		}).folder();
+	}
+
+	#networkRules(company: CompanyController): NetworkRulesView {
+		const lifetime = this.#companyLifetime.signal;
+		const { cloud } = this.#api;
+		return new NetworkRulesView(
+			{
+				canManage: () => ["owner", "admin"].includes(company.store.get().team?.role ?? ""),
+				read: async (signal) => readNetworkRules(this.#companyFolder(company, lifetime), signal),
+				state: (signal) => readNetworkRulesState(cloud, company.profile.profileId, signal),
+				save: async (shown, rules, signal) =>
+					saveNetworkRules(
+						this.#companyFolder(company, lifetime),
+						shown,
+						rules,
+						t("The websites were not saved."),
+						signal,
+					),
+			},
+			lifetime,
+		);
 	}
 
 	#drawCompany(): void {
@@ -687,6 +723,7 @@ export class SettingsView {
 				),
 				h("div", { class: "settings-good-will-slot" }),
 				h("div", { class: "settings-rules-slot" }),
+				h("div", { class: "settings-network-slot" }),
 				h("div", { class: "settings-company-exit" }),
 			);
 		}
@@ -694,14 +731,7 @@ export class SettingsView {
 		// with the company folder's logo.svg (the Branding & Identity agent may have drawn a new one).
 		if (this.#tab === "company" && !this.#brand) {
 			const lifetime = this.#companyLifetime.signal;
-			const folder = () => {
-				const team = company.store.get().team;
-				if (!team || company.store.get().accessLost) throw new Error(t("Company access changed."));
-				return new WebCompanyFiles(this.#api.cloud, company.profile, company.userId, team.role, lifetime, () => {
-					if (this.#company !== company || company.store.get().accessLost)
-						throw new Error(t("Company access changed."));
-				}).folder();
-			};
+			const folder = () => this.#companyFolder(company, lifetime);
 			this.#brand = new CompanyBrandView({
 				profileId: company.profile.profileId,
 				name: () => company.profile.profileName,
@@ -759,6 +789,10 @@ export class SettingsView {
 			);
 		const rulesSlot = panel.querySelector<HTMLElement>(".settings-rules-slot")!;
 		if (this.#rules && rulesSlot.firstChild !== this.#rules.el) replace(rulesSlot, this.#rules.el);
+		if (this.#tab === "company" && !this.#network && company.store.get().team)
+			this.#network = this.#networkRules(company);
+		const networkSlot = panel.querySelector<HTMLElement>(".settings-network-slot")!;
+		if (this.#network && networkSlot.firstChild !== this.#network.el) replace(networkSlot, this.#network.el);
 		const state = company.store.get();
 		if (state.staff !== this.#staffRef || this.#staffSnap === undefined) {
 			const activeStaff = state.staff.filter((agent) => agent.employmentStatus === "active");

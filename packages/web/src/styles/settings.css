@@ -551,3 +551,24 @@
 .diagnostics-bar-fill.is-active { background: #1971c2; }
 .diagnostics-row-error { margin: 0; font-size: 12px; color: #c4322b; }
 .diagnostics-empty { margin: 8px 0 0; }
+
+.settings-network-body { display: grid; gap: 14px; }
+.settings-network-note, .settings-network-before, .settings-network-said p { margin: 0; color: var(--text-muted); font-size: 13px; line-height: 19px; overflow-wrap: anywhere; }
+.settings-network-before, .settings-network-said p { color: var(--text); }
+.settings-network-choices, .settings-network-list, .settings-network-ready, .settings-network-save { display: grid; gap: 10px; }
+.settings-network :is(.settings-network-choices, .settings-network-ready) label { display: flex; flex-direction: row; align-items: flex-start; gap: 10px; font-size: 14px; font-weight: 400; line-height: 20px; }
+.settings-network-choices input, .settings-network-ready input { flex: none; width: 16px; height: 16px; min-height: 0; margin: 2px 0 0; }
+.settings-network-list ul { display: grid; max-height: 320px; margin: 0; padding: 0; overflow-y: auto; border: 1px solid var(--border); border-radius: 12px; list-style: none; }
+.settings-network-list li { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 2px 6px 2px 14px; font-size: 14px; }
+.settings-network-list li + li { border-top: 1px solid var(--border); }
+.settings-network-list li > span { flex: 1; min-width: 0; overflow-wrap: break-word; }
+.settings-network-list li > small, .settings-network-ready small { color: var(--text-muted); font-size: 12.5px; }
+.settings-network-add { display: flex; gap: 8px; }
+.settings-network-add input { flex: 1; min-width: 0; }
+.settings-network-ready { margin: 0; padding: 0; border: 0; }
+.settings-network-ready legend { padding: 0 0 8px; font-size: 14px; font-weight: 600; }
+.settings-network-ready label > span { display: grid; gap: 1px; }
+.settings-network-ready strong { font-weight: 560; }
+.settings-network-honest h3 { margin: 0 0 6px; font-size: 14px; font-weight: 600; }
+.settings-network-honest ul { display: grid; gap: 5px; margin: 0; padding-left: 18px; color: var(--text-muted); font-size: 13px; line-height: 19px; }
+.settings-network-acts { display: flex; gap: 8px; }
