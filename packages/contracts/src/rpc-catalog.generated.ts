@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1055,
-	lastMigration: "20261001542000_a_thread_asks_aloud.sql",
-	migrationsSha256: "848597dad3a2960ac351889bb42a6e0720b2ba7aec062d64b78978854e819829",
-	rpcCount: 3757,
+	migrationCount: 1056,
+	lastMigration: "20261001544000_a_letter_goes_to_one_of_them.sql",
+	migrationsSha256: "2a4313e5bedb7995ac827403a195a66643b3a72ca8075c55a7bb2bc43efa2dcb",
+	rpcCount: 3760,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -1157,6 +1157,7 @@ export const RPC_CATALOG = {
 	qorpera_event_hook_secret_name: { overloads: [{ r: ["p_hook_id"], o: [] }], roles: [] },
 	qorpera_event_json_prefix: { overloads: [{ r: ["p_text","p_bytes"], o: [] }], roles: [] },
 	qorpera_event_kept_headers: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_event_listener_held: { overloads: [{ r: ["p_cursor"], o: [] }], roles: [] },
 	qorpera_event_listener_waiting: { overloads: [{ r: ["p_cursor","p_only","p_limit"], o: [] }], roles: [] },
 	qorpera_event_wake_item: { overloads: [{ r: ["p_delivery"], o: [] }], roles: [] },
 	qorpera_event_wake_payload: { overloads: [{ r: ["p_wake","p_room"], o: [] }], roles: [] },
@@ -3635,7 +3636,9 @@ export const RPC_CATALOG = {
 	qorpera_threads_held: { overloads: [{ r: ["p_profile_id","p_also"], o: [] }], roles: [] },
 	qorpera_threads_held_strangers: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_threads_insider: { overloads: [{ r: ["p_profile_id","p_address"], o: [] }], roles: [] },
+	qorpera_threads_letter: { overloads: [{ r: ["p_letter","p_at"], o: [] }], roles: [] },
 	qorpera_threads_letters: { overloads: [{ r: ["p_profile_id","p_newest"], o: [] }], roles: [] },
+	qorpera_threads_mail_routines: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_threads_mailbox: { overloads: [{ r: ["p_mailbox"], o: [] }], roles: [] },
 	qorpera_threads_member_name: { overloads: [{ r: ["p_profile_id","p_user_id"], o: [] }], roles: [] },
 	qorpera_threads_note: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
