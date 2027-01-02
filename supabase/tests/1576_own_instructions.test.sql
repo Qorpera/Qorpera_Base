@@ -19,7 +19,8 @@ $$;
 
 do $$
 declare
-	v_turn constant jsonb := pg_temp.cis_turn(pg_temp.oi_starts());
+	v_session constant uuid := pg_temp.oi_starts();
+	v_turn constant jsonb := pg_temp.cis_turn(v_session);
 	v_binding constant jsonb := v_turn - array['worker', 'surfaceLease'];
 	v_base constant text := repeat('b', 40);
 	v_seen constant jsonb := jsonb_build_object('baseSha', v_base, 'files', jsonb_build_array('CLAUDE.md', 'docs/style.md'));
@@ -48,22 +49,55 @@ begin
 	v := pg_temp.oi_reads(pg_temp.cis_dana());
 	perform pg_temp.base_assert(v ->> 'rule' = 'switched_off' and v -> 'files' = '["CLAUDE.md", "docs/style.md"]' and v ->> 'changedBy' is not null and v ->> 'changedAt' is not null,
 		'4: the page says so, and who did it, and keeps what was found: ' || v::text);
+	update public.qorpera_profile_members set role = 'contributor' where profile_id = pg_temp.clp_company() and user_id = pg_temp.cis_dana();
+	perform pg_temp.base_assert(pg_temp.oi_switch(pg_temp.cis_dana(), true) like '%Only an owner or an admin switches them on again%', '4: on again is an owner''s or an admin''s');
+	perform pg_temp.oi_is('4: off is any member''s', pg_temp.oi_switch(pg_temp.cis_dana(), false), 'ok');
+	update public.qorpera_profile_members set role = 'admin' where profile_id = pg_temp.clp_company() and user_id = pg_temp.cis_dana();
 	perform pg_temp.oi_is('4: and on again', pg_temp.oi_switch(pg_temp.cis_dana(), true), 'ok');
 	perform pg_temp.oi_is('4: they are followed', pg_temp.oi_asks(v_binding), 'follows');
 
+	v := pg_temp.oi_reads(v_viewer);
+	perform pg_temp.base_assert(v -> 'fromGitHub' = 'false' and v -> 'sharedWith' = '[]', '5: the page hears that it is alone with its repository, and that nothing comes from GitHub: ' || v::text);
 	set local session_replication_role = replica;
-	update public.qorpera_surfaces set applies_directly = true where id = pg_temp.cis('shop')::uuid;
+	update public.qorpera_surfaces set repository_key = (select shop.repository_key || '/parts/portal' from public.qorpera_surfaces as shop where shop.id = pg_temp.cis('shop')::uuid), source_kind = 'code_repo'
+	where id = pg_temp.cis('portal')::uuid;
+	insert into public.qorpera_github_autosyncs(profile_id, environment_id, owner, name, github_repo, state)
+	select pg_temp.clp_company(), pg_temp.cwf_environment(), split_part(shop.repository_key, '/', 1), split_part(shop.repository_key, '/', 2), 'Two-Wheels/shop', 'on' from public.qorpera_surfaces as shop where shop.id = pg_temp.cis('shop')::uuid;
 	set local session_replication_role = origin;
-	perform pg_temp.oi_is('5: where work goes live without a yes, nobody has agreed to them', pg_temp.oi_asks(v_binding, v_seen), 'nobody_said_yes');
+	v := pg_temp.oi_reads(v_viewer);
+	perform pg_temp.base_assert(v -> 'fromGitHub' = 'true' and v -> 'sharedWith' = (select jsonb_build_array(portal.title) from public.qorpera_surfaces as portal where portal.id = pg_temp.cis('portal')::uuid) and v ->> 'rule' = 'follows',
+		'5: and which other app shares it, and that GitHub decides along, where they are still followed: ' || v::text);
+
 	set local session_replication_role = replica;
-	update public.qorpera_surfaces set applies_directly = false where id = pg_temp.cis('shop')::uuid;
-	update public.qorpera_surface_sessions set applies_directly = true where surface_id = pg_temp.cis('shop')::uuid;
+	update public.qorpera_surfaces set applies_directly = true where id = pg_temp.cis('portal')::uuid;
 	set local session_replication_role = origin;
-	perform pg_temp.oi_is('5: nor where it once did', pg_temp.oi_asks(v_binding, v_seen), 'nobody_said_yes');
-	perform pg_temp.oi_is('5: and the page says the same', pg_temp.oi_reads(v_viewer) ->> 'rule', 'nobody_said_yes');
+	perform pg_temp.oi_is('6: where work goes live without a yes, nobody has agreed to them, also beside it', pg_temp.oi_asks(v_binding, v_seen), 'nobody_said_yes');
 	set local session_replication_role = replica;
-	update public.qorpera_surface_sessions set applies_directly = false where surface_id = pg_temp.cis('shop')::uuid;
+	update public.qorpera_surfaces set applies_directly = false where id = pg_temp.cis('portal')::uuid;
+	set local session_replication_role = origin;
+	perform pg_temp.oi_is('6: where it never did, they are followed', pg_temp.oi_asks(v_binding), 'follows');
+
+	insert into public.qorpera_surface_changes(profile_id, surface_id, session_id, seq, title, kind, status, head_sha)
+	values (pg_temp.clp_company(), pg_temp.cis('shop')::uuid, v_session, 1, 'Asked', 'git_range', 'merged', repeat('8', 40));
+	perform pg_temp.oi_is('7: what goes live on a yes changes nothing', pg_temp.oi_asks(v_binding), 'follows');
+	set local session_replication_role = replica;
+	update public.qorpera_surface_sessions set applies_directly = true where id = v_session;
+	set local session_replication_role = origin;
+	insert into public.qorpera_surface_changes(profile_id, surface_id, session_id, seq, title, kind, status, head_sha)
+	values (pg_temp.clp_company(), pg_temp.cis('shop')::uuid, v_session, 2, 'Unasked', 'git_range', 'staged', repeat('9', 40));
+	perform pg_temp.oi_is('7: nor does work that is not live', pg_temp.oi_asks(v_binding), 'follows');
+	update public.qorpera_surface_changes set status = 'merged', resolved_at = clock_timestamp() where session_id = v_session and seq = 2;
+	perform pg_temp.oi_is('7: once it went live without a yes, they are not followed', pg_temp.oi_asks(v_binding, v_seen), 'nobody_said_yes');
+	perform pg_temp.oi_is('7: and the page says the same', pg_temp.oi_reads(v_viewer) ->> 'rule', 'nobody_said_yes');
+	set local session_replication_role = replica;
+	delete from public.qorpera_surface_changes where session_id = v_session;
+	update public.qorpera_surface_sessions set applies_directly = false where id = v_session;
+	set local session_replication_role = origin;
+	perform pg_temp.oi_is('7: also when nothing of that work is left', pg_temp.oi_asks(v_binding, v_seen), 'nobody_said_yes');
+
+	update public.qorpera_own_instructions set landed_unasked_at = null;
+	set local session_replication_role = replica;
 	update public.qorpera_surfaces set status = 'archived' where profile_id = pg_temp.clp_company();
 	set local session_replication_role = origin;
-	perform pg_temp.oi_is('6: a repository no page shows has nobody who could see or stop them', pg_temp.oi_asks(v_binding, v_seen), 'no_page');
+	perform pg_temp.oi_is('8: a repository no page shows has nobody who could see or stop them', pg_temp.oi_asks(v_binding, v_seen), 'no_page');
 end $$;

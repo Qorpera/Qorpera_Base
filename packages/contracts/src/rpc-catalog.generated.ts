@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1042,
 	lastMigration: "20261001563000_own_instructions.sql",
-	migrationsSha256: "18d8da2a85642798907986d41871818d529f22a46879c9f62f566f5cd2f821dd",
-	rpcCount: 3543,
+	migrationsSha256: "2d88d3c975c6933461960a2d637d328902a268a031f2e30ec943bca49e78d2fd",
+	rpcCount: 3544,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -2348,6 +2348,7 @@ export const RPC_CATALOG = {
 	qorpera_organization_path_kind: { overloads: [{ r: ["p_path"], o: [] }], roles: [] },
 	qorpera_os_relative: { overloads: [{ r: ["p_path"], o: [] }], roles: [] },
 	qorpera_own_instructions_json: { overloads: [{ r: ["p_surface"], o: [] }], roles: [] },
+	qorpera_own_instructions_landed_unasked: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_own_instructions_rule: { overloads: [{ r: ["p_profile_id","p_repository"], o: [] }], roles: [] },
 	qorpera_own_member_picture_objects: { overloads: [{ r: [], o: [] }], roles: ["authenticated","service_role"] },
 	qorpera_owned_claude_key: { overloads: [{ r: ["p_login_id"], o: [] }], roles: [] },
