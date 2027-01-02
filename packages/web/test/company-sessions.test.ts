@@ -336,6 +336,15 @@ describe("the last 24 hours", () => {
 describe("the read", () => {
 	const wire = () => ({ ...JSON.parse(JSON.stringify(view({ working: [work()], made: [thing()] }))) });
 
+	it("reads what was taken back of a thing, and a thing where nothing was", () => {
+		const gone = { title: "Prices", byUserId: userA.id, at: back(5) };
+		const read = (more: object) =>
+			parseCompanySessions({ schema: "qorpera.company-sessions/v1", ...wire(), made: [{ ...thing(), ...more }] })
+				.made[0];
+		expect(read({ gone })?.gone).toEqual(gone);
+		expect(read({ gone: null })).not.toHaveProperty("gone");
+	});
+
 	it("reads the company's own answer and leaves out kinds it does not know", async () => {
 		const answer = { schema: "qorpera.company-sessions/v1", ...wire() };
 		answer.working.push({ ...answer.working[0], kind: "dream" });
@@ -764,7 +773,7 @@ describe("the company's page", () => {
 		];
 		await opened(view({ day: day({ atWorkSeconds: 600, live: [wentLive({ changes: 1, pieces })] }) }));
 		expect(document.querySelector(".company-live-pieces li")?.textContent).toMatch(
-			/You said yes .+\. You took it back .+\.$/,
+			/ · You said yes [^·]+\. You took it back [^·]+\.$/,
 		);
 	});
 
@@ -774,6 +783,7 @@ describe("the company's page", () => {
 		expect(parseDecided({ how: "yes", byUserId: userA.id, at: back(5) })).not.toHaveProperty("takenBack");
 		const named = { me: id(70), agent: () => "An agent", member: () => "Kim" };
 		expect(tookBackWords(taken, named, NOW)).toBe("Kim took it back.");
+		expect(tookBackWords(taken, { ...named, me: userA.id }, NOW)).toBe("You took it back.");
 		expect(tookBackWords(taken, named, NOW, "Prices")).toBe("Kim took “Prices” back.");
 	});
 
