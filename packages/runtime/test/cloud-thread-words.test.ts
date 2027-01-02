@@ -26,6 +26,8 @@ import { firstRound, tenthRound } from "./fixtures/thread-rounds.ts";
 
 const example: ThreadTurn = threadExample.qorpera_thread_turn.answer;
 
+const quotedIn = (prompt: string): string => /# What the company says of itself\n> (.*)/u.exec(prompt)?.[1] ?? "";
+
 describe("what a thread reads", () => {
 	it("is short, and the same for every thread", () => {
 		expect(THREAD_SYSTEM_NOTE).toMatchInlineSnapshot(`
@@ -586,6 +588,26 @@ describe("what a thread reads", () => {
 		expect(read.includes("This is the beginning")).toBe(!isWhole);
 		expect(reviewed.endsWith("(The text goes on. This is its beginning.)")).toBe(!isWhole);
 		expect(read).not.toContain("shows more of it");
+	});
+
+	it.each([
+		["a family", "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}"],
+		["a flag", "\u{1F1E9}\u{1F1F0}"],
+		["a skin tone", "\u{1F44B}\u{1F3FD}"],
+		["a letter with its accent apart", "e\u0301"],
+	])("never cuts %s in two", (_what, sign) => {
+		for (const before of [0, 1, 2, 3, 4, 5, 6]) {
+			for (const signs of [3_500, 9_000]) {
+				const vision = threadVision("x".repeat(before) + sign.repeat(signs));
+				const text = typeof vision === "string" ? "" : vision.text;
+				for (const shown of [text, quotedIn(threadPrompt({ ...tenthRound, vision }, false))]) {
+					const rest = shown.slice(before);
+					expect(rest.length).toBeGreaterThan(4_000);
+					expect(rest.length % sign.length).toBe(0);
+					expect(rest.endsWith(sign)).toBe(true);
+				}
+			}
+		}
 	});
 
 	it("says while letters are off only that one came, whatever the turn holds of it", () => {

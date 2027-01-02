@@ -215,10 +215,14 @@ const NO_VISION = {
 } as const;
 const VISION_AGAIN = `${VISION_TITLE} can have changed since you read it. \`my_goal\` shows it as it was saved when this round began: \`read: "vision"\`.`;
 
+const SIGNS = new Intl.Segmenter("en", { granularity: "grapheme" });
+
 function beginning(text: string, most: number): string {
 	const characters = [...text];
 	if (characters.length <= most) return text;
-	const start = characters.slice(0, most).join("");
+	const hard = characters.slice(0, most).join("").length;
+	const sign = SIGNS.segment(text).containing(hard)?.index ?? hard;
+	const start = text.slice(0, sign > hard / 2 ? sign : hard);
 	const end = Math.max(start.lastIndexOf("\n"), start.lastIndexOf(" "));
 	return (end > start.length / 2 ? start.slice(0, end) : start).trimEnd();
 }
