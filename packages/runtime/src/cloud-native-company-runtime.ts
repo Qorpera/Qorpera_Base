@@ -82,6 +82,7 @@ import {
 	type CloudCompanyFolderBytes,
 	CloudCompanyFolderClient,
 	type CloudCompanyFolderSignedHooks,
+	cloudCompanyFolderRelease,
 } from "./cloud-company-folder-client.ts";
 import { type CloudCompanyPathControl, CloudCompanyPathGateway } from "./cloud-company-path-gateway.ts";
 import {
@@ -119,6 +120,7 @@ import { CloudFolderSearch, cloudFolderSearchTool } from "./cloud-folder-search-
 import { CloudFolderSidebar } from "./cloud-folder-sidebar.ts";
 import { CloudFolderTodos } from "./cloud-folder-todos.ts";
 import { CloudFolderWorkers } from "./cloud-folder-workers.ts";
+import { releaseToolText } from "./cloud-folder-writer-shared.ts";
 import type { SentenceVerdict } from "./cloud-found-false.ts";
 import {
 	GEMINI_ACTION_REVIEW_MODEL,
@@ -298,6 +300,7 @@ import {
 	type SurfaceCodingTurnBinding,
 } from "./cloud-surface-turn-context.ts";
 import { cloudSurfaceReviewTools } from "./cloud-surface-verifier.ts";
+import type { ThreadVision } from "./cloud-thread-calls.ts";
 import {
 	CLOUD_ASK_MEMBER_INPUT_SCHEMA,
 	cloudAskMemberFinalKey,
@@ -306,6 +309,7 @@ import {
 	parseCloudAskMemberInput,
 } from "./cloud-thread-interactions.ts";
 import type { CloudThreadDriver } from "./cloud-thread-runtime.ts";
+import { threadVision, visionForReviewer } from "./cloud-thread-words.ts";
 import { type CompanyToProve, createToProveTool, parseToProveTurn } from "./cloud-to-prove.ts";
 import { CloudVoiceChannel } from "./cloud-voice-channel.ts";
 import {
@@ -318,6 +322,7 @@ import {
 import { cloudWorkerToolFilter, cloudWorkerTools, describeCloudAgentOpenWork } from "./cloud-worker-tools.ts";
 import { MemoryCompactChannel, MemoryCompactLane, MemoryCompactStop } from "./memory-tree/compact.ts";
 
+const VISION_READ_BYTES = 262_144;
 const CLOUD_CLAUDE_USAGE_MS = 10_000;
 const CLOUD_CLAUDE_USAGE_EVERY_MS = 60_000;
 
@@ -3578,11 +3583,25 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 		this.#threadsAtWork += 1;
 		try {
 			const vision = await folder
-				.readText(CLOUD_AGENT_VISION_PATH, 16_384, signal)
-				.then((found) => found?.text.trim() || null)
-				.catch(() => {
+				.readText(CLOUD_AGENT_VISION_PATH, VISION_READ_BYTES, signal)
+				.then(async (found): Promise<ThreadVision> => {
+					const whole = found?.text.trim();
+					if (!found || !whole) return "none";
+					const text = await releaseToolText({
+						folder,
+						runId: identity.runId,
+						callId: "vision",
+						namespace: "qorpera.thread-vision-release/v1",
+						rawOutput: whole,
+						reads: [cloudCompanyFolderRelease(found.entry)],
+						signal,
+						mapError: false,
+					});
+					return threadVision(text);
+				})
+				.catch((): ThreadVision => {
 					signal.throwIfAborted();
-					return null;
+					return "unread";
 				});
 			const mailTool = cloudEventTools(binding, identity, this.#paths, folder).find(
 				(tool) => tool.name === "send_mail",
@@ -3596,12 +3615,13 @@ export class CloudNativeCompanyRuntime implements NativeCloudExecutionDriver {
 				...(context.claude ? { claude: context.claude } : {}),
 				...(search ? { searchTool: cloudFolderSearchTool({ search, folder, runId: identity.runId }) } : {}),
 				...(mailTool ? { mailTool } : {}),
+				vision,
 				review: {
 					control: {
 						call: (method, argumentsValue, requestSignal) =>
 							this.#paths.call(method, argumentsValue, requestSignal),
 					},
-					vision,
+					vision: visionForReviewer(vision),
 					coworkers: new Map(context.coworkers.map((coworker) => [coworker.id, coworker.name])),
 					timeZone: wake.time.timeZone,
 				},

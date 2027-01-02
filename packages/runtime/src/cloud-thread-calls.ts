@@ -114,8 +114,11 @@ function parseLeaves(value: unknown): ThreadLeaves {
 	};
 }
 
+export type ThreadVision = { readonly text: string; readonly characters: number } | "none" | "unread";
+
 export type ThreadTurnRead = Omit<ThreadTurn, "memoryKey" | "agreements" | "letters"> & {
 	readonly agreements: readonly ThreadAgreement[] | null;
+	readonly vision?: ThreadVision;
 	readonly letters: readonly (Omit<ThreadLetter, "letterId" | "from" | "subject"> & {
 		readonly letterId: string | null;
 		readonly from: string | null;

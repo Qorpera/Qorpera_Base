@@ -4323,6 +4323,55 @@ describe("Gemini 4 Neon conversation runs", () => {
 	});
 
 	it.each([
+		["the saved vision, once its reading is on the run's list", "# Two Wheels\nWe repair bikes.\n", false],
+		["the beginning of a very long one", "We repair bikes. ".repeat(2_000), false],
+		["none when its reading cannot be put on the run's list", "# Two Wheels\nWe repair bikes.\n", true],
+		["the news that there is none", "", false],
+	])("gives a thread and its reviewer %s", async (_what, saved, isRefused) => {
+		let given: unknown;
+		let reviewed: unknown;
+		const calls: string[] = [];
+		const execute = vi.fn(async (...[, , context]: unknown[]): Promise<never> => {
+			calls.push("the thread");
+			const told = context as { vision: unknown; review: { vision: string | null } };
+			given = told.vision;
+			reviewed = told.review.vision;
+			throw new Error("CODING_CLAUDE_BUSY");
+		});
+		const f = await claudeFixture(async () => undefined, true, {}, "company-worker", { threads: { execute } });
+		if (saved) f.folderFiles.set("QorperaOS/vision/vision.md", saved);
+		const original = f.pathCall.getMockImplementation()!;
+		f.pathCall.mockImplementation(async (method, args, signal) => {
+			if (
+				method === "qorpera_folder_record_release" &&
+				(args.p_reads as { path: string }[]).some(({ path }) => path === "QorperaOS/vision/vision.md")
+			) {
+				calls.push("the list");
+				if (isRefused) throw new Error("A released read is no longer readable");
+			}
+			const answer = await original(method, args, signal);
+			if (method !== "qorpera_read_native_wake") return answer;
+			const wake = codingWake(answer as { payload: Record<string, unknown> }, "claude-code");
+			const thread = { threadId: "7a000000-0000-4000-8000-000000000002", number: 1, round: 2 };
+			return { ...wake, parentRunId: null, payload: { ...wake.payload, parentRunId: null, thread } };
+		});
+		await expect(f.runtime.execute(f.request, f.identityRoot, new AbortController().signal)).rejects.toThrow();
+		expect(calls.at(-1)).toBe("the thread");
+		if (!saved || isRefused) {
+			expect(given).toBe(saved ? "unread" : "none");
+			expect(reviewed).toBeNull();
+			return;
+		}
+		const whole = saved.trim();
+		const { text, characters } = given as { text: string; characters: number };
+		expect(calls[0]).toBe("the list");
+		expect(whole.startsWith(text)).toBe(true);
+		expect(characters).toBe(whole.length);
+		expect(reviewed).toBe(text === whole ? whole : `${text}\n(The text goes on. This is its beginning.)`);
+		expect(text === whole).toBe(whole.length < 16_384);
+	});
+
+	it.each([
 		["hands the round of a thread to the threads and to nobody else, and records its plan's limit", true],
 		["refuses the round of a thread where no threads are carried", false],
 	])("%s", async (_what, carried) => {

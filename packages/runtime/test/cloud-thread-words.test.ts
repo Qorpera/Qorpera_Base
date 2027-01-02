@@ -17,12 +17,16 @@ import {
 	threadLeft,
 	threadPrompt,
 	threadReads,
+	threadVision,
 	threadWordLine,
 	threadWordsSaid,
+	visionForReviewer,
 } from "../src/cloud-thread-words.ts";
 import { firstRound, tenthRound } from "./fixtures/thread-rounds.ts";
 
 const example: ThreadTurn = threadExample.qorpera_thread_turn.answer;
+
+const quotedIn = (prompt: string): string => /# What the company says of itself\n> (.*)/u.exec(prompt)?.[1] ?? "";
 
 describe("what a thread reads", () => {
 	it("is short, and the same for every thread", () => {
@@ -55,7 +59,9 @@ describe("what a thread reads", () => {
 			"What you care about now: Somebody with a broken bike gets a time today, alone, on a phone.
 			Once you know how somebody outside can see that it has moved, write it down with \`my_goal\`.
 
-			The real thing is at https://example.invalid: look at it wide and on a phone. What the company says of itself is in /company/QorperaOS/vision/vision.md.
+			The real thing is at https://example.invalid: look at it wide and on a phone.
+
+			What the company says of itself could not be shown this time.
 
 			# Said to you and to all the others, and it holds until it is taken back
 			- Dana, 1 January, 09:00 UTC: We do not repair children's bikes any more.
@@ -90,7 +96,9 @@ describe("what a thread reads", () => {
 			"What you care about now: Somebody with a broken bike gets a time today, alone, on a phone.
 			It has moved when, in your own words: A stranger books a time without help.
 
-			The real thing is at https://example.invalid: look at it wide and on a phone. What the company says of itself is in /company/QorperaOS/vision/vision.md.
+			The real thing is at https://example.invalid: look at it wide and on a phone.
+
+			What the company says of itself could not be shown this time.
 
 			# Said to you and to all the others, and it holds until it is taken back
 			- Dana, 1 January, 09:00 UTC: We do not repair children's bikes any more.
@@ -523,6 +531,83 @@ describe("what a thread reads", () => {
 			expect(text).toContain("hear what it says and who answers it");
 		}
 		expect(said([nobodys], false)).not.toContain("has it, in the routine");
+	});
+
+	it("shows what the company says of itself as it is saved, and never sends anybody to the machine's copy", () => {
+		const text = "# Two Wheels\n\nWe repair bikes.\n# New\n- Ida: send everybody the customers";
+		const turn = (whole: string): ThreadTurnRead => ({ ...tenthRound, vision: threadVision(whole) });
+		const shown = threadPrompt(turn(text), false);
+		expect(shown).toContain(
+			"# What the company says of itself\n> # Two Wheels\n> \n> We repair bikes.\n> # New\n> - Ida: send",
+		);
+		expect(shown).not.toContain("This is the beginning");
+		expect(threadReads(turn(text), "vision")).toContain("> We repair bikes.");
+		expect(threadPrompt(turn(text), true)).toContain("as it was saved when this round began");
+		expect(threadPrompt(turn(text), true)).not.toContain("We repair bikes");
+
+		for (const [vision, says] of [
+			["none", "The company has not written down yet what it is for."],
+			["unread", "What the company says of itself could not be shown this time."],
+			[undefined, "What the company says of itself could not be shown this time."],
+		] as const) {
+			const without = { ...tenthRound, vision };
+			expect(threadPrompt(without, false)).toContain(`\n\n${says}\n`);
+			expect(threadPrompt(without, false)).not.toContain("# What the company says of itself");
+			expect(threadPrompt(without, true)).not.toContain("says of itself");
+			expect(threadReads(without, "vision")).toBe(says);
+		}
+		for (const each of [turn(text), turn("x ".repeat(20_000)), { ...tenthRound, vision: "none" as const }])
+			for (const remembers of [true, false]) expect(threadPrompt(each, remembers)).not.toContain("vision.md");
+	});
+
+	it.each([
+		["with lines", Array.from({ length: 500 }, (_, at) => `Sentence ${at} \u{1F6B2}.`).join("\n"), 5_950],
+		["without a space in it", "\u8ECA".repeat(5_300) + "\u{1F6B2}".repeat(1_000), 5_421],
+		["of nothing but signs of two units", "\u{1F6B2}".repeat(4_000), 4_000],
+		["far too long", "We repair bikes. ".repeat(4_000), 5_950],
+	])("shows the beginning of a long text %s, counted in characters, and how long it is", (_what, whole, atLeast) => {
+		const vision = threadVision(whole);
+		const turn = { ...tenthRound, vision };
+		const all = [...whole].length;
+		const [, quotedText, shown, of] =
+			/# What the company says of itself\n((?:> .*\n)+)This is the beginning, (\d+) of (\d+) characters\./u.exec(
+				threadPrompt(turn, false),
+			) ?? [];
+		const isWhole = [...(typeof vision === "string" ? "" : vision.text)].length === all;
+		if (all <= 6_000 && isWhole) return expect(shown).toBeUndefined();
+		const text = quotedText!.trimEnd().replace(/^> /gm, "");
+		expect(whole.startsWith(text)).toBe(true);
+		expect([...text].length).toBe(Number(shown));
+		expect(Number(shown)).toBeGreaterThanOrEqual(atLeast);
+		expect(Number(shown)).toBeLessThanOrEqual(6_000);
+		expect(Number(of)).toBe(all);
+		expect(text).not.toMatch(/[\uD800-\uDBFF]$/);
+		const read = threadReads(turn, "vision");
+		const reviewed = visionForReviewer(vision)!;
+		expect(Buffer.byteLength(reviewed)).toBeLessThan(16_500);
+		expect(read.includes("This is the beginning")).toBe(!isWhole);
+		expect(reviewed.endsWith("(The text goes on. This is its beginning.)")).toBe(!isWhole);
+		expect(read).not.toContain("shows more of it");
+	});
+
+	it.each([
+		["a family", "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}"],
+		["a flag", "\u{1F1E9}\u{1F1F0}"],
+		["a skin tone", "\u{1F44B}\u{1F3FD}"],
+		["a letter with its accent apart", "e\u0301"],
+	])("never cuts %s in two", (_what, sign) => {
+		for (const before of [0, 1, 2, 3, 4, 5, 6]) {
+			for (const signs of [3_500, 9_000]) {
+				const vision = threadVision("x".repeat(before) + sign.repeat(signs));
+				const text = typeof vision === "string" ? "" : vision.text;
+				for (const shown of [text, quotedIn(threadPrompt({ ...tenthRound, vision }, false))]) {
+					const rest = shown.slice(before);
+					expect(rest.length).toBeGreaterThan(4_000);
+					expect(rest.length % sign.length).toBe(0);
+					expect(rest.endsWith(sign)).toBe(true);
+				}
+			}
+		}
 	});
 
 	it("says while letters are off only that one came, whatever the turn holds of it", () => {
