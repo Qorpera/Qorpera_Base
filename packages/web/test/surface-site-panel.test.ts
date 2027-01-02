@@ -1101,6 +1101,19 @@ describe("reviewing website proposals", () => {
 				done();
 			});
 
+			it("does not say that it is being built while the page as it is now is on its way", async () => {
+				const { store, client, press, text, settle, done } = await stacked(["src/b.ts"]);
+				await press(`layer:${SUMMIT}`);
+				const answer = deferred<SurfacePreviewCompositionState>();
+				vi.mocked(client.setPreviewSelection).mockReturnValueOnce(answer.promise);
+				await press(`layer:${SUMMIT}`);
+				expect([store.isPreviewSyncing(SURFACE), text(".surface-site-waits")]).toEqual([true, "2 wait"]);
+				expect(text(".surface-site-publish-idle")).toBe("It builds on another change. Switch on “New hero” too.");
+				answer.resolve(readyPreview([]));
+				await settle();
+				done();
+			});
+
 			it("says what the other one still needs where it has no switch", async () => {
 				const option = (id: string, seq: number) =>
 					change(id, seq, "staged", { sessionId: HERO, affectedPaths: ["src/b.ts"], optionGroupKey: "tone" });
@@ -1116,7 +1129,7 @@ describe("reviewing website proposals", () => {
 				}
 			});
 
-			it("says so where one tries a version too, and while the page is being asked for, never that it failed", async () => {
+			it("says so where one tries a version too, and never that it failed", async () => {
 				const option = (id: string, seq: number) =>
 					change(id, seq, "staged", {
 						sessionId: SUMMIT,
@@ -1150,7 +1163,6 @@ describe("reviewing website proposals", () => {
 				vi.mocked(client.setPreviewSelection).mockReturnValueOnce(answer.promise);
 				await press("try:night");
 				expect(store.isPreviewSyncing(SURFACE)).toBe(true);
-				expect(text(".surface-site-waits")).not.toContain("Being built");
 				answer.resolve(readyPreview([]));
 				await settle();
 				const line = "It builds on another change. Switch on “New hero” too.";
