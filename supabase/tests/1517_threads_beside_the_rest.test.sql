@@ -186,7 +186,7 @@ begin
 		set local session_replication_role = origin;
 	end loop;
 	for v_n in 2 .. 11 loop
-		perform pg_temp.bt_times('a yes', format('select pg_temp.cis_member(%L, %L)', pg_temp.cis_dana(), format('select public.qorpera_approve_session_all(%L)', (pg_temp.tr_hand_in('shop', v_n)).session_id)));
+		perform pg_temp.bt_times('a yes', format('select pg_temp.cis_member(%L, %L)', pg_temp.cis_dana(), format('select public.qorpera_answer_shown_work(%L, %L, true)', (pg_temp.tr_hand_in('shop', v_n)).session_id, (select jsonb_object_agg(change.id, change.head_sha) from public.qorpera_surface_changes as change where change.session_id = (pg_temp.tr_hand_in('shop', v_n)).session_id and change.status in ('staged', 'merging', 'conflicted')))));
 		v_job := pg_temp.tr_job('merges');
 		perform pg_temp.bt_times('a landing', format('select public.qorpera_surface_complete_merge(p_job_id => %L, p_status => ''landed'', p_main_before => %L, p_main_after => %L, p_conflict_paths => null, p_lease_token => %L)', v_job ->> 'jobId',
 			md5('main' || v_n - 1) || '00000000', md5('main' || v_n) || '00000000', v_job ->> 'leaseToken'));

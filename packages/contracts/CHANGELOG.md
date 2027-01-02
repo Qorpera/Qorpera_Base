@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+- A yes to a thread's work is a yes to what was shown (`threads.ts`, migration `20261001549500`): only `qorpera_answer_shown_work` and `qorpera_review_surface_session` say yes to it, and `THREAD_CALLS_KEPT` names the first instead of `qorpera_approve_session_all`.
+- A version of a hand-in that does not start is over (`threads.ts`, migration `20261001549500`): it always goes back, `does_not_start` in `THREAD_REFUSALS` refuses the same commit, and a member's word sets a thread to work again that stands for three such versions.
 - `cannotOpen` on `ThreadHandIn` (`threads.ts`) and `cannot_open` as an `approvalBlock` of `SurfaceSession` (`surfaces.ts`, migration `20261001539000`): why nobody can open a hand-in that waits. While it stands nobody can say yes, whichever way, and what does not start comes back to its thread once for each version.
 - The linked database a thread's preview does not read because nobody has named it for agents (migration `20261001536000`): `startedWithoutDatabase` on a preview's frame (`surfaces.ts`) and `previewWithoutDatabase` on `ThreadHandIn` (`threads.ts`).
 - What the preview of a thread's hand-in goes without, what the live app gets and what a stranger could not try (`threads.ts`, migration `20261001534000`): `previewWithout` and `liveGets` on `ThreadHandIn`, and `untried` as a kind of entry and a word that waits. `startedWithout` on a preview's frame (`surfaces.ts`) names the secrets it started without, whoever's work it shows.

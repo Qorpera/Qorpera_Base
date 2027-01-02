@@ -162,7 +162,7 @@ begin
 	perform pg_temp.tr_committed();
 end $$;
 create function pg_temp.tr_yes(p_hand_in public.qorpera_thread_hand_ins) returns void language sql as $$
-	select pg_temp.tr_dana(format('select public.qorpera_approve_session_all(%L)', p_hand_in.session_id))::text::void
+	select pg_temp.tr_dana(format('select public.qorpera_answer_shown_work(%L, %L, true)', p_hand_in.session_id, (select jsonb_object_agg(change.id, change.head_sha) from public.qorpera_surface_changes as change where change.session_id = p_hand_in.session_id and change.status in ('staged', 'merging', 'conflicted'))))::text::void
 $$;
 create function pg_temp.tr_quiet() returns boolean language sql as $$
 	select not exists (select 1 from public.qorpera_surface_sessions where state in ('queued', 'reconciling') and tries_session_id is null)
