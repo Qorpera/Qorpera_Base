@@ -166,11 +166,22 @@ export class ThreadPage {
 		el.focus({ preventScroll: true });
 	}
 
-	#drawHead({ title, figure, state, started, manage }: OpenThread): void {
+	#drawHead({ title, figure, state, started, manage, pause }: OpenThread): void {
 		const open = this.#settingsOpen;
 		this.#draw(
 			this.#head,
-			[title, figure, state, Boolean(state?.go), started, Boolean(manage), open, this.#navigation?.open()],
+			[
+				title,
+				figure,
+				state,
+				Boolean(state?.go),
+				pause?.label,
+				pause?.busy,
+				started,
+				Boolean(manage),
+				open,
+				this.#navigation?.open(),
+			],
 			() => [
 				h(
 					"button",
@@ -207,6 +218,7 @@ export class ThreadPage {
 								: null,
 						)
 					: null,
+				pause ? h("span", { class: "thread-page-pause" }, surePress(pause, { small: true })) : null,
 				started ? h("span", { class: "thread-page-started" }, started) : null,
 				manage
 					? h(

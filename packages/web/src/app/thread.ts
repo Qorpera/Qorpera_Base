@@ -147,6 +147,7 @@ export interface OpenThread {
 		readonly doing?: string;
 		readonly go?: () => void;
 	};
+	readonly pause?: PressThing;
 	readonly started?: string;
 	readonly goal?: string;
 	readonly asksGoal?: boolean;
