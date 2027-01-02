@@ -33,6 +33,7 @@ const NON_PATH_NATIVE_HOST_CALLS: ReadonlyArray<readonly [string, "standard" | "
 	["qorpera_prepare_company_path_approval", "standard"],
 	["qorpera_prepare_company_path_mutation", "standard"],
 	["qorpera_read_coding_turn_context", "standard"],
+	["qorpera_coding_own_instructions", "standard"],
 	["qorpera_read_company_path", "standard"],
 	["qorpera_read_company_path_v2", "standard"],
 	["qorpera_read_native_office_capture", "standard"],

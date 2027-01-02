@@ -13,6 +13,7 @@ import { CloudRuntimeDiagnosticError } from "./cloud-runtime-observability.ts";
 const CODING_READS: ReadonlySet<string> = new Set([
 	"qorpera_authorize_coding_turn",
 	"qorpera_read_coding_turn_context",
+	"qorpera_coding_own_instructions",
 ]);
 
 /** The identity host's control for coding turns: a fixed origin, the closed set

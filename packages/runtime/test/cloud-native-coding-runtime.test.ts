@@ -111,6 +111,7 @@ function fixture() {
 		omittedEarlierTurns: 0,
 		commands: { running: [], stopped: [], omitted: 0 } as Record<string, unknown>,
 	};
+	const ownInstructions = { rule: "no_page", asked: [] as unknown[] };
 	const call = vi.fn<CloudCodingNativeControl["call"]>(async (method, args) => {
 		if (method === "qorpera_authorize_coding_turn") return { ...authority, coding };
 		if (method === "qorpera_read_coding_turn_context")
@@ -120,6 +121,10 @@ function fixture() {
 				sequence: coding.sequence,
 				...turnContext,
 			};
+		if (method === "qorpera_coding_own_instructions") {
+			ownInstructions.asked.push(args.p_seen);
+			return { schema: "qorpera.own-instructions/v1", rule: ownInstructions.rule };
+		}
 		if (method === "qorpera_submit_coding_turn") {
 			const input = args.p_submission as Record<string, unknown>;
 			coding.submission = {
@@ -211,6 +216,7 @@ function fixture() {
 		binding,
 		authority,
 		coding,
+		ownInstructions,
 		turnContext,
 		call,
 		control,
@@ -1638,6 +1644,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			[authorize, 250],
 			[read, 250],
 			[read, 20_250],
+			["qorpera_coding_own_instructions", 20_250],
 		]);
 		expect(runCloudNativeRunToolSession).toHaveBeenCalledTimes(1);
 	});
@@ -1743,6 +1750,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			[authorize, 0],
 			[authorize, 20_250],
 			[read, 20_250],
+			["qorpera_coding_own_instructions", 20_250],
 		]);
 		expect(runCloudNativeRunToolSession).toHaveBeenCalledTimes(1);
 	});
@@ -1805,6 +1813,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			authorize,
 			read,
 			read,
+			"qorpera_coding_own_instructions",
 			authorize,
 			authorize,
 			authorize,
@@ -1870,6 +1879,7 @@ describe("a coding turn's first reads through a slow database (R2, 31 Oct 2026)"
 			[authorize, 20_000],
 			[read, 20_000],
 			[read, 40_000],
+			["qorpera_coding_own_instructions", 40_000],
 			[authorize, 40_000],
 			[authorize, 60_000],
 		]);
@@ -5568,6 +5578,7 @@ describe("the repository's own instructions", () => {
 			git(root, "add", "-A");
 			git(root, "commit", "-q", "-m", "First");
 			f.coding.baseSha = git(root, "rev-parse", "HEAD");
+			f.ownInstructions.rule = "follows";
 			writeFileSync(join(root, "AGENTS.md"), "Planted on the machine.\n");
 			const keys: string[] = [];
 			f.control.beginToolOperation.mockImplementation(async (b, input) => {
@@ -5621,7 +5632,9 @@ describe("the repository's own instructions", () => {
 
 	it("stand at the end of the prompt, as they are in the commit the work began from", async () => {
 		const { prompt, keys } = await played();
-		expect(prompt).toContain("# This repository's own instructions\nThey stand in the commit this work began from");
+		expect(prompt).toContain(
+			"# This repository's own instructions\nThey are shown as they stand in the commit this work began from",
+		);
 		expect(prompt).toContain(
 			"## AGENTS.md\n> Use tabs. @rules.md\n\n## rules.md, named in AGENTS.md\n> Short lines.",
 		);
@@ -5657,6 +5670,75 @@ describe("the repository's own instructions", () => {
 		});
 		expect(prompt).toContain("Whether it has any could not be read this time.");
 		expect(prompt).not.toContain("Use tabs.");
+	});
+
+	it("are looked for once in a session, and again only after a look that failed or from another commit", async () => {
+		const f = fixture();
+		f.ownInstructions.rule = "follows";
+		const turn = async (): Promise<string> => {
+			let prompt = "";
+			vi.mocked(runCloudNativeRunToolSession).mockImplementationOnce(async (options) => {
+				prompt = options.prompt ?? "";
+				throw new Error("stop after composing");
+			});
+			await expect(f.runtime.execute(f.request, "/private", f.context.signal, f.turn)).rejects.toThrow("stop after");
+			return prompt;
+		};
+		const found = (text: string) => ({
+			commit: f.coding.baseSha,
+			files: [{ path: "AGENTS.md", text, namedIn: null }],
+			unread: [],
+			omitted: 0,
+			furtherIn: 0,
+		});
+		vi.mocked(readAppInstructions).mockClear();
+		vi.mocked(readAppInstructions).mockRejectedValueOnce(new Error("The machine does not answer"));
+		vi.mocked(readAppInstructions).mockResolvedValueOnce(found("Use tabs."));
+		expect(await turn()).toContain("could not be read this time");
+		expect(await turn()).toContain("> Use tabs.");
+		expect(await turn()).toContain("> Use tabs.");
+		expect(readAppInstructions).toHaveBeenCalledTimes(2);
+		f.coding.baseSha = "b".repeat(40);
+		vi.mocked(readAppInstructions).mockResolvedValueOnce(found("Use spaces."));
+		expect(await turn()).toContain("> Use spaces.");
+		expect(readAppInstructions).toHaveBeenCalledTimes(3);
+	});
+
+	it("are written down with the commit they stand in, once they were read", async () => {
+		const { f } = await played();
+		expect(f.ownInstructions.asked).toEqual([null, { baseSha: f.coding.baseSha, files: ["AGENTS.md", "rules.md"] }]);
+	});
+
+	it.each(["no_page", "nobody_said_yes", "switched_off", "a rule of a later database"])(
+		"stay out, and are not even looked for, when the database says %s",
+		async (rule) => {
+			const { prompt, f, keys } = await played((made) => {
+				made.ownInstructions.rule = rule;
+			});
+			expect(prompt).not.toContain("own instructions");
+			expect(keys).toEqual([]);
+			expect(f.ownInstructions.asked).toEqual([null]);
+		},
+	);
+
+	it("stay out where the database does not know the question, and when a member says no meanwhile", async () => {
+		const unknown = await played((f) => {
+			const answers = f.call.getMockImplementation()!;
+			f.call.mockImplementation(async (method, args, signal) => {
+				if (method === "qorpera_coding_own_instructions") throw new Error("Could not find the function");
+				return await answers(method, args, signal);
+			});
+		});
+		expect(unknown.prompt).not.toContain("own instructions");
+		const meanwhile = await played((f) => {
+			const start = vi.mocked(f.gateway.start).getMockImplementation()!;
+			vi.mocked(f.gateway.start).mockImplementation(async (...given) => {
+				f.ownInstructions.rule = "switched_off";
+				return await start(...given);
+			});
+		});
+		expect(meanwhile.keys.length).toBeGreaterThan(0);
+		expect(meanwhile.prompt).not.toContain("own instructions");
 	});
 
 	it("are not looked for before there is a commit", async () => {
