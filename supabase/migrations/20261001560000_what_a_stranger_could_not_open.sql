@@ -44,7 +44,8 @@ begin
 		('public.qorpera_stranger_ended()'::regprocedure, E'\telsif v_answer = ''failed'' and v_tries < 2 then\n',
 			E'\telsif public.qorpera_stranger_shut_out(new) is not null then\n\t\tperform public.qorpera_to_prove_shut_out(v_session, new, v_saw);\n\telsif v_answer = ''failed'' and v_tries < 2 then\n'),
 		('public.qorpera_native_surface_read_session_turn(uuid,uuid,uuid)'::regprocedure, '(''liveAddresses'', public.qorpera_live_addresses(v_session.profile_id))',
-			'(''liveAddresses'', public.qorpera_live_addresses(v_session.profile_id), ''liveMayStayUntried'', true)')
+			'(''liveAddresses'', public.qorpera_live_addresses(v_session.profile_id), ''liveMayStayUntried'', '
+				|| 'not exists (select 1 from public.qorpera_surface_sessions as tried where tried.id = v_session.tries_session_id and tried.origin_kind = ''thread''))')
 	) as known(func, old, new) loop
 		v_text := pg_catalog.pg_get_functiondef(v_patch.func);
 		if (char_length(v_text) - char_length(replace(v_text, v_patch.old, ''))) / char_length(v_patch.old) <> 1 then
