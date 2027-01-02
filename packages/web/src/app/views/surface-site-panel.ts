@@ -25,7 +25,7 @@ import {
 } from "../../cloud/site-hosting.ts";
 import { conversationTimestampLabel } from "../../ui/conversation-timestamps.ts";
 import { h, icon } from "../../ui/dom.ts";
-import { phrase, t } from "../../ui/preferences.ts";
+import { phrase, presentationLocale, t } from "../../ui/preferences.ts";
 import { clashLine, leftOutLine } from "../surface-clashes.ts";
 import { claudeCannotStart } from "../surface-claude.ts";
 import { isExternallyHostedWebsite } from "../surface-kinds.ts";
@@ -619,7 +619,7 @@ export class SurfaceSitePanel {
 		return JSON.stringify([
 			surface,
 			state.mode,
-			state.layersOff,
+			state.layersOn,
 			state.layerTrial,
 			state.drawer?.sessionId,
 			this.#host.previewReady(surface.id),
@@ -910,12 +910,32 @@ export class SurfaceSitePanel {
 			"div",
 			{ class: "surface-site-layers" },
 			this.#picker.notice(),
+			this.#waitsLine(surface),
 			this.#includedChanges(surface, busy),
 			rows.length + proposalRows.length > 0
 				? h("div", { class: "surface-site-layer-list" }, ...rows, ...proposalRows)
 				: store.hasPendingWebsiteChanges(surface)
 					? null
 					: h("p", { class: "surface-site-empty" }, t("Ask for a change to preview it here.")),
+		);
+	}
+
+	#waitsLine(surface: SurfaceSummary): HTMLElement | null {
+		const store = this.#host.store;
+		const ready = store.layers(surface.id).filter((layer) => layer.ready);
+		if (!ready.length) return null;
+		const building = store.isShownBeingBuilt(surface.id);
+		const says = !ready.some(({ on }) => on)
+			? t("Switch a change on to see it.")
+			: building
+				? t("Being built, it takes a few minutes. Until then you see the page as it is now.")
+				: "";
+		return h(
+			"p",
+			{ class: "surface-site-waits", role: "status" },
+			h("strong", null, ready.length === 1 ? t("1 waits") : t("{count} wait", { count: ready.length })),
+			says ? " " : "",
+			says,
 		);
 	}
 
@@ -1103,15 +1123,17 @@ export class SurfaceSitePanel {
 					{ class: "surface-site-note", role: "status" },
 					block === "mission"
 						? t("Related changes are reviewed together in the Co-Founder chat.")
-						: t("These changes must pass checks before approval."),
+						: this.#heldBack(surface),
 				),
 			);
 		const on = store.layers(surface.id).filter((layer) => layer.on).length;
 		const target = surface.publishTarget ?? "qorpera_edge";
 		const word = wordOf(target);
 		const pending = store.hasPendingWebsiteChanges(surface);
+		const shown = this.#shownTogether(surface);
 		const previewReady = this.#host.previewReady(surface.id);
 		const issue = (on > 0 || pending) && !previewReady ? store.layerPreviewIssue(surface.id) : undefined;
+		const buildsOn = issue ? store.buildsOnLine(surface.id) : "";
 		const review =
 			pending && !this.#armed
 				? h(
@@ -1132,6 +1154,13 @@ export class SurfaceSitePanel {
 						this.#reviewOpen ? t("Close review") : t("Review included changes"),
 					)
 				: null;
+		if (buildsOn)
+			return h(
+				"div",
+				{ class: "surface-site-publish-idle" },
+				review,
+				h("span", { class: "surface-site-note", role: "status" }, buildsOn),
+			);
 		if (issue === "failed") {
 			const primary = store.workspace(surface.id)?.previewState.primary;
 			const leftOut = leftOutLine(primary?.kept?.leftOut);
@@ -1171,8 +1200,12 @@ export class SurfaceSitePanel {
 						? t("Confirm push")
 						: t("Push to {branch}", { branch: surface.defaultBranch ?? "main" })
 					: armed
-						? t("Confirm publish")
-						: t("Publish");
+						? shown.count > 1
+							? t("Confirm: publish {count} changes", { count: shown.count })
+							: t("Confirm publish")
+						: shown.count > 1
+							? t("Publish {count} changes", { count: shown.count })
+							: t("Publish");
 		const entry = this.#loaded?.entry;
 		if (
 			word === "edge" &&
@@ -1222,6 +1255,7 @@ export class SurfaceSitePanel {
 			"div",
 			{ class: "surface-site-publish-idle" },
 			review,
+			shown.says ? h("span", { class: "surface-site-together", role: "status" }, shown.says) : null,
 			surface.autoPublish && on > 0
 				? h("span", { class: "surface-site-note" }, t("Publishing turns off auto-publish on approval."))
 				: null,
@@ -1252,6 +1286,43 @@ export class SurfaceSitePanel {
 				note,
 			),
 		);
+	}
+
+	#shownTogether(surface: SurfaceSummary): { readonly count: number; readonly says: string } {
+		const store = this.#host.store;
+		const landed = unpublishedChanges(store.state, surface.id).map(({ change }) => change.title);
+		const unnamed = Math.max(0, surface.unpublishedChangeCount - landed.length);
+		const going = store.layerSelection(surface.id);
+		const titles = [
+			...going.map(({ id, changes }) => {
+				const session = store.session(id);
+				const title = session?.title || session?.prompt || "";
+				return changes.length > 1 ? `${title} (${changes.length})` : title;
+			}),
+			...landed,
+		];
+		const count = going.reduce((sum, { changes }) => sum + changes.length, landed.length + unnamed);
+		const stands = this.#host.previewReady(surface.id) || store.layerPreviewIssue(surface.id) === "changed";
+		if (count < 2 || store.state.mode === "live" || !stands) return { count, says: "" };
+		const named = unnamed ? [...titles, t("{count} more", { count: unnamed })] : titles;
+		return {
+			count,
+			says: t("Shows {count} changes together: {titles}", {
+				count,
+				titles: new Intl.ListFormat(presentationLocale(), { type: "conjunction" }).format(named),
+			}),
+		};
+	}
+
+	#heldBack(surface: SurfaceSummary): string {
+		const on = this.#host.store.layers(surface.id).filter((layer) => layer.on);
+		const blocked = on.filter(({ session }) => session.approvalBlock === "verification");
+		if (on.length < 2 || blocked.length === on.length) return t("These changes must pass checks before approval.");
+		return t("{titles} must pass checks first, and holds back what is switched on beside it.", {
+			titles: new Intl.ListFormat(presentationLocale(), { type: "conjunction" }).format(
+				blocked.map(({ session }) => `“${session.title || session.prompt}”`),
+			),
+		});
 	}
 
 	#armedNote(surface: SurfaceSummary, word: PublishWord): string {

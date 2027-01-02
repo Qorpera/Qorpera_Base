@@ -1492,4 +1492,22 @@ export const SURFACES: Record<string, string> = {
 	"Switched off. It runs on your API key if you turn it on":
 		"Slået fra. Den kører på din API-nøgle, hvis du slår den til",
 	"Turn on {title}? It runs on your Claude API key.": "Vil du slå {title} til? Den kører på din Claude API-nøgle.",
+	"Publish {count} changes": "Udgiv {count} ændringer",
+	"Shows {count} changes together: {titles}": "Viser {count} ændringer sammen: {titles}",
+	"{count} more": "{count} mere",
+	"Confirm: publish {count} changes": "Bekræft: udgiv {count} ændringer",
+	"Switch a change on to see it.": "Slå en ændring til for at se den.",
+	"Being built, it takes a few minutes. Until then you see the page as it is now.":
+		"Bygges, det tager et par minutter. Indtil da ser du siden, som den er nu.",
+	"1 waits": "1 venter",
+	"{count} wait": "{count} venter",
+	"{titles} must pass checks first, and holds back what is switched on beside it.":
+		"{titles} skal først igennem sine tjek og holder det tilbage, der er slået til ved siden af.",
+	"It builds on another change.": "Den bygger på en anden ændring.",
+	"Switch on {titles} too.": "Slå også {titles} til.",
+	"Pick a version of {titles} first.": "Vælg først en udgave af {titles}.",
+	"It can be seen once {titles} is finished.": "Den kan ses, når {titles} er færdig.",
+	"{titles} has to be fixed first.": "{titles} skal rettes først.",
+	"Answer what {titles} asks first.": "Svar først på det, {titles} spørger om.",
+	"It cannot be seen yet, because of {titles}.": "Den kan ikke ses endnu på grund af {titles}.",
 };
