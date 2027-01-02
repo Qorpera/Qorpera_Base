@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { letterWhyWords } from "../src/app/letter-words.ts";
 import { LettersPage } from "../src/app/views/letters-page.ts";
 import type { Letter, LetterRetry, Letters, LetterWhy } from "../src/cloud/letters.ts";
-import { parseLetters } from "../src/cloud/letters.ts";
+import { LETTERS_SCHEMA, parseLetters } from "../src/cloud/letters.ts";
 import { linkHref } from "../src/ui/dom.ts";
 import { id } from "./fixtures.ts";
 
@@ -14,6 +14,7 @@ const why = (kind: LetterWhy["kind"], more: Partial<LetterWhy> = {}): LetterWhy 
 	by: null,
 	at: null,
 	says: null,
+	who: null,
 	...more,
 });
 const letter = (more: Partial<Letter> = {}): Letter => ({
@@ -95,6 +96,9 @@ async function opened(first: Letters) {
 	};
 }
 
+const said = (given: LetterWhy, more: Partial<Letter> = {}) =>
+	letterWhyWords(letter({ why: given, ...more }), (name) => name === "Ida", NOW);
+
 describe("the letters", () => {
 	beforeEach(() => {
 		vi.useFakeTimers({ now: NOW });
@@ -109,7 +113,9 @@ describe("the letters", () => {
 	it("puts what waits on top, with what it answers, and counts only what went out", async () => {
 		await opened(letters([waits(), letter(), letter({ letterId: id(902), state: "sending" })]));
 		expect(all(".letters-waiting .letter")).toHaveLength(1);
-		expect(text(".letters-waiting .letter-why")).toBe("It asks, because nobody here has written with Ole before.");
+		expect(text(".letters-waiting .letter-why")).toBe(
+			"It asks, because nobody here has written with Ole before. Once it has gone out, nobody is asked again just because they are new here.",
+		);
 		expect(text(".letters-waiting .letter-received")).toContain("Can you fetch it?");
 		expect(all(".letters-body > section h2").map((item) => item.textContent)).toEqual([
 			"Needs you",
@@ -118,8 +124,6 @@ describe("the letters", () => {
 	});
 
 	it("says why each one went out, and does not make up what nobody knows", () => {
-		const said = (given: LetterWhy, more: Partial<Letter> = {}) =>
-			letterWhyWords(letter({ why: given, ...more }), (name) => name === "Ida", NOW);
 		expect(said(why("yes", { by: "Ida", at: back(5) }))).toMatch(/^You said yes .+\.$/);
 		expect(said(why("yes", { by: "Anna", at: back(5) }))).toMatch(/^Anna said yes .+\.$/);
 		const answersTo = { at: back(90), from: "Kim", subject: null, text: null, cut: false };
@@ -131,6 +135,44 @@ describe("the letters", () => {
 		expect(said(why("unknown"))).toBe("Who said yes to it, we do not know.");
 		const { why: _why, ...older } = letter();
 		expect(parseLetters({ schema: "qorpera.letters/v1", letters: [older], more: false }).letters[0]!.why).toBeNull();
+	});
+
+	it("says why a first letter and a first answer ask, whom that is about, and what a yes opens", () => {
+		const opens = "Once it has gone out, nobody is asked again just because they are new here.";
+		const asks = { state: "waits", to: ["kim@example.com", "bo@example.com"] } as const;
+		expect(said(why("first_letter", { who: "bo@example.com" }), asks)).toBe(
+			`It asks, because nobody here has written with bo@example.com before. ${opens}`,
+		);
+		expect(said(why("first_answer", { who: "bo@example.com" }), asks)).toBe(
+			`It asks, because nobody here has written to bo@example.com before. ${opens}`,
+		);
+		expect(said(why("first_answer", { who: "kim@example.com, bo@example.com" }), asks)).toContain(
+			"written to kim@example.com and bo@example.com before.",
+		);
+		expect(said(why("first_letter"), asks)).toContain("written with kim@example.com before.");
+		expect(said(why("first_answer", { who: "bo@example.com" }), { ...asks, state: "failed" })).toBe(
+			"It asked, because nobody here had written to bo@example.com before.",
+		);
+		expect(said(why("first_answer", { who: "bo@example.com" }), { ...asks, state: "sent" })).toBe(
+			"It asked, because nobody here had written to bo@example.com before. It has gone out, so nobody is asked again just because they are new here.",
+		);
+	});
+
+	it("reads whom a letter asks about, and takes a letter of before that does not say", () => {
+		const read = (said: object) =>
+			parseLetters({
+				schema: LETTERS_SCHEMA,
+				letters: [
+					{
+						...letter({ state: "waits" }),
+						answers: [],
+						why: { kind: "first_answer", by: null, at: null, says: null, ...said },
+					},
+				],
+				more: false,
+			}).letters[0]?.why;
+		expect(read({ who: "bo@example.com" })).toMatchObject({ kind: "first_answer", who: "bo@example.com" });
+		expect(read({})).toMatchObject({ kind: "first_answer", who: null });
 	});
 
 	it("shows one state at a time after a yes, and lets the company count again", async () => {

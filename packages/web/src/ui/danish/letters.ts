@@ -164,4 +164,12 @@ export const LETTERS: Readonly<Record<string, string>> = {
 	"{name} said yes.": "{name} sagde ja.",
 	"If it has arrived, {name} does not get it twice.": "Er det nået frem, får {name} det ikke to gange.",
 	"If it has arrived, nobody gets it twice.": "Er det nået frem, får ingen det to gange.",
+	"It asks, because nobody here has written to {name} before.":
+		"Den spørger, fordi ingen her har skrevet til {name} før.",
+	"It asked, because nobody here had written to {name} before.":
+		"Den spurgte, fordi ingen her havde skrevet til {name} før.",
+	"Once it has gone out, nobody is asked again just because they are new here.":
+		"Når det er sendt, bliver I ikke spurgt igen, bare fordi de er nye her.",
+	"It has gone out, so nobody is asked again just because they are new here.":
+		"Det er sendt, så I bliver ikke spurgt igen, bare fordi de er nye her.",
 };

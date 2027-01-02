@@ -18,6 +18,7 @@ const WHY = [
 	"every_letter",
 	"asks_rule",
 	"first_letter",
+	"first_answer",
 	"doubt",
 ] as const;
 
@@ -26,6 +27,7 @@ export interface LetterWhy {
 	readonly by: string | null;
 	readonly at: string | null;
 	readonly says: string | null;
+	readonly who: string | null;
 }
 
 export interface LetterReceived {
@@ -115,6 +117,7 @@ export function parseLetters(value: unknown): Letters {
 						by: text(why.by, "letter"),
 						at: time(why.at, "letter"),
 						says: text(why.says, "letter"),
+						who: text(why.who, "letter"),
 					};
 				}),
 				answersTo: maybe(letter.answersTo ?? null, (item) => {
