@@ -1298,6 +1298,17 @@ describe("what needs a person", () => {
 			]);
 		});
 
+		it("says no where a colleague said no meanwhile", async () => {
+			const { controller, refresh } = await began(SITE, NEXT);
+			named(controller);
+			await press("No");
+			const answered = { yes: false, byUserId: id(900), at: back(0) };
+			await refresh(
+				page({ handIns: [{ ...SITE, state: "dropped", mayDecide: false, answered, changedAt: back(0) }] }),
+			);
+			expect(newer()).toBe("Anna answered meanwhile: no, 10:00 AM.See it");
+		});
+
 		it("says that it no longer waits when the work is gone, and keeps no form open", async () => {
 			const { refresh } = await began(SITE, NEXT);
 			await press("No");
@@ -3132,6 +3143,69 @@ describe("the list", () => {
 			);
 			await press("Put it on pause", ".thread-page-pause");
 			expect(document.querySelector<HTMLElement>(".thread-page-problem")!.hidden).toBe(false);
+		});
+	});
+
+	describe("what the database says of a press", () => {
+		const LETTER = { letterId: id(950), to: ["ole@example.com"], subject: "Your brakes", word: null } as const;
+
+		it("goes by the sign of a letter and not by its sentence, whoever the line is from", async () => {
+			const member = { kind: "member", name: "Anna", number: null } as const;
+			await opened(
+				page({
+					entries: [
+						entry(1, {
+							from: member,
+							says: "A sentence for the agent.",
+							letter: { ...LETTER, kind: "no", word: "Too long." },
+						}),
+						entry(2, { from: PLATFORM, says: "Another sentence.", letter: { ...LETTER, kind: "lapsed" } }),
+						entry(3, {
+							from: member,
+							says: 'Yes to your letter to kim@example.com, "Hello". It is on its way.',
+							letter: null,
+						}),
+					],
+					handIns: [],
+				}),
+			);
+			expect(all(".thread-event > span").map((item) => item.textContent)).toEqual([
+				"Anna said no to the letter to ole@example.com: “Your brakes”Too long.",
+				"The yes to the letter to ole@example.com was never used and no longer holds: “Your brakes”",
+				"Anna said yes to the letter to kim@example.com",
+			]);
+		});
+
+		it("says who took a piece back beside who said yes, also where nobody knows the minute", async () => {
+			const answered = { yes: true, byUserId: userA.id, at: null, takenBack: { byUserId: userA.id, at: null } };
+			const raw = JSON.parse(
+				JSON.stringify(page({ handIns: [{ ...SITE, state: "undone", mayDecide: false, answered }] })),
+			);
+			await opened(parseThreadPage(raw));
+			expect(text(".thread-thing")).toContain("You said yes. You took it back.");
+		});
+
+		it("reads who else has written, and keeps the line where one of them can not be read", () => {
+			const other = {
+				by: "Kim",
+				byUserId: null,
+				to: "ole@example.com",
+				at: back(5),
+				subject: "Hello",
+				state: "maybe_sent",
+			};
+			const read = (others: unknown) =>
+				parseThreadPage({
+					...JSON.parse(JSON.stringify(page({ entries: [entry(1, { from: PLATFORM, says: "While…" })] }))),
+					entries: [
+						{
+							...JSON.parse(JSON.stringify(entry(1, { from: PLATFORM, says: "While…" }))),
+							letter: { ...LETTER, kind: "others", others },
+						},
+					],
+				}).entries;
+			expect(read([other])[0]?.letter?.others).toEqual([other]);
+			expect(read([{ ...other, state: "unheard of" }])).toHaveLength(1);
 		});
 	});
 

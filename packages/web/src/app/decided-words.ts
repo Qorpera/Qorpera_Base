@@ -1,4 +1,4 @@
-import type { Decided } from "../cloud/decided.ts";
+import type { Decided, TakenBack } from "../cloud/decided.ts";
 import { t } from "../ui/preferences.ts";
 import { type CompanyNames, clockWords } from "./company-words.ts";
 
@@ -29,4 +29,24 @@ export function decidedWords(decided: Decided | null, names: CompanyNames, now: 
 	return you
 		? t("You said no {time}.", { time })
 		: t("{name} said no {time}.", { name: names.member(byUserId), time });
+}
+
+export function tookBackWords({ byUserId, at }: TakenBack, names: CompanyNames, now: number, title?: string): string {
+	const when = at ? ` ${clockWords(at, now)}` : "";
+	if (title) {
+		if (!byUserId) return t("“{title}” was taken back{when}. By whom, we do not know.", { title, when });
+		return byUserId === names.me
+			? t("You took “{title}” back{when}.", { title, when })
+			: t("{name} took “{title}” back{when}.", { name: names.member(byUserId), title, when });
+	}
+	if (!byUserId) return t("It was taken back{when}. By whom, we do not know.", { when });
+	return byUserId === names.me
+		? t("You took it back{when}.", { when })
+		: t("{name} took it back{when}.", { name: names.member(byUserId), when });
+}
+
+export function decidedAndTakenBack(decided: Decided | null, names: CompanyNames, now: number): string {
+	return [decidedWords(decided, names, now), decided?.takenBack ? tookBackWords(decided.takenBack, names, now) : ""]
+		.filter(Boolean)
+		.join(" ");
 }

@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+- `ThreadHandInAnswered` has `takenBack`, and its `at` can be null.
+- `ThreadSummary.nameFrom`: who gave an agent its name.
 - `SurfaceSummary.yesPutsLive`: a yes alone can put a change of this page live.
 - `GoesLive` and `parseGoesLive`: everything that changes a page outside as soon as it is put live. One entry that can not be read refuses the whole list.
 - `liveGets`, `previewWithout`, `previewWithoutDatabase` and `untried` on `ThreadHandIn` and the entry kind `untried` (`threads.ts`), `startedWithout` and `startedWithoutDatabase` on a preview's frame (`surfaces.ts`): which keys a page gets, and what could not be tried or is missing in a preview. All optional.

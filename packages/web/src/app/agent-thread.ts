@@ -18,7 +18,7 @@ import type { CompanyController } from "./company.ts";
 import { agreementsOf } from "./company-agreements.ts";
 import { companySessionsOf } from "./company-sessions.ts";
 import { clockWords } from "./company-words.ts";
-import { decidedWords } from "./decided-words.ts";
+import { decidedAndTakenBack } from "./decided-words.ts";
 import { isOwnName } from "./own-name.ts";
 import { sessionHash, surfaceHash, thingHash, threadItem } from "./router.ts";
 import { surfacesOf } from "./surfaces-store.ts";
@@ -202,6 +202,7 @@ export class AgentThread implements ThreadSource {
 			this.#room,
 			(surfaceId) => this.#facts(this.#surface(surfaceId)),
 			(handIn) => (this.#answered.has(handIn.handInId) ? undefined : this.#result(handIn)),
+			() => companyNames(company).me,
 		);
 		this.talk = this.#talk.el;
 		this.#talk.landAt = threadItem(location.hash, threadId);
@@ -825,7 +826,7 @@ export class AgentThread implements ThreadSource {
 
 	#leftWords(handIn: ThreadHandIn | undefined): string {
 		const answered = handIn?.answered;
-		if (!answered) return t("It no longer waits.");
+		if (!answered?.at) return t("It no longer waits.");
 		const time = clockWords(answered.at, Date.now());
 		const { me, member } = companyNames(this.#company);
 		if (!answered.byUserId)
@@ -833,7 +834,9 @@ export class AgentThread implements ThreadSource {
 				? t("Somebody has answered meanwhile: yes, {time}.", { time })
 				: t("Somebody has answered meanwhile: no, {time}.", { time });
 		const name = answered.byUserId === me ? t("You") : member(answered.byUserId);
-		return t("{name} answered meanwhile: yes, {time}.", { name, time });
+		return answered.yes
+			? t("{name} answered meanwhile: yes, {time}.", { name, time })
+			: t("{name} answered meanwhile: no, {time}.", { name, time });
 	}
 
 	#answeredWords(handIn: ThreadHandIn): string {
@@ -1008,8 +1011,8 @@ export class AgentThread implements ThreadSource {
 		];
 	}
 
-	#whoSaid({ yes, byUserId, at }: NonNullable<ThreadHandIn["answered"]>): string {
-		return decidedWords({ how: yes ? "yes" : "no", byUserId, at }, companyNames(this.#company), Date.now());
+	#whoSaid({ yes, ...said }: NonNullable<ThreadHandIn["answered"]>): string {
+		return decidedAndTakenBack({ how: yes ? "yes" : "no", ...said }, companyNames(this.#company), Date.now());
 	}
 
 	#things(made: readonly ThreadHandIn[]): MadeThing[] {

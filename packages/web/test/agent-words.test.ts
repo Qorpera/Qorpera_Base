@@ -1,11 +1,87 @@
 // @vitest-environment jsdom
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { ThreadLetterSign } from "@qorpera/contracts";
 import { afterEach, describe, expect, it } from "vitest";
-import { goalSays, memberDid, platformSays, roundSays } from "../src/app/agent-words.ts";
+import { goalSays, letterSays, memberDid, platformSays, roundSays } from "../src/app/agent-words.ts";
+import { calledAs } from "../src/app/thread-words.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
 
 const LETTER = 'your letter to ole@example.com, "Your \\"brakes\\""';
+
+const NOW = Date.parse("2027-01-04T12:00:00Z");
+const ME = "10000000-0000-4000-8000-000000000001";
+const sign = (kind: ThreadLetterSign["kind"], more: Partial<ThreadLetterSign> = {}): ThreadLetterSign => ({
+	kind,
+	letterId: "10000000-0000-4000-8000-000000000009",
+	to: ["ole@example.com"],
+	subject: "Your brakes",
+	word: null,
+	...more,
+});
+
+describe("the sign of a letter on a line", () => {
+	it.each([
+		["yes", "Mette said yes to the letter to ole@example.com: “Your brakes”"],
+		["no", "Mette said no to the letter to ole@example.com: “Your brakes”"],
+		["corrected", "Mette changed the letter to ole@example.com and sent it: “Your brakes”"],
+		["again", "Mette sends the letter to ole@example.com once more: “Your brakes”"],
+		["left", "Mette left the letter to ole@example.com as it is: “Your brakes”"],
+		["unsure", "Nobody knows whether the letter to ole@example.com arrived: “Your brakes”"],
+		["failed", "The letter to ole@example.com did not go out: “Your brakes”"],
+		["lapsed", "The yes to the letter to ole@example.com was never used and no longer holds: “Your brakes”"],
+		["fell", "The letter to ole@example.com was not sent and no longer waits: “Your brakes”"],
+	] as const)("says %s in words of its own", (kind, says) => {
+		expect(letterSays(sign(kind), "Mette", ME, NOW)).toEqual({ says });
+	});
+
+	it("gives the word with a no, every receiver, and no empty quotes", () => {
+		expect(letterSays(sign("no", { word: "Too long." }), "Mette", ME, NOW).saw).toBe("Too long.");
+		expect(
+			letterSays(sign("yes", { to: ["a@example.com", "b@example.com"], subject: null }), "Mette", ME, NOW).says,
+		).toBe("Mette said yes to the letter to a@example.com and b@example.com");
+	});
+
+	it("says who else has written meanwhile, and never calls a letter sent that may not be", () => {
+		const other = {
+			by: "Kim",
+			byUserId: null,
+			to: "ole@example.com",
+			at: "2027-01-04T11:00:00Z",
+			subject: "Hello",
+			state: "sent",
+		} as const;
+		const says = (...others: NonNullable<ThreadLetterSign["others"]>) =>
+			letterSays(sign("others", { others }), "Qorpera", ME, NOW).says;
+		expect(says(other)).toMatch(
+			/^The letter to ole@example\.com still waits for a yes\. Kim wrote to ole@example\.com .+: “Hello”\.$/,
+		);
+		expect(says({ ...other, byUserId: ME })).toMatch(/ You wrote to ole@example\.com /);
+		expect(says({ ...other, state: "maybe_sent" })).toMatch(/ Kim may have written to ole@example\.com /);
+		expect(says({ ...other, state: "on_its_way" })).toMatch(
+			/ Kim has a letter to ole@example\.com on its way: “Hello”\.$/,
+		);
+		expect(says()).toBe(
+			"The letter to ole@example.com still waits for a yes. Somebody else here has written to them meanwhile.",
+		);
+	});
+});
+
+describe("what an agent is called in a sentence", () => {
+	it.each([
+		["a name somebody gave it", { name: "Found", nameFrom: "member" }, "Found"],
+		["a name of its own", { name: "Found in town", nameFrom: "agent" }, "Found in town"],
+		["an older answer that does not say", { name: "Found" }, "Found"],
+		["the first words of its goal", { name: "People find us.", nameFrom: "goal" }, "“People find us…”"],
+		[
+			"a long goal, cut between words",
+			{ name: "People in town find us when their bike breaks, and call", nameFrom: "goal" },
+			"“People in town find us when their bike…”",
+		],
+	] as const)("%s", (_what, thread, called) => {
+		expect(calledAs(thread)).toBe(called);
+	});
+});
 
 describe("what the platform writes to an agent, for a person", () => {
 	afterEach(() => setLanguagePreference("en"));

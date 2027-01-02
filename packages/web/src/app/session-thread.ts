@@ -6,7 +6,7 @@ import { type AnswerRefused, answerRefused } from "./answer-refused.ts";
 import { Answering } from "./answering.ts";
 import type { CompanyController } from "./company.ts";
 import { clockWords } from "./company-words.ts";
-import { decidedWords } from "./decided-words.ts";
+import { decidedAndTakenBack } from "./decided-words.ts";
 import { thingHash } from "./router.ts";
 import { madeState, sentenceWords, sessionState, startedWords } from "./session-words.ts";
 import {
@@ -450,7 +450,7 @@ export class SessionThread implements ThreadSource {
 		const names = companyNames(this.#company);
 		const before = made.yes && made.yesBy ? { how: "yes" as const, byUserId: made.yesBy, at: null } : null;
 		const decided = made.decided ?? before;
-		const who = decided ? decidedWords(decided, names, Date.now()) : "";
+		const who = decided ? decidedAndTakenBack(decided, names, Date.now()) : "";
 		const said = [note, who].filter(Boolean).join(" ");
 		return { ...(act ? { act } : {}), ...(said ? { note: said } : {}) };
 	}

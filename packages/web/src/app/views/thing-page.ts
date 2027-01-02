@@ -6,7 +6,7 @@ import { t } from "../../ui/preferences.ts";
 import type { CompanyController } from "../company.ts";
 import { companySessionsOf } from "../company-sessions.ts";
 import { ago, clockWords, stateWords, whenWords } from "../company-words.ts";
-import { decidedWords } from "../decided-words.ts";
+import { decidedWords, tookBackWords } from "../decided-words.ts";
 import { sessionHash, surfaceHash, threadHash } from "../router.ts";
 import { formatTrackTitle, isOpenChange, isRunningSession, type SurfacesStore, showsAlone } from "../surfaces-store.ts";
 import { nowTone, threadLine } from "../thread-words.ts";
@@ -214,14 +214,7 @@ export class ThingPage {
 							? h(
 									"span",
 									null,
-									gone.byUserId
-										? t("{name} took it back {time}.", {
-												name: names.member(gone.byUserId),
-												time: gone.at ? clockWords(gone.at, now) : "",
-											})
-										: gone.at
-											? t("Taken back {time}.", { time: clockWords(gone.at, now) })
-											: t("No longer live."),
+									gone.byUserId || gone.at ? tookBackWords(gone, names, now) : t("No longer live."),
 								)
 							: null,
 					),

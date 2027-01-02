@@ -1,5 +1,5 @@
 import type { Cloud } from "./client.ts";
-import { type Decided, parseDecided } from "./decided.ts";
+import { type Decided, parseDecided, parseTakenBack, type TakenBack } from "./decided.ts";
 import { array, boundedInteger, CloudShapeError, cloudRecord, cloudUuid, timestamp } from "./parse.ts";
 
 export const COMPANY_SESSIONS_SCHEMA = "qorpera.company-sessions/v1";
@@ -134,6 +134,7 @@ export interface CompanyThing {
 	readonly at: string | null;
 	readonly publishedAt: string | null;
 	readonly decided: Decided | null | undefined;
+	readonly gone?: TakenBack & { readonly title: string };
 	readonly waiting: number;
 	readonly tried: boolean;
 	readonly lastTitle: string | null;
@@ -336,6 +337,7 @@ function parseThing(value: unknown): CompanyThing[] {
 	const state = known(thing.state, MADE_STATES);
 	if (!kind || !state) return [];
 	const site = maybe(thing.site, (item) => cloudRecord(item, "company thing site"));
+	const gone = parseTakenBack(thing.gone);
 	return [
 		{
 			kind,
@@ -347,6 +349,9 @@ function parseThing(value: unknown): CompanyThing[] {
 			at: time(thing.at, "company thing time"),
 			publishedAt: time(thing.publishedAt ?? null, "company thing time"),
 			decided: thing.decided === undefined ? undefined : parseDecided(thing.decided),
+			...(gone
+				? { gone: { title: words(cloudRecord(thing.gone, "company thing").title, "company thing"), ...gone } }
+				: {}),
 			waiting: boundedInteger(thing.waiting, "company thing", 0, MANY),
 			tried: yes(thing.tried, "company thing"),
 			lastTitle: text(thing.lastTitle, "company thing"),

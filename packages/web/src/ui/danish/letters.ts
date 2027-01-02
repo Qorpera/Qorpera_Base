@@ -104,8 +104,6 @@ export const LETTERS: Readonly<Record<string, string>> = {
 	"A letter to {name}": "Brev til {name}",
 	"Last published {time}": "Sidst udgivet {time}",
 	"What has gone live, and who decided": "Det er gået live, og hvem der bestemte det",
-	"{name} took it back {time}.": "{name} tog det tilbage {time}.",
-	"Taken back {time}.": "Taget tilbage {time}.",
 	"No longer live.": "Ikke live længere.",
 	"Went live {time}": "Gik live {time}",
 	"It has been taken back.": "Det er taget tilbage.",
