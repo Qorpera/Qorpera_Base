@@ -158,7 +158,7 @@ export interface MadeLetters {
 	readonly more: boolean;
 	readonly problem?: string;
 	answerAt(sessionId: string): string;
-	answer(letter: Letter, yes: boolean): Promise<string | undefined>;
+	answer(letter: Letter, yes: boolean, words?: string): Promise<string | undefined>;
 	correct(letter: Letter, sendId: string, subject: string, text: string): Promise<string | undefined>;
 	mine(name: string): boolean;
 }

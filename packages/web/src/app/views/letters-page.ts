@@ -10,7 +10,7 @@ import type { ThreadPageNavigation } from "./thread-page.ts";
 export interface LettersPageHost {
 	read(signal: AbortSignal): Promise<Letters>;
 	answerAt(sessionId: string): string;
-	answer(letter: Letter, yes: boolean): Promise<string | undefined>;
+	answer(letter: Letter, yes: boolean, words?: string): Promise<string | undefined>;
 	correct(letter: Letter, sendId: string, subject: string, text: string): Promise<string | undefined>;
 	retry(letter: Letter, sendId: string, retry: LetterRetry): Promise<string | undefined>;
 	askFirst(on: boolean): Promise<LettersAskedFirst>;
@@ -138,7 +138,7 @@ export class LettersPage {
 			by: true,
 			answerAt: this.#host.answerAt,
 			mine: this.#host.mine,
-			answer: (letter, yes) => this.#after(this.#host.answer(letter, yes)),
+			answer: (letter, yes, words) => this.#after(this.#host.answer(letter, yes, words)),
 			retry: (letter, sendId, retry) => this.#after(this.#host.retry(letter, sendId, retry)),
 			correct: (letter, sendId, subject, text) => this.#after(this.#host.correct(letter, sendId, subject, text)),
 		};
@@ -167,10 +167,8 @@ export class LettersPage {
 
 	async #after(act: Promise<string | undefined>): Promise<string | undefined> {
 		const problem = await act;
-		if (!problem) {
-			this.#host.changed();
-			setTimeout(() => void this.#read.refresh(), 3_000);
-		}
+		if (!problem) this.#host.changed();
+		setTimeout(() => void this.#read.refresh(), 3_000);
 		return problem;
 	}
 

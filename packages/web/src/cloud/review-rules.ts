@@ -1,4 +1,5 @@
 import type { Cloud } from "./client.ts";
+import { type LetterOther, parseLetterOthers } from "./letters.ts";
 import { array, boundedInteger, CloudShapeError, cloudRecord, cloudUuid, timestamp } from "./parse.ts";
 import type { JsonValue } from "./types.ts";
 
@@ -193,8 +194,20 @@ export interface ActionReviewReceipt {
 	woke: boolean;
 }
 
-export function parseActionReviewReceipt(value: unknown): ActionReviewReceipt {
+export interface ActionReviewHeld {
+	readonly reviewId: string;
+	readonly answer: null;
+	readonly others: readonly LetterOther[];
+}
+
+export function parseActionReviewReceipt(value: unknown): ActionReviewReceipt | ActionReviewHeld {
 	const receipt = object(value, "Approval receipt");
+	if (receipt.answer === null)
+		return {
+			reviewId: text(receipt.reviewId, "Approval id"),
+			answer: null,
+			others: parseLetterOthers(receipt.others ?? []),
+		};
 	const answer = text(receipt.answer, "Approval answer");
 	if (!["allow_once", "always_allow", "deny"].includes(answer)) throw new Error("Approval receipt is invalid.");
 	return {

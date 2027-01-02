@@ -1,17 +1,28 @@
 import { type Cloud, CloudRpcError, connectionLost, describeError } from "../cloud/client.ts";
-import { answerFailedLetter, type Letter, type LetterRetry, sendLetterCorrected } from "../cloud/letters.ts";
+import {
+	answerFailedLetter,
+	type Letter,
+	type LetterRetry,
+	sawLettersOfOthers,
+	sendLetterCorrected,
+} from "../cloud/letters.ts";
 import { t } from "../ui/preferences.ts";
 import { type CompanyController, needsModelAccount } from "./company.ts";
 import { CompanyMail } from "./company-mail.ts";
 
 export async function answerLetter(
+	cloud: Cloud,
 	company: CompanyController,
-	{ letterId, answerIn }: Letter,
+	{ letterId, answerIn, others }: Letter,
 	yes: boolean,
+	words?: string,
 ): Promise<string | undefined> {
 	const mail = CompanyMail.of(company);
 	if (!mail || !answerIn) return t("It can not be answered here just now. Open its card instead.");
-	const answer = await mail.answer(undefined, answerIn, letterId, yes ? "allow_once" : "deny");
+	const [newest] = others;
+	// WHY: whoever says yes has these in front of them, and if this note is lost the yes is only asked for once more.
+	if (yes && newest) await sawLettersOfOthers(cloud, letterId, newest.at).catch(() => undefined);
+	const answer = await mail.answer(undefined, answerIn, letterId, yes ? "allow_once" : "deny", words);
 	return answer?.answered ? undefined : (answer?.error ?? t("The answer did not go through. Try again shortly."));
 }
 

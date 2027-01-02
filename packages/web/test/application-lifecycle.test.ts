@@ -538,6 +538,52 @@ describe("account and route ownership", () => {
 		expect(main.textContent).not.toContain("Trying again");
 	});
 
+	it("keeps the letters page, and what somebody is writing there, while the company changes", async () => {
+		Element.prototype.scrollIntoView ??= () => undefined;
+		const f = mounted(`#/c/${profileA.profileId}/letters/${id(901)}`);
+		const letter = {
+			letterId: id(901),
+			state: "waits",
+			at: "2027-01-04T08:00:00Z",
+			to: ["ole@example.invalid"],
+			cc: [],
+			subject: "Brakes",
+			text: "Hello Ole.",
+			cut: false,
+			by: "Booking",
+			threadId: id(1),
+			answers: [],
+			answerIn: id(50),
+			mayCorrect: true,
+		};
+		const rpc = vi.mocked(f.cloud.rpc).getMockImplementation()!;
+		vi.mocked(f.cloud.rpc).mockImplementation(async (name, args, signal) =>
+			name === "qorpera_read_letters"
+				? { schema: "qorpera.letters/v1", letters: [letter], more: false }
+				: rpc(name, args, signal),
+		);
+		f.auth(userA);
+		for (let at = 0; at < 6; at++) await draw();
+		const page = f.root.querySelector(".letters-page")!;
+		const press = (label: string) =>
+			[...page.querySelectorAll("button")].find((item) => item.textContent === label)!.click();
+		press("Change it first");
+		const words = page.querySelector<HTMLTextAreaElement>(".letter-correct textarea")!;
+		words.value = "Hello Ole, and sorry.";
+		vi.mocked(f.api.getTeam).mockResolvedValue({ ...team, members: [...team.members] });
+		f.hints.get("qorpera_profile_access_state")!();
+		await vi.advanceTimersByTimeAsync(65_000);
+		expect(f.root.querySelector(".letters-page")).toBe(page);
+		expect(words.isConnected).toBe(true);
+		const reads = () => vi.mocked(f.cloud.rpc).mock.calls.filter(([name]) => name === "qorpera_read_letters").length;
+		history.replaceState(null, "", `/#/c/${profileA.profileId}`);
+		window.dispatchEvent(new HashChangeEvent("hashchange"));
+		await draw();
+		const last = reads();
+		await vi.advanceTimersByTimeAsync(95_000);
+		expect([f.root.querySelector(".letters-page"), reads()]).toEqual([null, last]);
+	});
+
 	it("waits for membership before the company's page, which opens no conversation by itself", async () => {
 		const home = `#/c/${profileA.profileId}`;
 		const f = mounted(home);

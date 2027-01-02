@@ -120,6 +120,7 @@ import { GitHubAutosyncWatch } from "./github-autosync.ts";
 import type { CompanyApp, CompanyAppIcon } from "./interface-apps.ts";
 import type { InterfaceFolderState } from "./interface-folder.ts";
 import type { InterfacePagesState } from "./interface-pages.ts";
+import { heldWords, notSentWords } from "./letter-refused.ts";
 import { MemberChats } from "./member-chats.ts";
 import { type ActivitySource, type ActivityWatch, watchActivity } from "./online-mark.ts";
 import { parsePresenceValue, presenceValue, sessionPlace } from "./presence-place.ts";
@@ -208,6 +209,10 @@ export function needsModelAccount(error: unknown): boolean {
 
 class CardRefusal extends Error {}
 
+class LetterHeld extends CardRefusal {}
+
+const HELD_MS = 1_000;
+
 const refusal = () => (paysWithClaudeKey() ? claudeKeyRefusal() : claudeRefusal());
 
 const cardLoginNeeded = () =>
@@ -257,6 +262,9 @@ function claudeRefusedAnswer(error: unknown): unknown {
 function answerRefusal(error: unknown): string {
 	if (claudeRefused(error)) return describeError(error);
 	const message = error instanceof Error ? error.message : "";
+	if (error instanceof LetterHeld) return message;
+	const notSent = notSentWords(message);
+	if (notSent) return notSent;
 	if (needsModelAccount(error)) return t("Select an active model account, then try again.");
 	if (/paused/i.test(message)) return t("Agents are paused for a moment while Qorpera updates. Try again shortly.");
 	if (/Only a member of this thread can wake its agent/.test(message))
@@ -3558,13 +3566,17 @@ export class CompanyController {
 			{ outcome: answer === "deny" ? "declined" : "approved", answer: { answer } },
 			async () => {
 				const selected = cardPayer(this.conversation(sessionId).get());
-				return this.#payCard(sessionId, selected && payerChoice(selected), (payer) =>
+				const receipt = await this.#payCard(sessionId, selected && payerChoice(selected), (payer) =>
 					this.#api.answerActionReview(reviewId, crypto.randomUUID(), answer, ruleText, payer),
 				).catch((error: unknown) => {
 					if (error instanceof CloudRpcError && error.missing)
 						throw new Error(t("Approvals are not available here yet. Reply in a message instead."));
 					throw error;
 				});
+				if (receipt.answer !== null) return receipt;
+				// WHY: the next yes sends it, and it must not be the second tap of the same double tap.
+				await new Promise((done) => setTimeout(done, HELD_MS));
+				throw new LetterHeld(heldWords(receipt.others, Date.now()));
 			},
 			{ reloadOnError: true },
 		);

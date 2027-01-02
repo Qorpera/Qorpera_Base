@@ -1,10 +1,13 @@
+import type { AgentAtWork } from "../../cloud/agents-use.ts";
 import type { WebClaudeLogin, WebClaudeLogins } from "../../cloud/native-subscription.ts";
 import { button, h, icon } from "../../ui/dom.ts";
 import { t } from "../../ui/preferences.ts";
-import { whenWords } from "../company-words.ts";
+import { length, whenWords } from "../company-words.ts";
 
 export interface PlansHost {
 	read(signal: AbortSignal): Promise<WebClaudeLogins>;
+	atWork(signal: AbortSignal): Promise<readonly AgentAtWork[]>;
+	agentHref(threadId: string): string;
 	manage(): void;
 }
 
@@ -43,6 +46,7 @@ export class PlansDialog {
 	readonly #host: PlansHost;
 	readonly #list = h("ul", { class: "plans-list" });
 	readonly #says = h("p", { role: "status" });
+	readonly #work = h("section", { class: "plans-work", hidden: true });
 	readonly #abort = new AbortController();
 
 	constructor(host: PlansHost) {
@@ -62,6 +66,7 @@ export class PlansDialog {
 			),
 			this.#says,
 			this.#list,
+			this.#work,
 			h(
 				"footer",
 				null,
@@ -81,6 +86,7 @@ export class PlansDialog {
 		document.body.append(this.el);
 		this.el.showModal();
 		this.#says.textContent = t("Reading how much is used.");
+		void this.#readWork();
 		try {
 			const { logins } = await this.#host.read(this.#abort.signal);
 			const plans = logins.filter((login) => login.kind !== "api_key");
@@ -91,6 +97,33 @@ export class PlansDialog {
 			if (!this.#abort.signal.aborted)
 				this.#says.textContent = t("The plans could not be read just now. Try again shortly.");
 		}
+	}
+
+	async #readWork(): Promise<void> {
+		let agents: readonly AgentAtWork[];
+		try {
+			agents = await this.#host.atWork(this.#abort.signal);
+		} catch {
+			return;
+		}
+		if (this.#abort.signal.aborted || !agents.length) return;
+		this.#work.replaceChildren(
+			h("h3", null, t("Most at work in the last 7 days")),
+			h(
+				"ul",
+				null,
+				agents.map((agent) =>
+					h(
+						"li",
+						null,
+						h("a", { href: this.#host.agentHref(agent.threadId), onclick: () => this.close() }, agent.name),
+						h("span", null, [length(agent.seconds), agent.ended ? t("ended") : ""].filter(Boolean).join(" · ")),
+					),
+				),
+			),
+			h("p", null, t("How much of a plan each one used is not known. Longer at work is usually more.")),
+		);
+		this.#work.hidden = false;
 	}
 
 	close(): void {

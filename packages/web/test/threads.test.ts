@@ -2327,6 +2327,7 @@ describe("what needs a person", () => {
 			maybeSent: false,
 			retry: null,
 			sentBy: null,
+			others: [],
 			cut: false,
 			bcc: [],
 		};
@@ -2342,6 +2343,7 @@ describe("what needs a person", () => {
 			maybeSent: false,
 			retry: null,
 			sentBy: null,
+			others: [],
 			cut: false,
 			subject: "",
 		};
@@ -2359,7 +2361,7 @@ describe("what needs a person", () => {
 		expect(rows).toEqual([
 			[
 				"To kim@example.invalidYour flat tyreSent 09:00 AM · answered",
-				"Copy to shop@example.invalidHello Kim\n\nWe come on Wednesday.Kim answered 09:30 AMFine.",
+				"Copy to shop@example.invalidHello Kim\n\nWe come on Wednesday.“Kim” answered 09:30 AMFine.",
 			],
 			[
 				"To kim@example.invalidNo subjectNot sent. It waits for a yes",
@@ -2420,6 +2422,7 @@ describe("what needs a person", () => {
 			maybeSent: false,
 			retry: null,
 			sentBy: null,
+			others: [],
 		};
 		await opened(page({ handIns: [] }), { letters: [waits] });
 		expect(all(".letter-body button")).toEqual([]);
@@ -2477,6 +2480,7 @@ describe("what needs a person", () => {
 			maybeSent: false,
 			retry: null,
 			sentBy: null,
+			others: [],
 			cut: false,
 			bcc: [],
 		};

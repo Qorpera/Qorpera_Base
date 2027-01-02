@@ -98,6 +98,7 @@ import type { MessageQuote } from "./quotes.ts";
 import type { RealtimePhase } from "./realtime.ts";
 import {
 	type ActionReviewAnswer,
+	type ActionReviewHeld,
 	type ActionReviewReceipt,
 	listWaitingApprovals,
 	parseActionReviewReceipt,
@@ -972,7 +973,7 @@ export class CloudApi {
 		answer: ActionReviewAnswer,
 		ruleText: string | undefined,
 		payer?: PayerChoice,
-	): Promise<ActionReviewReceipt> {
+	): Promise<ActionReviewReceipt | ActionReviewHeld> {
 		return this.cloud
 			.rpc("qorpera_answer_action_review", {
 				p_review_id: requiredUuid(reviewId, "Approval id"),

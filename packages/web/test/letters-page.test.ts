@@ -2,10 +2,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { letterWhyWords } from "../src/app/letter-words.ts";
 import { LettersPage } from "../src/app/views/letters-page.ts";
-import type { Letter, LetterRetry, Letters, LetterWhy } from "../src/cloud/letters.ts";
+import type { Letter, LetterOther, LetterRetry, Letters, LetterWhy } from "../src/cloud/letters.ts";
 import { parseLetters } from "../src/cloud/letters.ts";
 import { linkHref } from "../src/ui/dom.ts";
-import { id } from "./fixtures.ts";
+import { deferred, id } from "./fixtures.ts";
 
 const NOW = Date.parse("2027-01-04T12:00:00Z");
 const back = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
@@ -36,6 +36,7 @@ const letter = (more: Partial<Letter> = {}): Letter => ({
 	maybeSent: false,
 	retry: null,
 	sentBy: null,
+	others: [],
 	...more,
 });
 const waits = (more: Partial<Letter> = {}): Letter =>
@@ -46,7 +47,14 @@ const waits = (more: Partial<Letter> = {}): Letter =>
 		answerIn: id(50),
 		mayCorrect: true,
 		why: why("first_letter"),
-		answersTo: { at: back(90), from: "Ole", subject: "Brakes", text: "Can you fetch it?", cut: false },
+		answersTo: {
+			at: back(90),
+			from: "Ole",
+			address: "ole@example.invalid",
+			subject: "Brakes",
+			text: "Can you fetch it?",
+			cut: false,
+		},
 		...more,
 	});
 const letters = (list: readonly Letter[], more: Partial<Letters> = {}): Letters => ({
@@ -70,7 +78,7 @@ async function opened(first: Letters) {
 	const host = {
 		read: vi.fn(async () => now),
 		answerAt: (sessionId: string) => `#/card/${sessionId}`,
-		answer: vi.fn(async (_letter: Letter, _yes: boolean): Promise<string | undefined> => undefined),
+		answer: vi.fn(async (_letter: Letter, _yes: boolean, _words?: string): Promise<string | undefined> => undefined),
 		correct: vi.fn(
 			async (_letter: Letter, _id: string, _subject: string, _text: string): Promise<string | undefined> =>
 				undefined,
@@ -109,8 +117,10 @@ describe("the letters", () => {
 	it("puts what waits on top, with what it answers, and counts only what went out", async () => {
 		await opened(letters([waits(), letter(), letter({ letterId: id(902), state: "sending" })]));
 		expect(all(".letters-waiting .letter")).toHaveLength(1);
-		expect(text(".letters-waiting .letter-why")).toBe("It asks, because nobody here has written with Ole before.");
+		expect(text(".letters-waiting .letter-why")).toBe("It asks, because nobody here has written with “Ole” before.");
 		expect(text(".letters-waiting .letter-received")).toContain("Can you fetch it?");
+		expect(text(".letters-waiting .letter-received summary")).toMatch(/^It answers what “Ole” wrote /);
+		expect(text(".letters-waiting .letter-received .letter-cc")).toBe("From ole@example.invalid");
 		expect(all(".letters-body > section h2").map((item) => item.textContent)).toEqual([
 			"Needs you",
 			"1 went out in the last 30 days",
@@ -122,8 +132,8 @@ describe("the letters", () => {
 			letterWhyWords(letter({ why: given, ...more }), (name) => name === "Ida", NOW);
 		expect(said(why("yes", { by: "Ida", at: back(5) }))).toMatch(/^You said yes .+\.$/);
 		expect(said(why("yes", { by: "Anna", at: back(5) }))).toMatch(/^Anna said yes .+\.$/);
-		const answersTo = { at: back(90), from: "Kim", subject: null, text: null, cut: false };
-		expect(said(why("answers"), { answersTo })).toBe("Sent without asking you, because Kim wrote first.");
+		const answersTo = { at: back(90), from: "Kim", address: null, subject: null, text: null, cut: false };
+		expect(said(why("answers"), { answersTo })).toBe("Sent without asking you, because “Kim” wrote first.");
 		expect(said(why("rule", { says: "answers" }))).toBe(
 			"Sent without asking you, because one of your rules says: “answers”.",
 		);
@@ -248,6 +258,95 @@ describe("the letters", () => {
 		await opened(letters([letter({ state: "failed" })]));
 		expect(all(".letter-acts button")).toEqual([]);
 		expect(document.querySelector<HTMLElement>(".letters-waiting")!.hidden).toBe(true);
+	});
+
+	it("shows what somebody else has written to them since, beside what waits for a yes", async () => {
+		const others: LetterOther[] = [
+			{
+				by: "Prices",
+				at: back(20),
+				to: "ole@example.invalid",
+				subject: "Your brakes",
+				says: "We have them.",
+				state: "sent",
+			},
+		];
+		await opened(letters([waits({ others }), letter({ others })]));
+		expect(text(".letters-waiting .letter-why")).toBe("It asked, because nobody here had written with “Ole” before.");
+		const row = document.querySelector(".letters-waiting .letter-body")!;
+		expect(row.querySelector(".letter-others")!.nextElementSibling).toBe(row.querySelector(".letter-answers"));
+		expect(all(".letter-others")).toHaveLength(1);
+		expect(text(".letter-others")).toMatch(
+			/^Since this letter waits, somebody else here has written to them:Prices wrote to them .+: “Your brakes”We have them\.$/,
+		);
+	});
+
+	it("keeps what it said about a held yes while the letter is drawn anew, and never draws over an answer on its way", async () => {
+		const other = (at: number): LetterOther => ({
+			by: "Prices",
+			at: back(at),
+			to: "ole@example.invalid",
+			subject: "New prices",
+			says: "Hello.",
+			state: "sent",
+		});
+		const { host, to } = await opened(letters([waits()]));
+		const held = deferred<string | undefined>();
+		host.answer.mockReturnValueOnce(held.promise);
+		await press("Yes, send it");
+		await to(letters([waits({ others: [other(1)] })]));
+		expect([all(".letter-others"), text(".letter-answers [role=status]")]).toEqual([
+			[],
+			"Your answer is being sent.",
+		]);
+		expect(all(".letter-answers button").every((item) => (item as HTMLButtonElement).disabled)).toBe(true);
+		held.resolve("Not sent yet. Prices wrote to them.");
+		await vi.advanceTimersByTimeAsync(10);
+		expect(all(".letter-others")).toHaveLength(1);
+		expect(text(".letter-answers [role=status]")).toContain("Not sent yet. Prices wrote to them.");
+		expect(document.querySelector(".letter-answers [role=status]")!.nextElementSibling?.className).toBe(
+			"letter-acts",
+		);
+		expect(document.activeElement).toBe(document.querySelector(".letter-answers [role=status]"));
+		const yes = all(".letter-answers button")[0]!;
+		const key = (repeat: boolean) => {
+			const event = new KeyboardEvent("keydown", { key: "Enter", repeat, bubbles: true, cancelable: true });
+			yes.dispatchEvent(event);
+			return event.defaultPrevented;
+		};
+		expect([key(true), key(false)]).toEqual([true, false]);
+		expect(all(".letter-answers button").some((item) => (item as HTMLButtonElement).disabled)).toBe(false);
+		await press("Yes, send it");
+		expect(host.answer).toHaveBeenCalledTimes(2);
+		expect(text(".letter-answers")).toBe("You said yes. It is sent now.");
+	});
+
+	it("takes a word along with a no to an agent's letter, and none has to be written", async () => {
+		const { host } = await opened(letters([waits()]));
+		await press("No");
+		expect(host.answer).not.toHaveBeenCalled();
+		await press("Cancel");
+		expect(all(".letter-answers button").map((item) => item.textContent)).toEqual([
+			"Yes, send it",
+			"Change it first",
+			"No",
+		]);
+		await press("No");
+		const words = document.querySelector<HTMLTextAreaElement>(".letter-answers .thread-no-why")!;
+		expect(document.activeElement).toBe(words);
+		words.value = "  Ole does not want mail.  ";
+		expect(document.querySelector(".letter-body > .letter-text")).not.toBeNull();
+		expect(document.querySelector(".letter-correct")).toBeNull();
+		await press("Do not send it");
+		expect(host.answer.mock.calls.map(([, yes, said]) => [yes, said])).toEqual([[false, "Ole does not want mail."]]);
+		expect(text(".letter-answers")).toBe("You said no. It is not sent.");
+		const quiet = await opened(letters([waits({ letterId: id(902) })]));
+		await press("No");
+		await press("Do not send it");
+		expect(quiet.host.answer.mock.calls.map(([, yes, said]) => [yes, said])).toEqual([[false, undefined]]);
+		const person = await opened(letters([waits({ letterId: id(903), threadId: null })]));
+		await press("No");
+		expect(person.host.answer).toHaveBeenCalledOnce();
 	});
 
 	it("has no correcting where the letter may not be corrected", async () => {

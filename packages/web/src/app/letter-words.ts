@@ -1,11 +1,12 @@
 import type { Letter } from "../cloud/letters.ts";
 import { t } from "../ui/preferences.ts";
 import { clockWords } from "./company-words.ts";
+import { strangerName } from "./stranger.ts";
 
 export function letterWhyWords(letter: Letter, mine: (name: string) => boolean, now: number): string {
 	const { why, to, answersTo } = letter;
 	if (!why) return "";
-	const who = answersTo?.from || to[0] || "";
+	const who = strangerName(answersTo?.from || to[0]);
 	const time = why.at ? clockWords(why.at, now) : "";
 	const you = why.by !== null && mine(why.by);
 	const unasked = (because: string) => t("Sent without asking you, because {because}", { because });
@@ -39,7 +40,9 @@ export function letterWhyWords(letter: Letter, mine: (name: string) => boolean, 
 		case "asks_rule":
 			return t("It asks, because one of your rules says: “{rule}”.", { rule: why.says ?? "" });
 		case "first_letter":
-			return t("It asks, because nobody here has written with {name} before.", { name: who });
+			return letter.others.length
+				? t("It asked, because nobody here had written with {name} before.", { name: who })
+				: t("It asks, because nobody here has written with {name} before.", { name: who });
 		case "doubt":
 			return why.says
 				? t("It asks, because its check was in doubt: “{reason}”", { reason: why.says })
