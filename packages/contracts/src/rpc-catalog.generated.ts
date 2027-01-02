@@ -11,7 +11,7 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1057,
 	lastMigration: "20261001549000_a_letter_nobody_answered.sql",
-	migrationsSha256: "451f55c3fd7a0db6a8d434f0ec285a538d570893b206b6ab564e62f37b10fab8",
+	migrationsSha256: "bd3684efa45b753053ca6954fa0608984e869bbe3b0912574ee73aeff043782c",
 	rpcCount: 3767,
 } as const;
 
@@ -1786,7 +1786,6 @@ export const RPC_CATALOG = {
 	qorpera_letter_received: { overloads: [{ r: ["p_profile_id","p_delivery_id"], o: [] }], roles: [] },
 	qorpera_letter_review: { overloads: [{ r: ["p_mail"], o: [] }], roles: [] },
 	qorpera_letter_tells: { overloads: [{ r: ["p_review","p_user_id","p_says","p_wakes"], o: [] }], roles: [] },
-	qorpera_letter_through_a_list: { overloads: [{ r: ["p_letter"], o: [] }], roles: [] },
 	qorpera_letter_to_name: { overloads: [{ r: ["p_profile_id","p_to"], o: [] }], roles: [] },
 	qorpera_letter_why: { overloads: [{ r: ["p_mail"], o: [] }], roles: [] },
 	qorpera_letters_ask_first: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
@@ -1984,6 +1983,7 @@ export const RPC_CATALOG = {
 	qorpera_mail_thread_root: { overloads: [{ r: ["p_message"], o: [] }], roles: [] },
 	qorpera_mail_thread_snippet: { overloads: [{ r: ["p_thread"], o: [] }], roles: [] },
 	qorpera_mail_threads_backfill: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_mail_through_a_list: { overloads: [{ r: ["p_message"], o: [] }], roles: [] },
 	qorpera_mail_unchecked_recipients: { overloads: [{ r: ["p_profile_id","p_addresses"], o: [] }], roles: [] },
 	qorpera_mail_unsubscribe_subject: { overloads: [{ r: ["p_raw"], o: [] }], roles: [] },
 	qorpera_mailbox_address: { overloads: [{ r: ["p_mailbox_id","p_local_part","p_domain"], o: [] }], roles: [] },

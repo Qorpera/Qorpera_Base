@@ -16,14 +16,31 @@ returns boolean language sql stable security definer set search_path = '' as $$
 			where mailbox.profile_id = p_profile_id and mailbox.removed_at is null and lower(btrim(p_address)) in (mailbox.local_part || '@' || settings.domain, lower(public.qorpera_google_mailbox_address(mailbox.id))))
 $$;
 
--- WHY: a person who writes from a group address has the headers of a list on every letter, like a newsletter. Where the company has written itself, it is a person.
-create function public.qorpera_letter_through_a_list(p_letter public.qorpera_mail_received)
-returns boolean language sql stable security definer set search_path = '' as $$
-	select not p_letter.automated or coalesce((select coalesce(lower(btrim(split_part(mail.said ->> 'autoSubmitted', ';', 1))), 'no') = 'no' and coalesce(lower(btrim(mail.said ->> 'precedence')), 'list') = 'list'
-			and coalesce(mail.said ->> 'listId', mail.said ->> 'precedence') is not null
-		from public.qorpera_event_deliveries as delivery cross join lateral (select public.qorpera_mail_json_object(convert_from(delivery.body, 'UTF8')) as said offset 0) as mail
-		where delivery.id = p_letter.delivery_id and delivery.body is not null), false)
+-- WHY: a person who writes from a group address has the headers of a list on every letter, like a newsletter. Kept with the letter, because the headers themselves are cleared after seven days.
+alter table public.qorpera_mail_received add column through_list boolean;
+comment on column public.qorpera_mail_received.through_list is '20261001549000: the letter is called automated for the headers of a mailing list alone, and not because something answered or sent by itself. Empty is a letter from before that.';
+create function public.qorpera_mail_through_a_list(p_message jsonb)
+returns boolean language sql immutable security definer set search_path = '' as $$
+	select coalesce(p_message -> 'automated' = 'true'::jsonb and coalesce(lower(btrim(split_part(p_message ->> 'autoSubmitted', ';', 1))), 'no') = 'no' and coalesce(lower(btrim(p_message ->> 'precedence')), 'list') = 'list'
+		and coalesce(p_message ->> 'listId', p_message ->> 'precedence') is not null, false)
 $$;
+update public.qorpera_mail_received as letter set through_list = true from (select known.delivery_id from public.qorpera_mail_received as known join public.qorpera_event_deliveries as delivery on delivery.id = known.delivery_id and delivery.body is not null
+	where known.automated and known.received_at > now() - interval '8 days' order by known.received_at desc limit 5000) as stored
+join public.qorpera_event_deliveries as kept on kept.id = stored.delivery_id
+where letter.delivery_id = stored.delivery_id and public.qorpera_mail_through_a_list(public.qorpera_mail_json_object(convert_from(kept.body, 'UTF8')));
+do $do$
+declare v_i integer; v_count integer; v_call constant text := 'public.qorpera_mail_received_note(uuid,public.qorpera_company_mailboxes,timestamptz,jsonb,text,text,text)'; v_definition text := pg_catalog.pg_get_functiondef(v_call::regprocedure);
+	v_patches constant text[][] := array[
+	array[E'\t\tautomated, attachments, account, unsubscribe)\n', E'\t\tautomated, attachments, account, unsubscribe, through_list)\n'],
+	array[$patch$p_message ->> 'listUnsubscribe', p_message ->> 'listUnsubscribePost') end)$patch$, $patch$p_message ->> 'listUnsubscribe', p_message ->> 'listUnsubscribePost') end, public.qorpera_mail_through_a_list(p_message))$patch$]];
+begin
+	for v_i in 1 .. array_length(v_patches, 1) loop
+		v_count := (length(v_definition) - length(replace(v_definition, v_patches[v_i][1], ''))) / length(v_patches[v_i][1]);
+		if v_count <> 1 then raise exception '20261001549000: qorpera_mail_received_note has changed (% places for %)', v_count, v_i; end if;
+		v_definition := replace(v_definition, v_patches[v_i][1], v_patches[v_i][2]);
+	end loop;
+	execute v_definition;
+end $do$;
 
 -- WHY: no conversation of a mailbox kept in Gmail. A reply written in Gmail itself is not brought in, so the line would stand there after somebody has answered.
 create function public.qorpera_letters_unanswered(p_profile_id uuid, p_at timestamptz)
@@ -36,7 +53,7 @@ returns table (mail_thread text, delivery_id uuid, who text, subject text, lette
 	cross join lateral (select max(mail.created_at) as at from public.qorpera_company_mail_outbox as mail where mail.thread = thread.id and mail.status not in ('failed', 'cancelled')) as answer
 	cross join lateral (select count(*)::integer as letters, min(letter.received_at) as since, (array_agg(letter order by letter.received_at desc, letter.delivery_id))[1] as newest
 		from public.qorpera_mail_received as letter where letter.thread_id = thread.id and letter.profile_id = p_profile_id and (answer.at is null or letter.received_at > answer.at)
-			and (not letter.automated and letter.unsubscribe is null or answer.at is not null and public.qorpera_letter_through_a_list(letter)) and letter.account is null and letter.from_address is not null
+			and (not letter.automated and letter.unsubscribe is null or answer.at is not null and (not letter.automated or letter.through_list is true)) and letter.account is null and letter.from_address is not null
 			and not public.qorpera_mail_sender_is_blocked(letter.profile_id, letter.environment_id, letter.from_address) and not public.qorpera_mail_sender_is_inside(p_profile_id, letter.from_address)) as open
 	where environment.profile_id = p_profile_id and open.since <= p_at - interval '4 hours'
 		and not exists (select 1 from public.qorpera_google_mailboxes as google where google.mailbox_id = mailbox.id and google.removed_at is null)
@@ -69,4 +86,4 @@ begin
 	execute v_definition;
 end $do$;
 
-revoke all on function public.qorpera_mail_sender_is_inside(uuid, text), public.qorpera_letter_through_a_list(public.qorpera_mail_received), public.qorpera_letters_unanswered(uuid, timestamptz) from public, anon, authenticated, service_role, qorpera_secret_broker;
+revoke all on function public.qorpera_mail_sender_is_inside(uuid, text), public.qorpera_mail_through_a_list(jsonb), public.qorpera_letters_unanswered(uuid, timestamptz) from public, anon, authenticated, service_role, qorpera_secret_broker;
