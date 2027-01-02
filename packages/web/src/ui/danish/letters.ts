@@ -191,4 +191,6 @@ export const LETTERS: Readonly<Record<string, string>> = {
 	"Whoever has agreement {number} gets mail about it again": "Den, der har aftale {number}, får mails om den igen",
 	Attached: "Vedhæftet",
 	"From {address}": "Fra {address}",
+	"It asked, because nobody here had written with {name} before.":
+		"Den spurgte, fordi ingen her havde skrevet med {name} før.",
 };

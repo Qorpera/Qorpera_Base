@@ -154,19 +154,8 @@ export function actionReviewCard(data: Record<string, JsonValue>): ActionReviewC
 	};
 }
 
-export function answersActionReview(
-	card: ActionReviewCard,
-	userId: string,
-	role: string,
-	members?: readonly { readonly userId: string; readonly role: string }[],
-): boolean {
-	const leads = role === "owner" || role === "admin";
-	if (card.approverScope !== "member") return leads;
-	if (card.approverUserId === userId) return true;
-	if (!leads || !members?.length) return false;
-	// WHY: whom a letter waits for may have left or may only read by now, and then the database takes the answer of an owner or admin.
-	const approver = members.find((member) => member.userId === card.approverUserId);
-	return !approver || approver.role === "viewer";
+export function answersActionReview(card: ActionReviewCard, userId: string, role: string): boolean {
+	return card.approverScope === "member" ? card.approverUserId === userId : role === "owner" || role === "admin";
 }
 
 export interface WaitingApproval {

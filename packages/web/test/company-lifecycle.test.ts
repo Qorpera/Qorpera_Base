@@ -126,12 +126,21 @@ describe("answering an approval card of an agent's action (auto-review, v130)", 
 				state: "sent" as const,
 			},
 		];
-		vi.spyOn(f.api, "answerActionReview")
+		const answer = vi
+			.spyOn(f.api, "answerActionReview")
 			.mockResolvedValueOnce({ reviewId: id(597), answer: null, others })
 			.mockResolvedValueOnce(reviewed);
 		const store = f.controller.conversation(session.sessionId);
 		const yes = () => f.controller.answerActionReview(session.sessionId, id(597), "allow_once");
-		await expect(yes()).rejects.toThrow("somebody else here has written");
+		vi.useFakeTimers();
+		const first = expect(yes()).rejects.toThrow("somebody else here has written");
+		await vi.advanceTimersByTimeAsync(900);
+		await yes();
+		expect(store.get().interactionAnswers?.[id(597)]).toMatchObject({ pending: true });
+		expect(answer).toHaveBeenCalledOnce();
+		await vi.advanceTimersByTimeAsync(200);
+		await first;
+		vi.useRealTimers();
 		expect(store.get().interactionAnswers).toBeUndefined();
 		expect(store.get().interactionError).toMatch(
 			/^Not sent yet\. Since this letter waits, somebody else here has written to them\. Prices wrote to them .+: “The paused brakes”\. Say yes again if it is to go all the same\.$/,

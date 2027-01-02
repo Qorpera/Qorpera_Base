@@ -58,7 +58,7 @@ interface Row {
 function settling(letter: Letter, elsewhere: string | undefined, said: (words: string) => void, settled: () => void) {
 	const says = h("p", { role: "status" });
 	const acts = h("div", { class: "letter-acts" });
-	const box = h("div", { class: "letter-answers" }, acts, says);
+	const box = h("div", { class: "letter-answers" }, says, acts);
 	const fields = () =>
 		box.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLTextAreaElement>("button, input, textarea");
 	const settle = async (act: () => Promise<string | undefined>, done: string) => {
@@ -364,6 +364,12 @@ export class LetterList {
 		{ readonly el: HTMLElement; readonly key: string; readonly state: Letter["state"] }
 	>();
 
+	#settled(letterId: string): void {
+		this.#again();
+		if (document.activeElement === document.body)
+			this.#rows.get(letterId)?.el.querySelector<HTMLElement>(".letter-acts button")?.focus({ preventScroll: true });
+	}
+
 	open(letterId: string): boolean {
 		const row = this.#rows.get(letterId)?.el as HTMLDetailsElement | undefined;
 		if (!row) return false;
@@ -392,7 +398,7 @@ export class LetterList {
 			const key = JSON.stringify([letter, clockWords(letter.at, now), letterWhyWords(letter, options.mine, now)]);
 			let row = this.#rows.get(letter.letterId);
 			if (row?.key !== key && !row?.el.querySelector("[data-kept]")) {
-				const { el } = letterRow(letter, now, { ...options, settled: () => this.#again() });
+				const { el } = letterRow(letter, now, { ...options, settled: () => this.#settled(letter.letterId) });
 				if (row) {
 					el.open = (row.el as HTMLDetailsElement).open;
 					const [said, says] = [row.el, el].map((one) => one.querySelector(".letter-answers > [role=status]"));

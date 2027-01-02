@@ -40,7 +40,9 @@ export function letterWhyWords(letter: Letter, mine: (name: string) => boolean, 
 		case "asks_rule":
 			return t("It asks, because one of your rules says: “{rule}”.", { rule: why.says ?? "" });
 		case "first_letter":
-			return t("It asks, because nobody here has written with {name} before.", { name: who });
+			return letter.others.length
+				? t("It asked, because nobody here had written with {name} before.", { name: who })
+				: t("It asks, because nobody here has written with {name} before.", { name: who });
 		case "doubt":
 			return why.says
 				? t("It asks, because its check was in doubt: “{reason}”", { reason: why.says })

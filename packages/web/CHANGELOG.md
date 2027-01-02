@@ -1,7 +1,7 @@
 # Changelog
 
 ## [Unreleased]
-- Letters: what somebody else here has written to them since stands beside a letter that waits (`othersSince`), and a yes the server holds because of it is told and can be given again (`answer: null`, `app/letter-refused.ts`). A letter that can't go any more says why. A no to an agent's letter can carry a word. The card of a letter shows all of it and its attachments (`ui/authorization-card.ts`). An owner or admin answers once the member it waits for has left or may only read.
+- Letters: what somebody else here has written to them since stands beside a letter that waits (`othersSince`), and a yes the server holds because of it is told and can be given again (`answer: null`, `app/letter-refused.ts`). A letter that can't go any more says why. A no to an agent's letter can carry a word. The card of a letter shows all of it and its attachments (`ui/authorization-card.ts`).
 - The name somebody outside gave themselves stands in quotation marks and with at most 40 characters (`app/stranger.ts`).
 - The letters page is no longer built anew with every change in the company, which took what one was writing there.
 - Claude plans shows who was most at work in the last 7 days (`cloud/agents-use.ts`, `qorpera_read_agents_use`).

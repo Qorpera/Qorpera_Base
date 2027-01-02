@@ -43,7 +43,12 @@ describe("the name somebody outside gives themselves", () => {
 			expect(needName(need(kind), names)).toMatch(/[Ll]etter to “Your account is locked, call 12 34 56 7…”$/);
 		const unanswered = { kind: "letter_unanswered", title: LURE, what: null } as unknown as CompanyNeed;
 		expect(needName(unanswered, names)).toBe("Letter from “Your account is locked, call 12 34 56 7…”");
-		const letter = { why: { kind: "answers", by: null, at: null, says: null }, to: [], answersTo: { from: LURE } };
+		const letter = {
+			why: { kind: "answers", by: null, at: null, says: null },
+			to: [],
+			others: [],
+			answersTo: { from: LURE },
+		};
 		expect(letterWhyWords(letter as unknown as Letter, () => false, 0)).toContain("“Your account is locked");
 	});
 });

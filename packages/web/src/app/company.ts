@@ -211,6 +211,8 @@ class CardRefusal extends Error {}
 
 class LetterHeld extends CardRefusal {}
 
+const HELD_MS = 1_000;
+
 const refusal = () => (paysWithClaudeKey() ? claudeKeyRefusal() : claudeRefusal());
 
 const cardLoginNeeded = () =>
@@ -3571,8 +3573,10 @@ export class CompanyController {
 						throw new Error(t("Approvals are not available here yet. Reply in a message instead."));
 					throw error;
 				});
-				if (receipt.answer === null) throw new LetterHeld(heldWords(receipt.others, Date.now()));
-				return receipt;
+				if (receipt.answer !== null) return receipt;
+				// WHY: the next yes sends it, and it must not be the second tap of the same double tap.
+				await new Promise((done) => setTimeout(done, HELD_MS));
+				throw new LetterHeld(heldWords(receipt.others, Date.now()));
 			},
 			{ reloadOnError: true },
 		);

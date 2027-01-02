@@ -6,7 +6,7 @@ import { heldWords, notSentWords } from "../src/app/letter-refused.ts";
 import { CloudRpcError } from "../src/cloud/client.ts";
 import type { Letter, LetterOther } from "../src/cloud/letters.ts";
 import { parseLetters } from "../src/cloud/letters.ts";
-import { type ActionReviewCard, answersActionReview, parseActionReviewReceipt } from "../src/cloud/review-rules.ts";
+import { type ActionReviewCard, parseActionReviewReceipt } from "../src/cloud/review-rules.ts";
 import { renderActionReviewCard } from "../src/ui/authorization-card.ts";
 import { setLanguagePreference } from "../src/ui/preferences.ts";
 import { id } from "./fixtures.ts";
@@ -223,20 +223,5 @@ describe("the card of a letter", () => {
 			"SubjectBrakes",
 			"AttachedOffers/bike.pdf",
 		]);
-	});
-
-	it("can be answered by an owner or admin once the one it waits for has left or may only read", () => {
-		const may = (role: string, members?: { userId: string; role: string }[]) =>
-			answersActionReview(card(), id(1), role, members);
-		const bo = (role: string) => [
-			{ userId: id(1), role: "owner" },
-			{ userId: id(2), role },
-		];
-		expect([
-			may("owner", bo("contributor")),
-			may("owner", bo("viewer")),
-			may("admin", [{ userId: id(1), role: "admin" }]),
-		]).toEqual([false, true, true]);
-		expect([may("contributor", bo("viewer")), may("owner"), may("owner", [])]).toEqual([false, false, false]);
 	});
 });

@@ -272,6 +272,9 @@ describe("the letters", () => {
 			},
 		];
 		await opened(letters([waits({ others }), letter({ others })]));
+		expect(text(".letters-waiting .letter-why")).toBe("It asked, because nobody here had written with “Ole” before.");
+		const row = document.querySelector(".letters-waiting .letter-body")!;
+		expect(row.querySelector(".letter-others")!.nextElementSibling).toBe(row.querySelector(".letter-answers"));
 		expect(all(".letter-others")).toHaveLength(1);
 		expect(text(".letter-others")).toMatch(
 			/^Since this letter waits, somebody else here has written to them:Prices wrote to them .+: “Your brakes”We have them\.$/,
@@ -301,6 +304,10 @@ describe("the letters", () => {
 		await vi.advanceTimersByTimeAsync(10);
 		expect(all(".letter-others")).toHaveLength(1);
 		expect(text(".letter-answers [role=status]")).toContain("Not sent yet. Prices wrote to them.");
+		expect(document.querySelector(".letter-answers [role=status]")!.nextElementSibling?.className).toBe(
+			"letter-acts",
+		);
+		expect(document.activeElement?.textContent).toBe("Yes, send it");
 		expect(all(".letter-answers button").some((item) => (item as HTMLButtonElement).disabled)).toBe(false);
 		await press("Yes, send it");
 		expect(host.answer).toHaveBeenCalledTimes(2);
