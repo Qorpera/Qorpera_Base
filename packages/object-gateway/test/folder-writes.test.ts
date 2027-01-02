@@ -567,8 +567,9 @@ describe("writes through the mount", () => {
 	});
 
 	describe("with a file the core refuses in a new folder", () => {
-		const refusing = async (refuse: (path: string) => boolean) => {
+		const refusing = async (refuse: (path: string) => boolean, seeded: Parameters<FakeCore["seed"]>[0] = []) => {
 			const f = await fixture();
+			f.core.seed(seeded);
 			f.core.refuse = refuse;
 			const view = await f.open();
 			const folders = new Set<string>();
@@ -675,13 +676,73 @@ describe("writes through the mount", () => {
 			expect(f.sent().slice(tries)).toEqual([["new_folder .claude 1"], ["mkdir .claude", "write .claude/b.md"]]);
 		});
 
-		it("stops after eight levels at one boundary, and goes on at the next", async () => {
-			const deep = Array.from({ length: 12 }, (_, n) => `d${n}`).join("/");
+		it("sends what else was refused once, however deep the folder", async () => {
+			const f = await refusing((path) => path.endsWith("no.md"), [folder("locked")]);
+			for (let n = 0; n < 5; n++) await write(f.view, `locked/${n}-no.md`, "no");
+			await f.made("gone.md", "a/b/c/no.md", "a/b/c/yes.md");
+			const { paths } = await f.view.publish();
+			expect(paths.filter((entry) => entry.outcome !== "saved")).toHaveLength(6);
+			const sent = f.sent().flat();
+			expect(sent.filter((unit) => unit.startsWith("write locked/"))).toHaveLength(5);
+			expect(sent.filter((unit) => unit === "write gone.md")).toHaveLength(1);
+			expect(f.core.entries.has("a/b/c/yes.md")).toBe(true);
+			const tries = f.core.commits.length;
+			await f.view.publish();
+			expect(f.sent().slice(tries).flat().sort()).toEqual([
+				"write a/b/c/no.md",
+				...Array.from({ length: 5 }, (_, n) => `write locked/${n}-no.md`),
+			]);
+		});
+
+		it("sends a removal that was refused once, too", async () => {
+			const f = await refusing((path) => path.endsWith("no.md") || path === "old", [folder("old", 3)]);
+			await f.made("a/b/no.md", "a/b/yes.md");
+			await f.view.rmdir("old", v(3));
+			const { paths } = await f.view.publish();
+			expect(paths.find((entry) => entry.path === "old")?.outcome).toBe("denied");
+			expect(
+				f
+					.sent()
+					.flat()
+					.filter((unit) => unit === "delete old"),
+			).toHaveLength(1);
+		});
+
+		it("leaves what arrives while a folder is opened to the next save, a removal as well", async () => {
+			const f = await refusing((path) => path.endsWith("no.md"), [folder("late", 3)]);
+			await f.made("a/b/no.md", "a/b/yes.md");
+			let arrived: Promise<unknown> | undefined;
+			f.core.commitHook = async (n) => {
+				if (n !== 1) return;
+				arrived = Promise.all([f.view.rmdir("late", v(3)), write(f.view, "new.md", "new")]);
+				await Promise.race([arrived, new Promise((resolve) => setTimeout(resolve, 200))]);
+			};
+			await f.view.publish();
+			await arrived;
+			expect(f.core.entries.has("a/b/yes.md")).toBe(true);
+			await f.view.publish();
+			expect([f.core.entries.has("late"), f.core.entries.has("new.md")]).toEqual([false, true]);
+			expect(
+				f
+					.sent()
+					.flat()
+					.filter((unit) => unit === "delete late" || unit === "write new.md"),
+			).toHaveLength(2);
+		});
+
+		it("stops after thirty-two levels at one boundary, says so, and goes on at the next", async () => {
+			const deep = Array.from({ length: 40 }, (_, n) => `d${n}`).join("/");
 			const f = await refusing((path) => path.endsWith("no.md"));
 			await f.made(`${deep}/no.md`, `${deep}/yes.md`);
-			await f.view.publish();
-			expect(f.core.commits).toHaveLength(9);
-			expect(f.core.entries.has(`${deep}/yes.md`)).toBe(false);
+			const { paths } = await f.view.publish();
+			expect(f.core.commits).toHaveLength(33);
+			expect(paths.filter((entry) => entry.outcome === "denied")).toEqual([]);
+			expect(paths.find((entry) => entry.path === `${deep}/yes.md`)).toEqual({
+				path: `${deep}/yes.md`,
+				outcome: "not_applied",
+				reason: "its folder is opened further at the next save",
+				kept: true,
+			});
 			expect((await f.view.publish()).paths.filter((entry) => entry.outcome !== "saved")).toEqual([
 				denied(`${deep}/no.md`),
 			]);

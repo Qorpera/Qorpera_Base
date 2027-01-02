@@ -173,7 +173,9 @@ const MAX_BOUNDARY_BATCHES = 100;
 // WHY: the database gives one commit 8 s and a unit costs it 2-4 ms, more as the change set grows: 770 units ran past it
 // on node 1 (1 Dec 2026), 200 take under half a second on an idle test database.
 const COMMIT_BATCH_UNITS = 200;
-const MAX_OPENED_LEVELS = 8;
+const MAX_OPENED_LEVELS = 32;
+const OPENING_MS = 10_000;
+const OPENED_LATER = "its folder is opened further at the next save";
 const MIN_COMMIT_BATCH_UNITS = 10;
 // WHY: the executor's control client gives a boundary 20 s (coding-folder-control.ts): the answer leaves before that,
 // with a view still saving named so, and that view's save goes on.
@@ -390,6 +392,21 @@ function reasonOf(reason: string, problem: CommitOutcome["problem"]): string {
 	return problem ? `${reason}: ${problem.code} (${problem.message})` : reason;
 }
 
+function within(path: string, folder: string): boolean {
+	return path === folder || path.startsWith(`${folder}/`);
+}
+
+// WHY: what is left out was refused at this save already. Kept like any unit that was not saved, it goes again at the next.
+function onlyWithin(plan: BoundaryPlan, folders: readonly string[]): BoundaryPlan {
+	const units: PlannedUnit[] = [];
+	const keep = new Set(plan.keep);
+	for (const planned of plan.units)
+		if (planned.unit.op === "delete" || planned.paths.some((path) => folders.some((folder) => within(path, folder))))
+			units.push(planned);
+		else for (const path of planned.paths) keep.add(path);
+	return { ...plan, units, keep };
+}
+
 interface ReadLog {
 	taken: number;
 	released: number;
@@ -536,7 +553,7 @@ class View {
 	asked: { readonly pending: string; readonly step: Promise<Report> } | undefined;
 	batchUnits: number | undefined;
 	readonly refusedFolders = new Map<string, "opened" | "whole">();
-	opens = false;
+	opening: string[] = [];
 	unsettled: Settlement | undefined;
 	readonly published = new Map<string, { readonly made: string; readonly live: string }[]>();
 	readonly publishedByLive = new Map<string, Set<string>>();
@@ -3779,12 +3796,14 @@ export class FolderService {
 		unasked: boolean,
 		deadline: number | undefined,
 	): Promise<Report> {
-		view.opens = false;
+		view.opening = [];
 		let report = await this.#planned(view, pending, final, last, unasked, deadline);
-		for (let level = 0; level < MAX_OPENED_LEVELS; level++) {
-			if (!view.opens || final || view.closed || view.unsettled || view.unanswered) break;
-			view.opens = false;
-			const next = await this.#planned(view, pending, final, last, unasked, deadline);
+		const until = performance.now() + OPENING_MS;
+		for (let level = 0; level < MAX_OPENED_LEVELS && performance.now() < until; level++) {
+			if (!view.opening.length || final || view.closed || view.unsettled || view.unanswered) return report;
+			const opened = view.opening;
+			view.opening = [];
+			const next = await this.#planned(view, pending, final, last, unasked, deadline, opened);
 			const again = new Set(next.paths.map((entry) => entry.path));
 			report = {
 				...next,
@@ -3793,7 +3812,15 @@ export class FolderService {
 				paths: [...report.paths.filter((entry) => !again.has(entry.path)), ...next.paths],
 			};
 		}
-		return report;
+		const later = view.opening;
+		return {
+			...report,
+			paths: report.paths.map((entry) =>
+				entry.outcome === "denied" && later.some((folder) => within(entry.path, folder))
+					? { ...entry, outcome: "not_applied", reason: OPENED_LATER }
+					: entry,
+			),
+		};
 	}
 
 	#refusedFolders(view: View, units: readonly CommitUnit[], answer: CommitAnswer): void {
@@ -3801,7 +3828,7 @@ export class FolderService {
 			if (answer.units[i]?.outcome !== "denied") continue;
 			if (unit.op === "new_folder" && !view.refusedFolders.has(unit.path)) {
 				view.refusedFolders.set(unit.path, "opened");
-				view.opens = true;
+				view.opening.push(unit.path);
 			}
 			// WHY: refused empty too, it is the folder itself. Sent as one again it costs every later save one unit.
 			if (unit.op === "mkdir" && view.refusedFolders.has(unit.path)) view.refusedFolders.set(unit.path, "whole");
@@ -3815,6 +3842,7 @@ export class FolderService {
 		last: boolean,
 		unasked: boolean,
 		deadline = this.#checkDeadline(),
+		opened?: readonly string[],
 	): Promise<Report> {
 		const entries: ReportEntry[] = [];
 		const secrets = this.#secretsOf(view);
@@ -3826,12 +3854,13 @@ export class FolderService {
 		await this.#stageAll(view, secrets, secrets ? { waitMs } : {});
 		for (const path of view.refusedFolders.keys())
 			if (pending.nodes().get(path)?.kind !== "folder") view.refusedFolders.delete(path);
-		const plan = planBoundary(
+		const whole = planBoundary(
 			pending,
 			(node, path) => this.#stagedFor(node, secrets, path),
 			this.#checkOf(secrets),
 			(path) => view.refusedFolders.get(path) === "opened",
 		);
+		const plan = opened ? onlyWithin(whole, opened) : whole;
 		const credited = view.credit.credits(plan.units, pending);
 		view.credit.prune(pending);
 		appendAll(entries, waitingOf(plan));
