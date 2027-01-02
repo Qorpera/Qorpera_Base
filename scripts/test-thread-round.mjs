@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -28,6 +28,60 @@ begin
 	perform pg_temp.tr_committed();
 	return v_checked;
 end $$;`;
+
+const LEASE_TOKEN = "a-job-of-the-played-round-and-of-no-other-0";
+// WHY: the fixture knows only the hash of a job's lease token, so the job gets one that is known here. The call itself is the host's: as anon, through the one function that looks whether it is listed.
+const HOST_STEPS = `create function pg_temp.tr_host(p_entry text, p_body jsonb) returns jsonb language plpgsql as $$
+declare v jsonb;
+begin
+	update public.qorpera_runner_jobs set lease_token_sha256 = encode(extensions.digest(convert_to(p_body ->> 'p_job_lease_token', 'utf8'), 'sha256'), 'hex') where id = (p_body ->> 'p_job_id')::uuid and status = 'leased';
+	perform pg_temp.base_claims('anon');
+	perform set_config('request.path', '/rpc/' || p_entry, true);
+	set local role anon;
+	execute format('select public.%I($1, $2, $3, $4)', p_entry) into v using (p_body ->> 'p_job_id')::uuid, p_body ->> 'p_job_lease_token', p_body ->> 'p_name', p_body -> 'p_args';
+	reset role;
+	return v;
+end $$;`;
+
+const PLAN_USE = {
+	status: "allowed",
+	unifiedWindows: { seven_day: { utilization: 0.41, resetsAt: Math.floor(Date.now() / 1000) + 3 * 86_400, status: "allowed" } },
+};
+
+export const translated = (hashes, value, from, to) =>
+	value === null ? null : JSON.parse(hashes.reduce((text, pair) => text.replaceAll(pair[from], pair[to]), JSON.stringify(value)));
+
+export async function hostCalls(session, { NATIVE_HOST_CALLS, NativeHostDispatch }, hashes) {
+	await session.run(HOST_STEPS);
+	// WHY: a round does not make every call the host may make, such as the two of a tool's operation, so the whole list is held against the database's once.
+	const listed = new Set(await session.json("select jsonb_agg(name || ' ' || budget)::text from public.qorpera_native_host_calls;"));
+	const missing = [...NATIVE_HOST_CALLS].map((each) => each.join(" ")).filter((each) => !listed.has(each));
+	assert.deepEqual(missing, [], "The host would be refused these calls: they are not in qorpera_native_host_calls");
+	const publishableKey = "sb_publishable_played_round";
+	const dispatch = new NativeHostDispatch({
+		supabaseUrl: "http://database.invalid",
+		identity: { computeIdentityId: randomUUID(), credential: LEASE_TOKEN, publishableKey },
+		fetch: async (url, { body }) =>
+			Response.json(
+				await session.json(`select pg_temp.tr_host(${quoted(new URL(url).pathname.split("/").at(-1))}, ${quoted(body)})::text;`),
+			),
+	});
+	let job;
+	return async (method, args, binding = args.p_binding) => {
+		job = binding?.jobId ?? args.p_job_id ?? job;
+		const ends = dispatch.begin(job, { leaseToken: LEASE_TOKEN, publishableKey });
+		let asked;
+		try {
+			asked = dispatch.fetch(`http://database.invalid/rest/v1/rpc/${method}`, {
+				method: "POST",
+				body: JSON.stringify(translated(hashes, args, 1, 0)),
+			});
+		} finally {
+			ends();
+		}
+		return translated(hashes, await (await asked).json(), 0, 1);
+	};
+}
 
 export const quoted = (value) => `'${String(value).replaceAll("'", "''")}'`;
 export const literal = (value) =>
@@ -106,6 +160,7 @@ async function loaded(scratch) {
 			contents: [
 				`export { StandInClaude, standInHost, until } from ${source("test/fixtures/thread-stand-ins.ts")};`,
 				`export { CloudThreadRuntime } from ${source("src/cloud-thread-runtime.ts")};`,
+				`export { NATIVE_HOST_CALLS, NativeHostDispatch } from ${source("src/cloud-native-host-dispatch.ts")};`,
 				`export { parseCloudWakeEnvelope } from ${source("src/cloud-wake-bus.ts")};`,
 				`export { parseToProveTurn, strangerBrief } from ${source("src/cloud-to-prove.ts")};`,
 				`export { createCodingReportProgressTool } from ${source("src/cloud-surface-tools.ts")};`,
@@ -141,13 +196,7 @@ async function playRounds(session, runtime, scratch) {
 	};
 	// WHY: the test database runs a bundle of its own, so its two hashes stand for the ones this runtime was built with.
 	const hashes = [];
-	const translated = (value, from, to) =>
-		value === null ? null : JSON.parse(hashes.reduce((text, pair) => text.replaceAll(pair[from], pair[to]), JSON.stringify(value)));
-	const call = async (method, args) => {
-		const named = Object.entries(translated(args, 1, 0)).map(([name, value]) => `${name} => ${literal(value)}`);
-		const asked = `select to_jsonb(public.${method}(${named.join(", ")}))`;
-		return translated(await session.json(`select pg_temp.cis_service(${quoted(asked)})::text;`), 0, 1);
-	};
+	const call = await hostCalls(session, runtime, hashes);
 	let starts;
 	const plays = async (...turns) => {
 		const binding = await session.json("select pg_temp.tr_goes()::text;");
@@ -156,31 +205,48 @@ async function playRounds(session, runtime, scratch) {
 			hashes.push([described.identity.runtimeBundleSha256, runtime.CLOUD_RUNTIME_BUNDLE_SHA256]);
 			hashes.push([described.identity.reasoningPolicySha256, runtime.CLOUD_RUNTIME_MODEL_POLICY_SHA256]);
 		}
-		const identity = translated(described, 0, 1).identity;
+		const identity = translated(hashes, described, 0, 1).identity;
 		const claudes = [];
 		let broke;
 		const control = {
 			call,
 			describeToolAuthority: (held) => call("qorpera_describe_native_tool_authority", { p_binding: held }),
-			beginToolOperation: async () => {
-				throw new Error("There is no machine here");
-			},
-			completeToolOperation: async () => undefined,
+			beginToolOperation: (held, input) =>
+				call("qorpera_begin_native_tool_operation", {
+					p_binding: held,
+					p_receipt_id: input.receiptId,
+					p_logical_operation_key: input.logicalOperationKey,
+					p_input_sha256: input.inputSha256,
+					p_downstream_idempotency_sha256: createHash("sha256").update(input.downstreamIdempotencyKey).digest("hex"),
+					p_requires_company_revision: input.requiresCompanyRevision,
+				}),
+			completeToolOperation: (held, input) =>
+				call("qorpera_complete_native_tool_operation", {
+					p_binding: held,
+					p_receipt_id: input.receiptId,
+					p_input_sha256: input.inputSha256,
+					p_result: input.result,
+				}),
 		};
 		await new CloudThreadRuntime({
 			control,
 			threads: { call },
 			gateway: () => ({ authorize: async () => undefined }),
 			binarySha256: runtime.CLOUD_RUNTIME_NATIVE_BINARY_SHA256,
-			host: standInHost({
-				claudes,
-				turns,
-				wordsEveryMs: 50,
-				starts,
-				onBroke: (error) => {
-					broke = error;
+			host: {
+				...standInHost({
+					claudes,
+					turns,
+					wordsEveryMs: 50,
+					starts,
+					onBroke: (error) => {
+						broke = error;
+					},
+				}),
+				recordUsage: async (held, usage) => {
+					await call("qorpera_record_claude_run_usage", { p_binding: held, p_usage: usage });
 				},
-			}),
+			},
 		}).execute(scratch, new AbortController().signal, {
 			binding,
 			identity,
@@ -209,6 +275,7 @@ async function playRounds(session, runtime, scratch) {
 
 	const first = await plays(async (claude) => {
 		claude.says("I look at the front page first.");
+		claude.line({ type: "rate_limit_event", rate_limit_info: PLAN_USE });
 		await writes("Make the button green.");
 		await until(() => claude.untaken === 1);
 		await claude.runs("Trying the booking on a phone", 50);
@@ -219,6 +286,8 @@ async function playRounds(session, runtime, scratch) {
 		await claude.uses("my_goal", { movedWhen: "A stranger books without help." });
 		return "One can book from the front page.";
 	});
+	const kept = await session.json("select jsonb_agg(usage #> '{windows,0,usedPercent}')::text from public.qorpera_claude_logins where usage ->> 'observedAt' is not null;");
+	assert.deepEqual(kept, [41], "What Claude says of the plan stands on its login");
 	assert.match(first.claude.heard[0], /Somebody with a broken bike gets a time today/);
 	assert.match(first.claude.heard[1], /^Dana, .*: Make the button green\.$/);
 	assert.equal(first.checked, "trying trying", "Both hand-ins are recorded and each has a stranger of its own");
@@ -339,7 +408,7 @@ async function playRounds(session, runtime, scratch) {
 				await call("qorpera_native_surface_report_progress", {
 					p_profile_id: company, p_session_id: sessionId, p_lease_token: turn.surfaceLease,
 					p_current_activity: null, p_progress_steps: null, p_checks_summary: checksSummary,
-				});
+				}, turn);
 				return { sessionId, currentActivity: null, progressSteps: [], checksSummary: null };
 			},
 		},
