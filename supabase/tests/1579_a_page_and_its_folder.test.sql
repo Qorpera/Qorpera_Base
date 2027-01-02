@@ -11,10 +11,11 @@ begin
 	values (pg_temp.pf_company(), p_slug, initcap(p_slug), 'products', 'studio', 'folder', p_root, 'active') returning id into v_page;
 	return v_page;
 end $$;
+create function pg_temp.pf_lies(p_page uuid) returns text language plpgsql as $$ begin return (select page.folder_root from public.qorpera_surfaces as page where page.id = p_page); end $$;
+create function pg_temp.pf_named(p_slug text) returns uuid language sql as $$ select page.id from public.qorpera_surfaces as page where page.slug = p_slug and page.profile_id = pg_temp.pf_company() $$;
 create function pg_temp.pf_root(p_root text) returns text language plpgsql as $$
 begin
-	perform pg_temp.pf_page('page-' || left(md5(p_root), 8), p_root);
-	return 'made';
+	return 'made on ' || pg_temp.pf_lies(pg_temp.pf_page('page-' || left(md5(p_root), 8), p_root));
 exception when invalid_parameter_value then return sqlerrm;
 end $$;
 create function pg_temp.pf_starts(p_page uuid) returns uuid language plpgsql as $$
@@ -33,19 +34,28 @@ create function pg_temp.pf_write(p_path text) returns jsonb language sql as $$ s
 
 do $$
 declare v_page uuid; v_session uuid; v_mission uuid; v_case text; v_no constant text := ' is for members to decide, and a change of this page goes live without their yes. Leave it out and put the whole new text in your summary';
-	v_out constant text := 'A page cannot show a folder in QorperaOS or code. Choose another folder for it';
 begin
-	foreach v_case in array array['QorperaOS', 'QorperaOS/vision', 'qorperaos/Skills', '/QorperaOS/vision/', 'code', 'code/acme/app/main'] loop
-		perform pg_temp.pf_is('1: no page is made on ' || v_case, pg_temp.pf_root(v_case), v_out);
+	foreach v_case in array array['QorperaOS', 'QorperaOS/vision', 'qorperaos/Skills', '/QorperaOS/vision/', 'code', 'code/acme/app/main', 'members', 'Members/somebody/private', 'bank', 'hooks/orders', 'digital-post', 'inbox', 'sales/.git'] loop
+		perform pg_temp.pf_is('1: no page is made on ' || v_case, pg_temp.pf_root(v_case), format('A page cannot show the folder %s. Choose another one, such as surfaces/page-%s', v_case, left(md5(v_case), 8)));
 	end loop;
-	foreach v_case in array array['surfaces/brand', 'brand', 'codebook', 'sales/QorperaOS'] loop
-		perform pg_temp.pf_is('1: one is made on ' || v_case, pg_temp.pf_root(v_case), 'made');
+	foreach v_case in array array['surfaces/brand', 'brand', 'codebook', 'sales/QorperaOS', 'sales/members'] loop
+		perform pg_temp.pf_is('1: one is made on ' || v_case, pg_temp.pf_root(v_case), 'made on ' || v_case);
 	end loop;
+	foreach v_case in array array['members', 'bank', 'hooks', 'code', 'inbox', 'team'] loop
+		perform pg_temp.pf_is('1: a page named ' || v_case, pg_temp.pf_lies(pg_temp.pf_page(v_case, v_case)), case when v_case = 'team' then 'team' else 'surfaces/' || v_case end);
+	end loop;
+	perform set_config('request.jwt.claims', '{"role":"authenticated","sub":"85600000-0000-4000-8000-000000000001"}', true);
+	perform pg_temp.pf_is('1: also when a member makes it', pg_temp.pf_lies((public.qorpera_create_surface(p_company_id => pg_temp.pf_company(), p_title => 'Digital post', p_archetype => 'studio') ->> 'id')::uuid), 'surfaces/digital-post');
 	v_page := pg_temp.pf_page('strategy-two', 'surfaces/two');
 	begin
 		update public.qorpera_surfaces set folder_root = 'QorperaOS/vision' where id = v_page;
 		raise exception 'moved';
-	exception when others then perform pg_temp.pf_is('1: nor is one moved there', sqlerrm, v_out); end;
+	exception when others then perform pg_temp.pf_is('1: nor is one moved there', sqlerrm, 'A page cannot show the folder QorperaOS/vision. Choose another one, such as surfaces/strategy-two'); end;
+
+	begin
+		update public.qorpera_surfaces set folder_root = 'members' where id = pg_temp.pf_named('members');
+		raise exception 'moved';
+	exception when others then perform pg_temp.pf_is('1: also not one of that name', sqlerrm, 'A page cannot show the folder members. Choose another one, such as surfaces/members'); end;
 
 	v_session := pg_temp.pf_starts(v_page);
 	perform pg_temp.pf_is('2: here a change goes live by itself', (select session.applies_directly::text from public.qorpera_surface_sessions as session where session.id = v_session), 'true');

@@ -33,13 +33,17 @@ end $$;
 comment on function public.qorpera_folder_coding_protected(text) is
 	'What a coding session reads and never writes (contract 5.6): agents, rules, interfaces, table definitions, the vision, skills, and the files that tell an agent how to work, everywhere but inside a repository other than company/desk.';
 
--- WHY: the platform saves what a page's change holds, and it may write where no session may. So a page's folder lies where a company keeps its own work.
+-- WHY: the platform saves what a page's change holds, and it may write where no session may. So a page's folder lies where a company keeps its own work. A page that is only named like another place gets a folder of its own.
 create function public.qorpera_surface_folder_kept_out()
 returns trigger language plpgsql security definer set search_path = '' as $$
+declare v_key constant text := public.qorpera_folder_key(btrim(new.folder_root, '/ '));
 begin
-	if split_part(public.qorpera_folder_key(btrim(new.folder_root, '/ ')), '/', 1) in ('qorperaos', 'code') then
-		raise exception 'A page cannot show a folder in QorperaOS or code. Choose another folder for it' using errcode = '22023'; end if;
-	return new;
+	if split_part(v_key, '/', 1) not in ('qorperaos', 'code', 'members', 'bank', 'hooks', 'digital-post') and not coalesce(public.qorpera_folder_path_reserved(v_key), false) then return new; end if;
+	if tg_op = 'INSERT' and v_key = public.qorpera_folder_key(new.slug) then
+		new.folder_root := 'surfaces/' || new.slug;
+		return new;
+	end if;
+	raise exception 'A page cannot show the folder %. Choose another one, such as surfaces/%', left(btrim(new.folder_root), 100), new.slug using errcode = '22023';
 end $$;
 create trigger qorpera_surface_folder_kept_out before insert or update of folder_root on public.qorpera_surfaces
 	for each row when (new.folder_root is not null) execute function public.qorpera_surface_folder_kept_out();
@@ -77,3 +81,19 @@ create trigger qorpera_surface_change_for_members before insert or update of rec
 	for each row when (new.reconciled_patch_manifest is not null) execute function public.qorpera_surface_change_for_members();
 revoke all on function public.qorpera_surface_folder_kept_out(), public.qorpera_surface_patch_for_members(text, jsonb), public.qorpera_surface_change_for_members()
 	from public, anon, authenticated, service_role, qorpera_secret_broker;
+
+-- WHY: what was staged before this rule would still go live by itself. It is put aside with its reason, and its session can stage it anew without the file.
+do $$
+declare v_change record;
+begin
+	for v_change in select change.id, change.profile_id, change.session_id, change.title, public.qorpera_surface_patch_for_members(surface.folder_root, change.patch_manifest) as path
+		from public.qorpera_surface_changes as change join public.qorpera_surface_sessions as session on session.id = change.session_id and session.applies_directly join public.qorpera_surfaces as surface on surface.id = change.surface_id
+		where change.kind = 'folder_patch' and change.status in ('staged', 'conflicted') and public.qorpera_surface_patch_for_members(surface.folder_root, change.patch_manifest) is not null loop
+		update public.qorpera_surface_changes set status = 'discarded', discard_category = 'other', discard_reason = left(v_change.path, 200) || ' is for members to decide', resolved_at = clock_timestamp() where id = v_change.id;
+		insert into public.qorpera_surface_session_messages(profile_id, session_id, author_kind, body, change_id)
+		values (v_change.profile_id, v_change.session_id, 'system', 'Discarded change: ' || v_change.title || ' (' || left(v_change.path, 200) || ' is for members to decide)', v_change.id);
+		perform public.qorpera_evaluate_surface_session_lifecycle(v_change.session_id);
+	end loop;
+	update public.qorpera_surface_reconciliations as brought set expires_at = clock_timestamp() from public.qorpera_surfaces as surface
+	where surface.id = brought.surface_id and surface.applies_directly and brought.expires_at > clock_timestamp() and public.qorpera_surface_patch_for_members(surface.folder_root, brought.reconciled_patch_manifest) is not null;
+end $$;

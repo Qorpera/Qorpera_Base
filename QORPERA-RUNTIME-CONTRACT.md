@@ -745,8 +745,11 @@ The automatic review (2026-09-25 amendment) is unchanged:
   > session changes it in its own copy; `company/desk` is the company's, and
   > there the rule holds. A new folder is saved as one, so one that holds such a
   > file is refused whole. A change the platform lands by itself, without a
-  > member's yes, follows the same rule: it is refused when it is staged. A
-  > page's folder is never in `QorperaOS/` or `code/`.
+  > member's yes, follows the same rule: it is refused when it is staged. The
+  > file's name alone counts. A page's folder is never in `QorperaOS/`, `code/`,
+  > `members/`, `bank/`, `hooks/` or `digital-post/`, nor in a place the folder
+  > keeps for itself; a page that is only named like one gets
+  > `surfaces/<name>/`.
   >
   > Still written by coding sessions: `QorperaOS/surfaces/<name>/lessons.md`,
   > which later sessions on that page read; a file that a member's `CLAUDE.md`
