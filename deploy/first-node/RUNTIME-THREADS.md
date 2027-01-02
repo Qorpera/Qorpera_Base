@@ -64,6 +64,20 @@ where thread.profile_id = '<company id>' order by thread.number;
 Worked: `rounds` is 1, `checkouts` is the number of the company's things with a repository, `now` is `working`. `rounds` is 1 and
 `checkouts` stays 0 while it is `working`: the coding executor does not know threads. Switch off (step 5) and release it.
 
+### Letters to people outside
+
+They are off until they are switched on for this one company. Threads that are switched off and on again begin without them.
+
+```sql
+select public.qorpera_switch_thread_letters('<company id>', true);
+```
+
+Worked: a time comes back. From the next round on its threads may write, and hear who wrote to the company and about what. A first letter
+to anybody waits for a member's yes. `Letters stay off`: the platform tells nobody of agreements by mail at the moment; that comes first.
+While that mail has a fault, letters stay on and each one is refused until the fault is over.
+
+Off again, for this company alone: the same call with `false`. What waits for a yes stays where it is, and a yes sends nothing.
+
 ## 4. Watching
 
 The query above, whenever one likes. `thread_id` goes into these:

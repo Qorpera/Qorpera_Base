@@ -19,6 +19,7 @@ $$;
 create function pg_temp.lw_letters_on(p_on boolean) returns void language plpgsql as $$
 begin
 	execute format('create or replace function public.qorpera_agreement_mails_on() returns boolean language sql stable security definer set search_path = '''' as ''select %s''', p_on::text);
+	update public.qorpera_fill_places_companies set letters_from = clock_timestamp() where profile_id = pg_temp.clp_company();
 end $$;
 select pg_temp.base_claims('service_role');
 update public.qorpera_mail_settings set domain = 'mail.example.test', enabled = true, sending = true;

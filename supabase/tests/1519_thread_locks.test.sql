@@ -198,6 +198,7 @@ insert into pg_temp.tl_rows select 'public.qorpera_mail_settings', to_jsonb(kept
 do $$
 declare v_hook uuid := extensions.gen_random_uuid(); v_box uuid := extensions.gen_random_uuid(); v_environment constant uuid := (select environment_id from public.qorpera_company_cofounders where profile_id = pg_temp.clp_company()); v_at constant timestamptz := clock_timestamp();
 begin
+	update public.qorpera_fill_places_companies set letters_from = v_at where profile_id = pg_temp.clp_company();
 	perform set_config('session_replication_role', 'replica', true);
 	update public.qorpera_mail_settings set domain = 'mail.example.test', enabled = true, sending = true;
 	insert into public.qorpera_event_hooks select (jsonb_populate_record(null::public.qorpera_event_hooks, jsonb_build_object('id', v_hook, 'profile_id', pg_temp.clp_company(), 'environment_id', v_environment,

@@ -214,6 +214,11 @@ begin
 	if p_head is not null then perform pg_temp.tr_tries((pg_temp.tr_hand_in('shop')).session_id, 'passed', 'I saw it.'); end if;
 	perform pg_temp.tr_pass();
 end $$;
+create function pg_temp.tr_letters_on() returns void language plpgsql as $$
+begin
+	execute 'create or replace function public.qorpera_agreement_mails_on() returns boolean language sql stable security definer set search_path = '''' as ''select true''';
+	update public.qorpera_fill_places_companies set letters_from = clock_timestamp() where profile_id = pg_temp.clp_company();
+end $$;
 savepoint tr_ready;
 
 do $$
@@ -590,6 +595,7 @@ begin
 	insert into public.qorpera_company_mailboxes(id, hook_id, profile_id, environment_id, local_part, created_by_user_id) values (v_box, v_hook, pg_temp.clp_company(), v_environment, 'hello', pg_temp.cis_dana());
 	set local session_replication_role = origin;
 	v_binding := pg_temp.tr_starts();
+	perform pg_temp.tr_letters_on();
 	v := pg_temp.tr_calls(v_binding, 'qorpera_send_agent_mail', '{"p_call_id":"m1","p_request":{"from":"hello","to":["somebody@example.com"],"subject":"A time for your bike","text":"Hello."}}');
 	perform pg_temp.base_assert(v ->> 'error' = 'The company has never written to that address; the first letter to it needs a member''s yes', '20: a thread''s first letter to somebody asks a member: ' || v::text);
 	set local session_replication_role = replica;
@@ -607,7 +613,7 @@ begin
 	v := pg_temp.tr_calls(v_binding, 'qorpera_send_agent_mail', '{"p_call_id":"m2","p_request":{"from":"hello","to":["somebody@example.com"],"subject":"A time for your bike","text":"Hello."}}');
 	perform pg_temp.base_assert(v ->> 'error' is null and (select count(*) = 1 from public.qorpera_company_mail_outbox as mail where mail.run_id = (v_binding ->> 'runId')::uuid), '20: whom the company has written to gets a letter: ' || v::text);
 	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
-	perform pg_temp.base_assert(v #> '{letters,0}' @> '{"mailbox":"hello@mail.example.test","from":null,"subject":null}' and v -> 'mailboxes' = '["hello@mail.example.test"]', '20: it hears that a letter came, and to which mailbox: ' || v::text);
+	perform pg_temp.base_assert(v #> '{letters,0}' @> '{"mailbox":"hello@mail.example.test","from":"somebody@example.com","subject":"Flat tyre"}' and v -> 'mailboxes' = '["hello@mail.example.test"]', '20: it sees who wrote and about what: ' || v::text);
 	update public.qorpera_company_mail_outbox set recipients_cc = '{copy@example.com}';
 	v := pg_temp.tr_calls(v_binding, 'qorpera_thread_turn');
 	perform pg_temp.base_assert(v #> '{sentLetters,0}' @> '{"to":["somebody@example.com","copy@example.com"],"subject":"A time for your bike"}' and jsonb_array_length(v -> 'sentLetters') = 1, '20: and what it has sent: ' || (v -> 'sentLetters')::text);
