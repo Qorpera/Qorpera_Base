@@ -162,6 +162,7 @@ begin
 	end loop;
 	if jsonb_array_length(coalesce(v_claimed -> 'automations', '[]')) > 0 then perform pg_temp.pd_says('a check-in is due'); end if;
 	while v_empty < 3 loop
+		perform pg_temp.tr_host_seen();
 		v := pg_temp.cis_service('select public.qorpera_claim_coding_session(''exec-1461'', 60)');
 		if v is null then v_empty := v_empty + 1; continue; end if;
 		v_empty := 0;

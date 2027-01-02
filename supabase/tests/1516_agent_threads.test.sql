@@ -1,5 +1,12 @@
 -- @fixture 1481_a_stranger_tries_it.test.sql until "select pg_temp.cis_service(format('select public.qorpera_service_bootstrap_company_surfaces("
 
+select pg_temp.st_node() \g /dev/null
+create function pg_temp.tr_host_seen() returns void language sql as $$
+	update public.qorpera_runtime_node_observations set observed_at = clock_timestamp();
+	update public.qorpera_runtime_nodes as node set machine_id_sha256 = executor.nas_machine_id_sha256 from public.qorpera_coding_executors as executor
+	where node.label = 'node-1481' and executor.owner = 'exec-1461' and executor.nas_machine_id_sha256 <> node.machine_id_sha256;
+$$;
+
 create function pg_temp.tr_runtime() returns void language plpgsql as $$
 declare v_bundle public.qorpera_runtime_bundles; v_manifest jsonb;
 begin
@@ -60,6 +67,7 @@ begin
 	perform pg_temp.tr_pass();
 	update public.qorpera_threads set rests_until = null where number <> p_number;
 	perform pg_temp.base_assert((pg_temp.tr_thread(p_number)).due is not null, 'a round is due: ' || to_jsonb(pg_temp.tr_thread(p_number))::text || E'\n' || coalesce(pg_temp.tr_talk(p_number), ''));
+	perform pg_temp.tr_host_seen();
 	v := pg_temp.cis_service('select public.qorpera_claim_coding_session(''exec-1461'', 60)');
 	perform pg_temp.base_assert(v is null and (pg_temp.tr_round(p_number)).ended_at is null and (pg_temp.tr_thread(p_number)).due is null, 'one claim opens the round: ' || to_jsonb(pg_temp.tr_thread(p_number))::text);
 	v := pg_temp.cis_service('select public.qorpera_claim_coding_session(''exec-1461'', 60)');
