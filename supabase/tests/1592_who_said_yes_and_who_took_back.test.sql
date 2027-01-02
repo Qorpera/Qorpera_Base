@@ -75,6 +75,9 @@ begin
 	perform pg_temp.wt_is('3: of what was taken back before this was kept, the same is read from what was asked for', pg_temp.wt_decided(v_change.id), 'yes by Dana, taken back by Kim');
 	delete from public.qorpera_surface_jobs where surface_id = pg_temp.tb_shop() and kind = 'undo_change';
 	perform pg_temp.wt_is('3: and what nobody knows is not known', pg_temp.wt_decided(v_change.id), 'yes by Dana, taken back by nobody known at no known time');
+	create or replace function public.qorpera_change_has_a_yes(p_change public.qorpera_surface_changes) returns boolean language sql stable security definer set search_path = '' as 'select true';
+	delete from public.qorpera_surface_jobs where surface_id = pg_temp.tb_shop() and kind = 'land_change';
+	perform pg_temp.wt_is('3: the minute it was gone is never given as the minute of the yes', pg_temp.wt_decided(v_change.id), 'yes by Dana at no known time, taken back by nobody known at no known time');
 end $$;
 rollback to savepoint wt_ready;
 
