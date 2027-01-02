@@ -3,6 +3,7 @@ import {
 	THREAD_ENTRY_KINDS,
 	THREAD_HAND_IN_STATES,
 	THREAD_LIMITS,
+	THREAD_NAMES_FROM,
 	THREAD_NOW,
 	THREAD_STATES,
 	THREAD_WISH_ANSWERS,
@@ -40,10 +41,12 @@ function parseSpeaker(value: unknown): ThreadSpeaker {
 
 export function parseThread(value: unknown): ThreadSummary {
 	const input = cloudRecord(value, "thread");
+	const nameFrom = known(input.nameFrom, THREAD_NAMES_FROM);
 	return {
 		threadId: cloudUuid(input.threadId, "thread"),
 		number: count(input.number, "thread"),
 		name: words(input.name, "thread name"),
+		...(nameFrom ? { nameFrom } : {}),
 		goal: words(input.goal, "thread goal"),
 		sign: text(input.sign, "thread sign"),
 		state: oneOf(input.state, THREAD_STATES, "thread state"),
