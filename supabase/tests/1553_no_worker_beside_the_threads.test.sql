@@ -6,6 +6,7 @@ create function pg_temp.nw_sent(p_talk jsonb, p_key text, p_brief jsonb) returns
 	select coalesce(pg_temp.cwf_problem(answer), answer #>> '{units,0,outcome}') from pg_temp.cwf_dispatch(p_talk, p_key, p_brief) as answer
 $$;
 create function pg_temp.nw_threads(p_on boolean) returns void language sql as $$
+	select set_config('qorpera.threads_looked_at', pg_temp.clp_company()::text, true);
 	update public.qorpera_fill_places_companies set threads_from = case when p_on then clock_timestamp() end where profile_id = pg_temp.clp_company()
 $$;
 create function pg_temp.nw_is(p_what text, p_got text, p_wanted text) returns void language sql as $$
@@ -67,4 +68,77 @@ begin
 	perform pg_temp.nw_is('3: does not go on beside the threads', pg_temp.cwf_problem(pg_temp.c4_followup(v_talk, 'on-go-on-with-it', v_folder, 'One more thing.')), pg_temp.nw_words());
 	perform pg_temp.nw_threads(false);
 	perform pg_temp.cwf_saved(pg_temp.c4_followup(v_talk, 'off-go-on-with-it', v_folder, 'One more thing.'), '3: and does without them');
+end $$;
+rollback to savepoint nw_ready;
+
+create function pg_temp.nw_claimed(p_worker uuid) returns text language plpgsql as $$
+declare v_claim jsonb;
+begin
+	perform pg_temp.base_claims('service_role');
+	v_claim := public.qorpera_claim_coding_session('exec-1461', 60);
+	return coalesce(nullif(v_claim ->> 'workerId', p_worker::text), case when v_claim is not null then 'claimed' else 'nothing' end);
+end $$;
+create function pg_temp.nw_worker(p_worker uuid) returns text language sql as $$
+	select concat_ws(', ', worker.state, session.phase, worker.completion_state, worker.result ->> 'reason') from public.qorpera_runtime_workers as worker join public.qorpera_coding_sessions as session on session.worker_id = worker.id where worker.id = p_worker
+$$;
+create function pg_temp.nw_switch() returns text language plpgsql as $$
+begin
+	perform pg_temp.nw_threads(true);
+	return 'on';
+exception when sqlstate '55000' then return sqlerrm; end $$;
+savepoint nw_turns;
+
+do $$
+declare v_talk jsonb; v_worker constant uuid := extensions.gen_random_uuid(); v_turn jsonb; v_token uuid; v_title text; v_waits text; v_told jsonb;
+begin
+	perform pg_temp.nw_interface('planner', 'tools/mono', 'apps/planner');
+	perform pg_temp.nw_threads(false);
+	v_talk := pg_temp.cwf_post(pg_temp.cwf_alice(), 'Build it');
+	perform pg_temp.nw_is('4: a worker is sent before the threads', pg_temp.nw_sent(v_talk, 'sent-before', pg_temp.nw_coding('tools', 'mono', 'codex') || jsonb_build_object('id', v_worker)), 'saved');
+	select worker.title into v_title from public.qorpera_runtime_workers as worker where worker.id = v_worker;
+	v_waits := format('Threads stay off. Wait until "%s" (Alice, in tools/mono) has finished: what it makes goes past the hand-in', v_title);
+	perform pg_temp.nw_is('4: an executor takes it', pg_temp.nw_claimed(v_worker), 'claimed');
+	perform pg_temp.nw_is('4: then the switch waits for it', pg_temp.nw_switch(), v_waits);
+	select session.lease_token into v_token from public.qorpera_coding_sessions as session where session.worker_id = v_worker;
+	perform pg_temp.base_claims('service_role');
+	perform public.qorpera_defer_coding_session(v_worker, v_token, 'NO_MACHINE');
+	update public.qorpera_coding_sessions set claim_after = null where worker_id = v_worker;
+	v_turn := pg_temp.cwf_coding_turn(v_worker);
+	perform pg_temp.nw_is('4: also while it works', pg_temp.nw_switch(), v_waits);
+	perform pg_temp.nw_done(v_turn, v_worker);
+	perform pg_temp.nw_is('4: not any more when it has finished', pg_temp.nw_switch(), 'on');
+	perform pg_temp.nw_is('4: and nothing is taken from it', pg_temp.nw_worker(v_worker), 'succeeded, completed, waiting');
+
+	perform pg_temp.cis_member(pg_temp.clp_owner(), format('select public.qorpera_answer_coding_session(%L, %L, %L)', v_worker, 'One more thing.', extensions.gen_random_uuid()));
+	perform pg_temp.nw_is('5: a turn a member asks for afterwards is not begun', pg_temp.nw_claimed(v_worker), 'nothing');
+	perform pg_temp.nw_is('5: and ends', pg_temp.nw_worker(v_worker), 'failed, failed, waiting, company-works-in-threads');
+	perform pg_temp.base_claims('service_role');
+	v_told := public.qorpera_claim_coding_results_file('14610000-0000-4000-8000-0000000000f1', 60);
+	perform pg_temp.nw_is('5: whoever sent it reads why, and where its work is', v_told ->> 'summary', pg_temp.nw_words() || '. This turn did not begin, and what was made before is on the branch '
+		|| (select session.branch from public.qorpera_coding_sessions as session where session.worker_id = v_worker) || '.');
+	perform pg_temp.nw_is('5: the turn is settled', (select turn.outcome ->> 'state' from public.qorpera_coding_session_turns as turn where turn.worker_id = v_worker and turn.sequence = 2), 'failed');
+end $$;
+rollback to savepoint nw_turns;
+
+do $$
+declare v_talk jsonb; v_mono constant uuid := extensions.gen_random_uuid(); v_scripts constant uuid := extensions.gen_random_uuid(); v_session public.qorpera_coding_sessions%rowtype;
+begin
+	perform pg_temp.nw_interface('planner', 'tools/mono', 'apps/planner');
+	perform pg_temp.nw_threads(false);
+	v_talk := pg_temp.cwf_post(pg_temp.cwf_alice(), 'Build it');
+	perform pg_temp.nw_is('6: one waits for an executor', pg_temp.nw_sent(v_talk, 'sent-before', pg_temp.nw_coding('tools', 'mono', 'codex') || jsonb_build_object('id', v_mono)), 'saved');
+	perform pg_temp.nw_is('6: the switch does not wait for that', pg_temp.nw_switch(), 'on');
+	perform pg_temp.nw_is('6: it is not begun', pg_temp.nw_claimed(v_mono), 'nothing');
+	perform pg_temp.nw_is('6: and ends', pg_temp.nw_worker(v_mono), 'failed, failed, waiting, company-works-in-threads');
+	perform pg_temp.nw_is('6: with why', (select worker.result ->> 'summary' from public.qorpera_runtime_workers as worker where worker.id = v_mono), pg_temp.nw_words() || '. This turn did not begin.');
+
+	perform pg_temp.nw_is('7: one in a repository that no thread hands in', pg_temp.nw_sent(v_talk, 'sent-beside', pg_temp.nw_coding('tools', 'scripts', 'codex') || jsonb_build_object('id', v_scripts)), 'saved');
+	perform pg_temp.nw_is('7: is begun as it was', pg_temp.nw_claimed(v_scripts), 'claimed');
+	perform pg_temp.nw_threads(false);
+	perform pg_temp.nw_is('7: and the switch does not wait for it', pg_temp.nw_switch(), 'on');
+
+	select session.* into v_session from public.qorpera_coding_sessions as session where session.worker_id = v_mono;
+	perform pg_temp.base_assert(public.qorpera_coding_lands_beside_threads(v_session), '8: a worker''s own');
+	v_session.surface_session_id := extensions.gen_random_uuid();
+	perform pg_temp.base_assert(not public.qorpera_coding_lands_beside_threads(v_session), '8: a session of the app puts nothing on main by itself');
 end $$;
