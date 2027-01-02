@@ -89,6 +89,7 @@ declare v_case record; v_got text;
 begin
 	perform pg_temp.mr_outside(1, 1);
 	for v_case in select * from (values
+		('a routine that was paused', 'update public.qorpera_cloud_routines set status = ''paused'''),
 		('a routine that has ended', 'update public.qorpera_cloud_routines set expires_at = clock_timestamp() - interval ''1 day'''),
 		('one that moved on', 'update public.qorpera_cloud_routines set current_version = current_version + 1'),
 		('a mailbox whose hook is gone', 'update public.qorpera_event_hooks set status = ''removed'', removed_at = clock_timestamp()'),
@@ -136,6 +137,25 @@ begin
 	perform pg_temp.mr_outside(2, 2);
 	perform pg_temp.mr_is('7: with its runs used up, the next letter has nobody', pg_temp.mr_has(public.qorpera_threads_letters(pg_temp.clp_company(), 8)), 'Letter 1: Alice, Answers the post; Letter 2: nobody');
 	perform pg_temp.mr_is('7: and wakes nobody', right(pg_temp.mr_wakes(), 1), '0');
+	update public.qorpera_cloud_routines set status = 'active' where id = '15520000-0000-4000-8000-0000000000e1';
+	update public.qorpera_event_listener_cursors set active = true where routine_id = '15520000-0000-4000-8000-0000000000e1';
+	perform pg_temp.mr_outside(4, 4);
+	perform pg_temp.mr_is('7: nor before the routine is marked as ended', pg_temp.mr_has(public.qorpera_threads_letters(pg_temp.clp_company(), 8)) || ' | ' || right(pg_temp.mr_wakes(), 1), 'Letter 1: Alice, Answers the post; Letter 2: nobody; Letter 4: nobody | 0');
+	update public.qorpera_cloud_routines set max_occurrences = 2 where id = '15520000-0000-4000-8000-0000000000e1';
+	perform pg_temp.mr_is('7: one run more, and it has the letter', pg_temp.mr_has(public.qorpera_threads_letters(pg_temp.clp_company(), 8)) || ' | ' || right(pg_temp.mr_wakes(), 1), 'Letter 1: Alice, Answers the post; Letter 2: nobody; Letter 4: Alice, Answers the post | 1');
+end $$;
+rollback to savepoint mr_start;
+
+do $$
+begin
+	perform pg_temp.mr_outside(1, 1);
+	update public.qorpera_cloud_routines set expires_at = clock_timestamp() where id = '15520000-0000-4000-8000-0000000000e1';
+	perform pg_sleep(0.01);
+	perform pg_temp.mr_outside(2, 2);
+	perform pg_temp.mr_is('8: a letter from before the routine''s end is still its own, and one from after it is not', pg_temp.mr_has(public.qorpera_threads_letters(pg_temp.clp_company(), 8)), 'Letter 1: Alice, Answers the post; Letter 2: nobody');
+	perform pg_temp.mr_is('8: and that is how the step does it', pg_temp.mr_wakes(), 'due, 1');
+	perform pg_temp.base_assert(position('and public.qorpera_routine_occurrence_count(new.routine_id) >= v_routine.max_occurrences then' in pg_get_functiondef('public.qorpera_routine_occurrence_lifecycle()'::regprocedure)) > 0
+		and position('if v_routine.expires_at is not null and new.scheduled_for >= v_routine.expires_at then' in pg_get_functiondef('public.qorpera_routine_occurrence_lifecycle()'::regprocedure)) > 0, '9: the text that every release reads stands');
 end $$;
 rollback to savepoint mr_start;
 
