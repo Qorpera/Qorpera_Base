@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { CloudSurfacesError } from "@qorpera/cloud-client/surfaces";
 import type {
 	CompanyCodeRepositorySummary,
@@ -1322,6 +1324,13 @@ describe("reviewing website proposals", () => {
 			await options.press("options:cards:tone");
 			expect(doubts(options.view.el)).toEqual(["It does not hold: another agent saw the same"]);
 			options.done();
+		});
+
+		it("never cuts a sentence at the press, however long the titles are", () => {
+			const styles = readFileSync(resolve(import.meta.dirname, "../src/styles/surfaces.css"), "utf8");
+			const notes = styles.match(/[^\n]*\.surface-site-publish-idle > \.surface-site-note [^\n]*/g) ?? [];
+			expect(notes.length).toBeGreaterThan(0);
+			expect(notes.filter((rule) => /(?<!-)\bheight:|overflow: hidden|line-clamp/.test(rule))).toEqual([]);
 		});
 
 		it("switches on the version somebody chooses", async () => {
