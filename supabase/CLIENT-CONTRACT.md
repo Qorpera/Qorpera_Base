@@ -2835,6 +2835,13 @@ Five calls for signed-in members of the company; the shapes are `ThreadsPage`, `
   the detail `changed` when it does not wait any more or is not what was shown. `qorpera_discard_surface_session` refuses all of it.
 - The yes, publishing and taking back are the calls that exist, with the `sessionId` or `changeId` of the hand-in. A hand-in taken back or
   refused can be brought back with `qorpera_undo_surface_change`; it waits for a yes again, and is refused (`55000`) while newer work of the thread waits there.
+- `qorpera_say_to_threads(p_profile_id, p_client_id, p_says)` (`20261001524600`): one word of a person to every thread that lives, 1 to 600 characters. Who pays for the
+  company's own work now may say it, and its owners and admins (`maySay`); anybody else is `42501`, also who still pays for an old thread. It wakes no thread and stands until
+  `qorpera_take_back_standing_word(p_word_id)`, by those same and by the one who said it (`mayTakeBack` on each word). At most 12 stand at a time (`54000`), and what stands already is not
+  said again (`23505`). The same `p_client_id` answers the same.
+- `qorpera_read_standing_words(p_profile_id)`: `words` that stand, the newest last, and the last ten `takenBack`, the newest first. `heard` of `of` counts the threads that live now; for a word
+  that was taken back it counts who has heard that. `takenBack` is `{by, at, left}`: with `left` true nobody took it back, but `by`, who said it, has left the company.
+  In a thread each of its lines carries `standing: {wordId, over}`; `over` is true on the line that says it does not hold any more, so a page never reads that from the words.
 - A page hears changes on the live topic `threads`. `qorpera_read_company_sessions` lists no hand-ins: a thread at work is one row, and so is a stranger.
 
 ### The company as its sessions (20261001523500_company_as_sessions)

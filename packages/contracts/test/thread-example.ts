@@ -1,4 +1,5 @@
 import type {
+	StandingWord,
 	ThreadCallName,
 	ThreadCalls,
 	ThreadClaim,
@@ -136,6 +137,14 @@ const turn: ThreadTurn = {
 	letters: [{ at: at(0), mailbox: "hello@example.invalid", from: "kim@example.invalid", subject: "Flat tyre" }],
 	mailboxes: ["hello@example.invalid"],
 	company: null,
+	standing: [
+		{
+			wordId: id(20),
+			says: "We do not repair children's bikes any more.",
+			by: "Dana",
+			at: "2027-01-01T09:00:00.000Z",
+		},
+	],
 };
 
 const summary: ThreadSummary = {
@@ -182,8 +191,20 @@ const entry: ThreadEntry = {
 	says: "Make the button bigger.",
 	handInId: siteHandIn,
 	about: null,
+	standing: null,
 	question: null,
 	found: null,
+};
+
+const standingWord: StandingWord = {
+	wordId: id(20),
+	says: "We do not repair children's bikes any more.",
+	by: "Dana",
+	at: "2027-01-01T09:00:00.000Z",
+	heard: 5,
+	of: 8,
+	takenBack: null,
+	mayTakeBack: true,
 };
 
 export const threadExample = {
@@ -351,6 +372,7 @@ export const threadExample = {
 					says: "Are you open every day?",
 					handInId: null,
 					about: null,
+					standing: null,
 					question: { askId: question, options: [], answeredBy: 13 },
 					found: null,
 				},
@@ -363,6 +385,7 @@ export const threadExample = {
 					says: "Tuesdays we are closed.",
 					handInId: null,
 					about: null,
+					standing: null,
 					question: null,
 					found: null,
 				},
@@ -375,6 +398,7 @@ export const threadExample = {
 					says: siteOnPage.title,
 					handInId: siteHandIn,
 					about: null,
+					standing: null,
 					question: null,
 					found: null,
 				},
@@ -387,6 +411,7 @@ export const threadExample = {
 					says: "People cannot pick their wheel size alone.",
 					handInId: null,
 					about: null,
+					standing: null,
 					question: null,
 					found: {
 						says: "People know their wheel size and can pick it alone.",
@@ -418,5 +443,21 @@ export const threadExample = {
 	qorpera_refuse_hand_in: {
 		args: { p_hand_in_id: siteHandIn, p_shown: { [id(19)]: "b".repeat(40) }, p_reason: "Too loud." },
 		answer: { handInId: siteHandIn, state: "dropped" },
+	},
+	qorpera_say_to_threads: {
+		args: { p_profile_id: profile, p_client_id: id(21), p_says: "We do not repair children's bikes any more." },
+		answer: standingWord,
+	},
+	qorpera_take_back_standing_word: {
+		args: { p_word_id: id(20) },
+		answer: {
+			...standingWord,
+			takenBack: { by: "Dana", at: "2027-01-02T09:00:00.000Z", left: false },
+			mayTakeBack: false,
+		},
+	},
+	qorpera_read_standing_words: {
+		args: { p_profile_id: profile },
+		answer: { schema: "qorpera.standing-words/v1", words: [standingWord], takenBack: [], maySay: true },
 	},
 } satisfies { readonly [Name in ThreadCallName]: Pick<ThreadCalls[Name], "args" | "answer"> };

@@ -246,6 +246,7 @@ end $$;
 create temporary table p13_deferred(relname text, conname text, reason text not null, primary key (relname, conname))
 	on commit drop;
 insert into p13_deferred values
+	('qorpera_profile_members', 'qorpera_thread_standing_member_left', 'After a delete only (20261001524600); the folder core inserts members (qorpera_folder_company_open) and never deletes one, so it does not run at the commit of a folder transaction.'),
 	('qorpera_company_files', 'qorpera_live_hint', 'The live hint (20260930653000): once per company and readers'' class in the transaction, the members by key and an insert into realtime.messages, under a 20 ms lock budget with every error caught; a later row of the class is a string search. It never fails or holds the commit.'),
 	('qorpera_profile_staff', 'qorpera_live_hint', 'The live hint (20260930653000): once per company and readers'' class in the transaction, the agent by key, the members by key and an insert into realtime.messages, under a 20 ms lock budget with every error caught; a later row of the class is a string search. It never fails or holds the commit.'),
 	('qorpera_profile_staff', 'qorpera_profile_staff_source_entry', 'A foreign key to the old path entries; a folder-v2 agent row has a folder path and so no source path (the table''s folder check), so it checks nothing.'),
