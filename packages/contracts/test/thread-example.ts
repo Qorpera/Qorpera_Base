@@ -81,6 +81,8 @@ const turn: ThreadTurn = {
 		threadId: thread,
 		number: 1,
 		name: "Booking",
+		nameFrom: "agent",
+		nameWanted: false,
 		goal: "Somebody with a broken bike gets a time today, alone, on a phone.",
 		sign: "A stranger books a time without help.",
 	},
@@ -201,6 +203,7 @@ const summary: ThreadSummary = {
 	threadId: thread,
 	number: 1,
 	name: "Booking",
+	nameFrom: "agent",
 	goal: turn.thread.goal,
 	sign: turn.thread.sign,
 	state: "at_work",
@@ -435,6 +438,10 @@ export const threadExample = {
 				},
 			],
 		},
+	},
+	qorpera_thread_names_itself: {
+		args: { p_binding: binding, p_name: "Booking" },
+		answer: { name: "Booking" },
 	},
 	qorpera_thread_leaves: {
 		args: {

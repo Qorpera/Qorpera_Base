@@ -2835,6 +2835,8 @@ Five calls for signed-in members of the company; the shapes are `ThreadsPage`, `
   the detail `changed` when it does not wait any more or is not what was shown. `qorpera_discard_surface_session` refuses all of it.
 - The yes, publishing and taking back are the calls that exist, with the `sessionId` or `changeId` of the hand-in. A hand-in taken back or
   refused can be brought back with `qorpera_undo_surface_change`; it waits for a yes again, and is refused (`55000`) while newer work of the thread waits there.
+- `nameFrom` of a thread (`20261001572000`): who gave it its `name`. `goal`: nobody did, and the name is the first words of its goal, which follow a new goal. `agent`: it named itself, once, in two or three words. `member`: a member did, when it
+  was started or with `qorpera_change_thread`. A new goal leaves a name that was given, and an agent never writes over a member's. A name an agent gave itself is the agent's word: it leads no subject of a mail.
 - `qorpera_say_to_threads(p_profile_id, p_client_id, p_says)` (`20261001524600`): one word of a person to every thread that lives, 1 to 600 characters. Who pays for the
   company's own work now may say it, and its owners and admins (`maySay`); anybody else is `42501`, also who still pays for an old thread. It wakes no thread and stands until
   `qorpera_take_back_standing_word(p_word_id)`, by those same and by the one who said it (`mayTakeBack` on each word). At most 12 stand at a time (`54000`), and what stands already is not
