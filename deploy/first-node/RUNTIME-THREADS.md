@@ -107,6 +107,33 @@ words and the kinds `landed`, `undone` and `dropped` makes it constant.
 
 `qorpera_thread_memory_keys` holds the key that seals each thread's memory. Never print it.
 
+### Its machine
+
+Each thread works on a machine of its own, of the same size as any coding machine. It sleeps between rounds like the others, keeps its disk
+as long as the thread is there, and is removed when the thread has ended. `qorpera_coding_machines.thread_worker_id` says whose it is:
+
+```sql
+select thread.number, thread.name, machine.owner, demand.suspended_at is null as awake, machine.last_used_at
+from public.qorpera_threads as thread join public.qorpera_coding_machines as machine on machine.thread_worker_id = thread.worker_id and machine.removed_at is null
+left join public.qorpera_runtime_node_demands as demand on demand.allocation_id = machine.id
+where thread.profile_id = '<company id>' order by thread.number;
+```
+
+A thread's machine starts or wakes only where one more machine of its size still fits afterwards, so threads never hold the last place of a host.
+A sleeping machine on a host without that room is given up for a new one on another host that has it. The thread then goes on from what the
+database tells it, without its saved conversation. If no host of the company has the room, the round waits and begins by itself once a machine
+has fallen asleep. Nothing that runs is stopped for it, and sessions, builds and strangers who try a hand-in may take the last place. The page
+says `next`, and after 15 minutes `stopped` with "No machine has taken its turn yet".
+
+An operator can let the threads one member pays for share machines again. They then take less room, and each can read what the others keep on the
+machine, their saved conversations and the secrets of running commands included:
+
+```sql
+update public.qorpera_fill_places_companies set threads_share_a_machine = true where profile_id = '<company id>' returning profile_id;
+```
+
+It counts from each thread's next turn after its machine has slept, and so does the way back with `false`.
+
 ## 5. Off
 
 ```sql
