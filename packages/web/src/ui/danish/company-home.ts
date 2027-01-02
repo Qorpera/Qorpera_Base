@@ -288,7 +288,7 @@ export const COMPANY_HOME: Record<string, string> = {
 		"Det bliver først live, når nogen trykker på »Sæt live« bagefter.",
 	"Everybody who can open the page sees it at once.": "Alle, der kan åbne siden, ser det med det samme.",
 	"The page is public, so everybody sees it at once.": "Siden er offentlig, så alle ser det med det samme.",
-	"Only you in the company can see the page so far.": "Kun I i virksomheden kan se siden endnu.",
+	"Only you in the company can see the page so far.": "Siden er endnu kun for jer i virksomheden.",
 	"Approved. It goes live now, for you in the company only.": "Godkendt. Det går live nu, kun for jer i virksomheden.",
 	"Approved, but it could not be put live": "Godkendt, men det kunne ikke sættes live",
 	"Live since {time}, for you in the company only": "Live siden {time}, kun for jer i virksomheden",
