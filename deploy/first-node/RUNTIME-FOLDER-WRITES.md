@@ -154,7 +154,11 @@ and, while its command runs, about two seconds after its last change, as a deskt
   to the new one's name, too: the newer version shows there);
 - a new folder with everything created inside it: one `new_folder` when its contents fit the boundary planner's limits
   (at most 1,000 entries, 64 structured files, and 1 MiB of structured text); otherwise `mkdir` followed by its child
-  units;
+  units.
+  The core takes or refuses such a unit as one, for one path in it, and does not say which. So a `denied` one is opened
+  at the same boundary, one level at a time and eight at most: made empty, its files one by one, each folder in it as one
+  unit again. Only the one with that path is refused and opened further. A folder refused empty, too, is refused itself and
+  goes as one unit again at every later boundary;
 - a deleted folder with everything inside it: one `delete` with `asOfSeq`; a deleted file: `delete`;
 - `mkdir` of an empty folder: `mkdir`.
 

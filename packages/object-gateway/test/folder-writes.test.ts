@@ -566,6 +566,129 @@ describe("writes through the mount", () => {
 		expect((await view.publish()).paths).toEqual([{ path: "locked/x.txt", outcome: "saved" }]);
 	});
 
+	describe("with a file the core refuses in a new folder", () => {
+		const refusing = async (refuse: (path: string) => boolean) => {
+			const f = await fixture();
+			f.core.refuse = refuse;
+			const view = await f.open();
+			const folders = new Set<string>();
+			const made = async (...paths: string[]) => {
+				for (const path of paths) {
+					const parents = path.split("/").slice(0, -1);
+					for (let n = 1; n <= parents.length; n++) {
+						const at = parents.slice(0, n).join("/");
+						if (!folders.has(at)) await view.mkdir(at);
+						folders.add(at);
+					}
+					await write(view, path, path);
+				}
+			};
+			const sent = () =>
+				f.core.commits.map(({ units }) =>
+					units.map(
+						(u) =>
+							`${u.op} ${u.op === "move" ? u.to : u.path}${u.op === "new_folder" ? ` ${u.contents.length}` : ""}`,
+					),
+				);
+			return { ...f, view, made, sent };
+		};
+		const denied = (path: string) => ({ path, outcome: "denied", reason: "denied", kept: true });
+
+		it("saves the others at the same boundary, and names only the refused one", async () => {
+			const f = await refusing((path) => path.endsWith("CLAUDE.md"));
+			await f.made("moved/fine.md", "moved/CLAUDE.md", "other/a.md");
+			const { paths } = await f.view.publish();
+			expect(byPath(paths)).toEqual([
+				{ path: "moved", outcome: "saved" },
+				denied("moved/CLAUDE.md"),
+				{ path: "moved/fine.md", outcome: "saved" },
+				{ path: "other", outcome: "saved" },
+				{ path: "other/a.md", outcome: "saved" },
+			]);
+			expect([...f.core.entries.keys()].sort()).toEqual(["moved", "moved/fine.md", "other", "other/a.md"]);
+			expect(await read(f.view, "moved/CLAUDE.md")).toBe("moved/CLAUDE.md");
+			expect((await f.view.publish()).paths).toEqual([denied("moved/CLAUDE.md")]);
+			f.core.refuse = () => false;
+			expect((await f.view.publish()).paths).toEqual([{ path: "moved/CLAUDE.md", outcome: "saved" }]);
+		});
+
+		it("opens only the folders on the way to it, one level at a time", async () => {
+			const f = await refusing((path) => path === "a/b/c/no.md");
+			const many = (folder: string) => Array.from({ length: 30 }, (_, n) => `${folder}/${n}.md`);
+			await f.made("a/top.md", "a/b/mid.md", "a/b/c/yes.md", "a/b/c/no.md", ...many("a/big"), ...many("a/b/big"));
+			const { paths } = await f.view.publish();
+			expect(paths.filter((entry) => entry.outcome !== "saved")).toEqual([denied("a/b/c/no.md")]);
+			expect(f.core.entries.size).toBe(68);
+			expect(f.sent().map((units) => [...units].sort())).toEqual([
+				["new_folder a 68"],
+				["mkdir a", "new_folder a/b 35", "new_folder a/big 30", "write a/top.md"],
+				["mkdir a/b", "new_folder a/b/big 30", "new_folder a/b/c 2", "write a/b/mid.md"],
+				["mkdir a/b/c", "write a/b/c/no.md", "write a/b/c/yes.md"],
+			]);
+		});
+
+		it("sends a folder that is itself refused as one again, and never opens it twice", async () => {
+			const f = await refusing((path) => path === ".claude" || path.startsWith(".claude/"));
+			await f.made(".claude/settings.json", ".claude/skills/a.md");
+			const all = [
+				denied(".claude"),
+				denied(".claude/settings.json"),
+				denied(".claude/skills"),
+				denied(".claude/skills/a.md"),
+			];
+			expect(byPath((await f.view.publish()).paths)).toEqual(all);
+			const tries = f.core.commits.length;
+			expect(byPath((await f.view.publish()).paths)).toEqual(all);
+			expect(f.sent().slice(tries)).toEqual([["new_folder .claude 3"]]);
+			f.core.refuse = () => false;
+			expect((await f.view.publish()).paths.every((entry) => entry.outcome === "saved")).toBe(true);
+			expect(f.sent().at(-1)).toEqual(["new_folder .claude 3"]);
+		});
+
+		it("names the save that took the others when the last one took nothing", async () => {
+			const f = await refusing((path) => path === ".claude" || path.startsWith(".claude/"));
+			await f.made(".claude/settings.json", "other/a.md");
+			const answers: (string | null)[] = [];
+			const commit = f.core.commit.bind(f.core);
+			f.core.commit = async (...args) => {
+				const answer = await commit(...args);
+				const none = answer.units.every((unit) => unit.outcome !== "saved");
+				answers.push(none ? null : answer.commitId);
+				return none ? { ...answer, commitId: "", seq: null } : answer;
+			};
+			const report = await f.view.publish();
+			expect(answers).toEqual([expect.any(String), null]);
+			expect(report.commitId).toBe(answers[0]);
+			expect(report.seq).not.toBeNull();
+		});
+
+		it("begins anew with a folder made again under the same name", async () => {
+			const f = await refusing((path) => path === ".claude" || path.startsWith(".claude/"));
+			await f.made(".claude/settings.json");
+			await f.view.publish();
+			await f.view.rename({ from: ".claude", to: "kept", noReplace: false });
+			expect((await f.view.publish()).paths.every((entry) => entry.outcome === "saved")).toBe(true);
+			const tries = f.core.commits.length;
+			await f.view.mkdir(".claude");
+			await write(f.view, ".claude/b.md", "b");
+			await f.view.publish();
+			expect(f.sent().slice(tries)).toEqual([["new_folder .claude 1"], ["mkdir .claude", "write .claude/b.md"]]);
+		});
+
+		it("stops after eight levels at one boundary, and goes on at the next", async () => {
+			const deep = Array.from({ length: 12 }, (_, n) => `d${n}`).join("/");
+			const f = await refusing((path) => path.endsWith("no.md"));
+			await f.made(`${deep}/no.md`, `${deep}/yes.md`);
+			await f.view.publish();
+			expect(f.core.commits).toHaveLength(9);
+			expect(f.core.entries.has(`${deep}/yes.md`)).toBe(false);
+			expect((await f.view.publish()).paths.filter((entry) => entry.outcome !== "saved")).toEqual([
+				denied(`${deep}/no.md`),
+			]);
+			expect(f.core.entries.has(`${deep}/yes.md`)).toBe(true);
+		});
+	});
+
 	it("says which rule refused a change and why, as the core names it; the boundary's other changes save", async () => {
 		const { core, open } = await fixture();
 		core.seed([folder("QorperaOS"), folder("QorperaOS/interfaces")]);

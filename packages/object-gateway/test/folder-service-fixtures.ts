@@ -527,7 +527,9 @@ export class FakeCore implements FolderCore {
 			}
 			const credits = (u as CreditedUnit).credits ?? [];
 			if (credits.some((id) => this.endedCommands.has(id))) return no("refused", "command_ended");
-			if (this.refuse(path) || (u.op === "move" && this.refuse(u.from))) return no("denied", "denied");
+			const inside = u.op === "new_folder" ? u.contents.map((c) => `${u.path}/${c.path}`) : [];
+			if (this.refuse(path) || (u.op === "move" && this.refuse(u.from)) || inside.some((p) => this.refuse(p)))
+				return no("denied", "denied");
 			const problem = this.rule(path);
 			if (problem) return { ...no("refused", "structured_rule"), problem };
 			const git = this.gitObjectRules && view && view.kind !== "code_host" ? gitObjectRefusal(u) : null;
