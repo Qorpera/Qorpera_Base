@@ -409,7 +409,10 @@ export function planReleaseCheck(changedFromMaster, releaseDiffFiles = null, opt
 	const enforcedChecks = enforceRuntimeBundleOnStep({ ...planned(byName("checks")), files: unique });
 	const enforcedScripts = enforceRuntimeBundleOnStep({ ...planned(byName("scripts")), files: unique });
 	const dbTestPrefixes = [...new Set(["001", "838", ...(classification?.sqlTests ?? [])])].map((num) => `${num}_`);
-	const dbCommands = [`node scripts/test-hosted-db.mjs --only ${dbTestPrefixes.join(",")}`];
+	const dbCommands = [
+		`node scripts/test-hosted-db.mjs --only ${dbTestPrefixes.join(",")}`,
+		"node scripts/test-runtime-activation-checks.mjs",
+	];
 	if (unique.includes("scripts/test-runtime-bundle-activation.mjs")) {
 		dbCommands.push("node scripts/test-runtime-bundle-activation.mjs");
 	}

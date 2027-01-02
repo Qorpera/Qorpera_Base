@@ -339,6 +339,7 @@ export function buildContainerName(pid, suffix) {
 
 export const HOSTED_DB_SCRIPTS = [
 	"scripts/test-runtime-bundle-activation.mjs",
+	"scripts/test-runtime-activation-checks.mjs",
 	"scripts/test-email-draft-e2e.mjs",
 	"scripts/test-runtime-node-capacity.mjs",
 	"scripts/test-runtime-cpu-allocation-ratio.mjs",
