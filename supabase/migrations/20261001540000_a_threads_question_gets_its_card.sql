@@ -86,9 +86,9 @@ returns jsonb language sql stable security definer set search_path = '' as $$
 		where thread.worker_id = (public.qorpera_run_worker(p_run_id)).id and mail.created_at > clock_timestamp() - interval '7 days' and (mail.status not in ('failed', 'cancelled') or public.qorpera_letter_maybe_out(mail))
 			and mail.attachments = '[]' and coalesce(p_request -> 'attachments', '[]') = '[]'
 			and array(select distinct lower(one) from unnest(p_receivers) as one order by 1) = array(select distinct lower(one) from unnest(case when review.id is null then mail.recipients_to || mail.recipients_cc else public.qorpera_mail_call_recipients(review.action ->> 'arguments') end) as one order by 1)
-			and btrim(p_request ->> 'subject') = btrim(case when review.id is null then mail.subject else first.call ->> 'subject' end)
-			-- WHY: the same short answer to another letter of theirs is an answer, and no second copy.
-			and not coalesce(lower(p_request ->> 'inReplyTo') <> mail.in_reply_to_delivery_id::text, false)
+			and btrim(regexp_replace(p_request ->> 'subject', '\s+', ' ', 'g')) = btrim(regexp_replace(case when review.id is null then mail.subject else first.call ->> 'subject' end, '\s+', ' ', 'g'))
+			-- WHY: the same words may answer a letter of theirs that the first did not answer. A letter that answers nothing is a second copy either way.
+			and (p_request ->> 'inReplyTo' is null or lower(p_request ->> 'inReplyTo') is not distinct from case when review.id is null then mail.in_reply_to_delivery_id::text else lower(first.call ->> 'inReplyTo') end)
 			and case when review.id is null then starts_with(regexp_replace(mail.body, '\s+', ' ', 'g'), written.words || ' Written and sent by ') else written.words = btrim(regexp_replace(first.call ->> 'text', '\s+', ' ', 'g')) end
 		order by mail.created_at desc limit 1) as same
 $$;

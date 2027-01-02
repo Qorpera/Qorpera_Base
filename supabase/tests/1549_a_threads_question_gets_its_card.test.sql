@@ -100,6 +100,9 @@ $$;
 create function pg_temp.qc_promised(p_review uuid) returns text language sql as $$
 	select coalesce(string_agg(agreement.number::text, ',' order by agreement.number), 'none') from public.qorpera_letter_promises as promise join public.qorpera_agreements as agreement on agreement.id = promise.agreement_id where promise.review_id = p_review
 $$;
+create function pg_temp.qc_same(p_binding jsonb, p_call jsonb, p_about text[]) returns text language sql as $$
+	select string_agg((public.qorpera_thread_letter_already((p_binding ->> 'runId')::uuid, public.qorpera_mail_call_recipients(p_call::text), p_call || jsonb_strip_nulls(jsonb_build_object('inReplyTo', asked.about))) is not null)::text, ' ' order by asked.place) from unnest(p_about) with ordinality as asked(about, place)
+$$;
 savepoint qc_ready;
 
 do $$
@@ -404,11 +407,11 @@ begin
 	set local session_replication_role = replica;
 	update public.qorpera_company_mail_outbox set in_reply_to_delivery_id = v_twice.id, body = E'Yes,\n  that is fine.\n\nWritten and sent by Co-Founder, an AI agent working for Bikes.' where id = v_first;
 	set local session_replication_role = origin;
-	perform pg_temp.tl_is('28: the same short answer to another letter of theirs is no copy, to the same one it is, and when nobody can tell as well', (select string_agg((public.qorpera_thread_letter_already((v_binding ->> 'runId')::uuid, array['new@example.com'], v_call || jsonb_strip_nulls(jsonb_build_object('text', 'Yes, that is fine.', 'inReplyTo', asked.about))) is not null)::text, ' ' order by asked.place)
-		from (values (1, v_review.id::text), (2, upper(v_twice.id::text)), (3, null)) as asked(place, about)), 'false true true');
+	perform pg_temp.tl_is('28: the same short answer to another letter of theirs is no copy, to the same one it is, and when it answers nothing as well', pg_temp.qc_same(v_binding, v_call || '{"text":"Yes, that is fine."}', array[v_review.id::text, upper(v_twice.id::text), null]), 'false true true');
 	set local session_replication_role = replica;
 	update public.qorpera_company_mail_outbox set in_reply_to_delivery_id = null, body = E'Hello.\n\nWritten and sent by Co-Founder, an AI agent working for Bikes.' where id = v_first;
 	set local session_replication_role = origin;
+	perform pg_temp.tl_is('28: and what it first wrote by itself it may say again as an answer', pg_temp.qc_same(v_binding, v_call || '{"subject":" A  time for your bike"}', array[v_review.id::text, null]), 'false true');
 	perform pg_temp.qc_status('new@example.com', 'sent', 1);
 	perform pg_temp.base_assert(not (pg_temp.qc_sends(v_binding, 'i6', v_call || '{"text":"Hello. We have found your lamp."}')) ? 'already' and not (pg_temp.qc_sends(v_binding, 'i7', v_call || '{"subject":"Your lamp"}')) ? 'already', '28: another letter goes');
 	perform pg_temp.tl_is('28: which makes three', pg_temp.qc_mails('new@example.com'), '3');
@@ -434,6 +437,10 @@ begin
 	perform pg_temp.tr_dana(format('select public.qorpera_send_letter_corrected(%L, %L, ''Your bike'', ''We come on Thursday.'')', v_review.id, extensions.gen_random_uuid()));
 	v := pg_temp.qc_sends(v_binding, 'k2', v_call);
 	perform pg_temp.base_assert(v #>> '{already,says}' like 'Dana has changed this letter and sent it already, on % UTC. It is on its way. No second one was sent.' and v ->> 'subject' = 'Your bike', '29: what a member has changed and sent does not go in the old words as well: ' || v::text);
+	set local session_replication_role = replica;
+	update public.qorpera_action_reviews set action = jsonb_set(action, '{arguments}', to_jsonb((v_call || jsonb_build_object('inReplyTo', v_review.id))::text)) where id = v_review.id;
+	set local session_replication_role = origin;
+	perform pg_temp.tl_is('29: there it is the letter it first answered that counts', pg_temp.qc_same(v_binding, v_call, array[v_review.id::text, v_review.run_id::text, null]), 'true false true');
 	perform pg_temp.tl_pressed(null, extensions.gen_random_uuid(), 'bo@example.com', 'A time for your bike');
 	set local session_replication_role = replica;
 	update public.qorpera_company_mail_outbox set body = E'Hello.\n\nWritten and sent by Co-Founder, an AI agent working for Bikes.' where 'bo@example.com' = any (recipients_to);
