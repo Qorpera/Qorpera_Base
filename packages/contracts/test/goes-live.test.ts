@@ -10,16 +10,30 @@ const one = {
 	landed: true,
 	takenBack: false,
 };
-const whole = { schema: "qorpera.goes-live/v1", surfaceId: id(3), public: true, goes: [one] };
+const beyond = { first: false, fromGitHub: true, apps: ["The portal"], other: false };
+const whole = {
+	schema: "qorpera.goes-live/v1",
+	surfaceId: id(3),
+	public: true,
+	beyond,
+	goes: [one],
+};
 
 it("reads all that goes live with a page", () => {
-	expect(parseGoesLive(whole)).toEqual({ surfaceId: id(3), public: true, goes: [one] });
+	expect(parseGoesLive(whole)).toEqual({
+		surfaceId: id(3),
+		public: true,
+		beyond,
+		goes: [one],
+	});
 	expect(parseGoesLive({ ...whole, goes: [{ ...one, headSha: null }] }).goes[0]?.headSha).toBeNull();
 });
 
 it.each([
 	["another shape", { ...whole, schema: "qorpera.goes-live/v2" }],
 	["no list", { ...whole, goes: undefined }],
+	["nothing about what else has come", { ...whole, beyond: undefined }],
+	["an app without a name", { ...whole, beyond: { ...beyond, apps: [null] } }],
 	["one entry without its words", { ...whole, goes: [one, { ...one, title: null }] }],
 	[
 		"one entry that does not say whether it was taken back",

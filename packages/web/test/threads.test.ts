@@ -59,6 +59,7 @@ import { fakeClient, previewFrame, storeWith, summary as surface } from "./surfa
 const LIST = threadExample.qorpera_read_threads.answer as ThreadList;
 const PAGE = threadExample.qorpera_read_thread.answer as unknown as Page;
 const THREAD = PAGE.thread.threadId;
+const BEYOND: GoesLive["beyond"] = { first: false, fromGitHub: false, apps: [], other: false };
 const SITE: ThreadHandIn = { ...PAGE.handIns[0]!, wishes: [] };
 const APP: ThreadHandIn = {
 	...SITE,
@@ -183,7 +184,14 @@ function fakeSurfaces(open: Open = shownOnly) {
 	return {
 		answerShownWork: vi.fn(async (_session: string, _shown: object, _yes: boolean, _why?: string) => ({}) as never),
 		yesPutsItLive: vi.fn(async (_session: string, _shown: object, _along: object) => ({}) as never),
-		readGoesLive: vi.fn(async (surfaceId: string): Promise<GoesLive> => ({ surfaceId, public: false, goes: [] })),
+		readGoesLive: vi.fn(
+			async (surfaceId: string): Promise<GoesLive> => ({
+				surfaceId,
+				public: false,
+				beyond: BEYOND,
+				goes: [],
+			}),
+		),
 		putLiveWhatWasShown: vi.fn(async (_surface: string, _shown: object): Promise<void> => undefined),
 		publishSurface: vi.fn(async () => ({}) as never),
 		undoSurfaceChange: vi.fn(async () => ({}) as never),
@@ -3099,6 +3107,7 @@ describe("the list", () => {
 				void surfaces.readGoesLive.mockImplementation(async (surfaceId) => ({
 					surfaceId,
 					public: open,
+					beyond: BEYOND,
 					goes: all,
 				}));
 
@@ -3139,6 +3148,34 @@ describe("the list", () => {
 			expect(surfaces.yesPutsItLive.mock.calls[0]?.[2]).toEqual({ [id(701)]: "1".repeat(40) });
 		});
 
+		it.each([
+			["it was never live", { first: true }, "The page has not been live before, so all of it goes live."],
+			[
+				"GitHub",
+				{ fromGitHub: true },
+				"The page also follows GitHub. What has come from there since last time goes live too.",
+			],
+			[
+				"an app in the same code",
+				{ apps: ["The portal"] },
+				"It shares its code with The portal. What has come from there since last time goes live too.",
+			],
+			["anything else", { other: true }, "Something else has come into the code since last time. It goes live too."],
+			["nothing", {}, ""],
+		])("says what goes live that no change here stands for: %s", async (_what, beside, words) => {
+			await opened(page({ handIns: [SITE] }), {
+				website: OURS,
+				prepare: (surfaces) =>
+					void surfaces.readGoesLive.mockImplementation(async (surfaceId) => ({
+						surfaceId,
+						public: true,
+						beyond: { ...BEYOND, ...beside },
+						goes: [],
+					})),
+			});
+			expect(text(".thread-yes-reach")).toBe(`${words} The page is public, so everybody sees it at once.`.trim());
+		});
+
 		it("takes no yes before it knows all that goes along", async () => {
 			let tell: ((goes: GoesLive) => void) | undefined;
 			const known = new Promise<GoesLive>((done) => {
@@ -3150,7 +3187,7 @@ describe("the list", () => {
 			});
 			const yes = () => all(".thread-yes-acts .btn-primary")[0] as HTMLButtonElement;
 			expect([yes().disabled, text(".thread-yes-may")]).toEqual([true, "Looking at what else goes live with it."]);
-			tell?.({ surfaceId: SITE.thing.surfaceId, public: true, goes: [] });
+			tell?.({ surfaceId: SITE.thing.surfaceId, public: true, beyond: BEYOND, goes: [] });
 			await settle();
 			expect([yes().disabled, document.querySelector(".thread-yes-may")]).toEqual([false, null]);
 			expect(surfaces.readGoesLive).toHaveBeenCalledTimes(1);

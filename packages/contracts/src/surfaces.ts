@@ -1052,6 +1052,12 @@ export function isSurfaceExternalHostUrl(value: unknown): value is string {
 export interface GoesLive {
 	readonly surfaceId: string;
 	readonly public: boolean;
+	readonly beyond: {
+		readonly first: boolean;
+		readonly fromGitHub: boolean;
+		readonly apps: readonly string[];
+		readonly other: boolean;
+	};
 	readonly goes: readonly {
 		readonly changeId: string;
 		readonly sessionId: string;
@@ -1067,9 +1073,19 @@ export function parseGoesLive(value: unknown, label = "goesLive"): GoesLive {
 	const raw = parseRecord(value, label);
 	if (raw.schema !== "qorpera.goes-live/v1" || typeof raw.public !== "boolean" || !Array.isArray(raw.goes))
 		throw new WireValueError(label);
+	const { first, fromGitHub, apps, other } = parseRecord(raw.beyond, `${label}.beyond`);
+	if (
+		typeof first !== "boolean" ||
+		typeof fromGitHub !== "boolean" ||
+		typeof other !== "boolean" ||
+		!Array.isArray(apps) ||
+		!apps.every((title): title is string => typeof title === "string")
+	)
+		throw new WireValueError(`${label}.beyond`);
 	return {
 		surfaceId: parseUuid(raw.surfaceId, `${label}.surfaceId`),
 		public: raw.public,
+		beyond: { first, fromGitHub, apps, other },
 		goes: raw.goes.map((item, index) => {
 			const entry = parseRecord(item, `${label}.goes[${index}]`);
 			if (

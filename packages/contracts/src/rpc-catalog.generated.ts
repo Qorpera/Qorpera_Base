@@ -11,8 +11,8 @@ export interface RpcCatalogEntry {
 export const RPC_CATALOG_META = {
 	migrationCount: 1055,
 	lastMigration: "20261001569000_a_yes_puts_it_live.sql",
-	migrationsSha256: "279664ac05557f3d93ccc57b7db676ff7eace0160e7517d40f8a69ccca9d51e7",
-	rpcCount: 3763,
+	migrationsSha256: "27918a5875a9c98d8b4a9978ae9cf31f052bc51b6b57bd0d2005a67eb109a349",
+	rpcCount: 3764,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3295,6 +3295,7 @@ export const RPC_CATALOG = {
 	qorpera_surface_automation_waits: { overloads: [{ r: ["p_automation_id"], o: [] }], roles: [] },
 	qorpera_surface_backfill_discarded_cleanups: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_base_fingerprint: { overloads: [{ r: ["p_surface"], o: [] }], roles: [] },
+	qorpera_surface_beyond: { overloads: [{ r: ["p_surface"], o: [] }], roles: [] },
 	qorpera_surface_build_fix_take: { overloads: [{ r: ["p_session","p_worker_id","p_sequence"], o: [] }], roles: [] },
 	qorpera_surface_build_hand_back: { overloads: [{ r: ["p_build_id"], o: [] }], roles: [] },
 	qorpera_surface_build_handback_open: { overloads: [{ r: ["p_handback"], o: [] }], roles: [] },
