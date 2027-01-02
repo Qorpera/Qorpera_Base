@@ -196,8 +196,12 @@ export function parseSurfaceVerificationInspection(
 	};
 }
 
-// WHY: the first line the executor writes when our own host could not start the app. No change to the work can mend that.
-const NOT_THE_WORKS_FAULT = "APP_HOST_NOT_AVAILABLE";
+// WHY: first lines of a preview's error that no change to the work can mend: our host, the company's hours, our machines.
+const NOT_THE_WORKS_FAULT: ReadonlySet<string> = new Set([
+	"APP_HOST_NOT_AVAILABLE",
+	"PREVIEW_BUILD_NO_HOURS",
+	"PREVIEW_BUILD_NO_MACHINE",
+]);
 
 export function evaluateDeterministicSurfaceChecks(
 	inspection: SurfaceVerificationInspection,
@@ -237,10 +241,10 @@ export function evaluateDeterministicSurfaceChecks(
 		};
 	}
 
-	const isOurs =
+	const notItsFault =
 		inspection.preview?.status === "failed" &&
-		inspection.preview.errorDetail?.split("\n", 1)[0]?.trim() === NOT_THE_WORKS_FAULT;
-	if (!isOurs && (inspection.preview?.status === "failed" || inspection.preview?.status === "conflicted")) {
+		NOT_THE_WORKS_FAULT.has(inspection.preview.errorDetail?.split("\n", 1)[0]?.trim() ?? "");
+	if (!notItsFault && (inspection.preview?.status === "failed" || inspection.preview?.status === "conflicted")) {
 		return {
 			verdict: "revise",
 			kind: "verify",

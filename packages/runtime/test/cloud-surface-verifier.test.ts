@@ -154,13 +154,21 @@ describe("cloud-surface-verifier", () => {
 			return { result, sentBack: requestVerificationHandback.mock.calls };
 		};
 
-		it("never sends a session back for a fault of ours, however often it is looked at", async () => {
-			for (let time = 0; time < 4; time += 1) {
-				const { result, sentBack } = await verifies({ status: "failed", errorDetail: ours });
-				expect(result).toMatchObject({ skipped: false, verdict: { verdict: "approve" }, handback: null });
-				expect(sentBack).toEqual([]);
-			}
-		});
+		it.each([
+			ours,
+			"PREVIEW_BUILD_NO_HOURS\nThe company has no computer hours left.",
+			"PREVIEW_BUILD_NO_MACHINE\nNo machine was free.",
+			"PREVIEW_BUILD_NO_HOURS",
+		])(
+			"never sends a session back for what it cannot mend, however often it is looked at: %j",
+			async (errorDetail) => {
+				for (let time = 0; time < 4; time += 1) {
+					const { result, sentBack } = await verifies({ status: "failed", errorDetail });
+					expect(result).toMatchObject({ skipped: false, verdict: { verdict: "approve" }, handback: null });
+					expect(sentBack).toEqual([]);
+				}
+			},
+		);
 
 		it("still has the critic look at the work when the fault is ours", async () => {
 			const critic = vi.fn().mockResolvedValue({ verdict: "revise", feedback: "The invoice is missing." });
@@ -182,6 +190,8 @@ describe("cloud-surface-verifier", () => {
 			["failed", theApps],
 			["failed", "APP_HOST_DEPLOY_FAILED_422"],
 			["failed", "PREVIEW_BUILD_FAILED\nThe build said: APP_HOST_NOT_AVAILABLE"],
+			["failed", "PREVIEW_BUILD_FAILED\nPREVIEW_BUILD_NO_HOURS"],
+			["failed", "PREVIEW_BUILD_TOO_LARGE\nToo large."],
 			["failed", null],
 			["conflicted", ours],
 		])("sends it back as before when it is %s with %j", async (status, errorDetail) => {
