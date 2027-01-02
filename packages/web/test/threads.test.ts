@@ -3192,6 +3192,7 @@ describe("the list", () => {
 			});
 			expect(text(".thread-outcome b")).toBe("Approved, not live yet");
 			expect(text(".thread-outcome .thread-yes-note")).toBe("Together with: A map, which already has a yes.");
+			expect(text(".thread-thing li > span")).toBe("Approved, not live yet");
 			await press("Put 2 changes live", ".thread-outcome");
 			expect(surfaces.putLiveWhatWasShown.mock.calls).toEqual([
 				[SITE.thing.surfaceId, { [SITE.changeId!]: "0".repeat(40), [id(701)]: "1".repeat(40) }],
