@@ -1888,6 +1888,17 @@ describe("the website site panel", () => {
 		await store.ensureReconciliation(SURFACE, both);
 		await settle();
 		expect(panel().querySelector('[data-key="retry-preview"]')?.textContent).toBe("Combine them");
+		const { workspaces } = store.state;
+		const space = workspaces[SURFACE]!;
+		const activeSessions = space.activeSessions.map((item) => ({ ...item, originKind: "thread" as const }));
+		store.store.set({ workspaces: { ...workspaces, [SURFACE]: { ...space, activeSessions } } });
+		await settle();
+		expect(panel().querySelector('[data-key="retry-preview"]')).toBeNull();
+		expect(note()).toBe(
+			"Old menu is left out, because it can't be combined with the rest. The thread is mending it.",
+		);
+		store.store.set({ workspaces });
+		await settle();
 		vi.mocked(client.ensureSurfaceReconciliation).mockResolvedValueOnce({
 			...held,
 			status: "queued",

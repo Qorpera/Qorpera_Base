@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+
+import type { StandingWord, StandingWords } from "@qorpera/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CompanyController } from "../src/app/company.ts";
 import { attachCompanySessions, CompanySessions } from "../src/app/company-sessions.ts";
@@ -13,7 +15,9 @@ import {
 	undoneLine,
 	workLine,
 } from "../src/app/company-words.ts";
+import { attachEverybody, Everybody } from "../src/app/everybody.ts";
 import { attachSurfaces } from "../src/app/surfaces-store.ts";
+import { attachThreads, type Threads } from "../src/app/threads.ts";
 import { CompanyHome, type CompanyHomeHost } from "../src/app/views/company-home.ts";
 import { SessionList } from "../src/app/views/session-list.ts";
 import { SessionRail } from "../src/app/views/session-rail.ts";
@@ -29,7 +33,7 @@ import {
 } from "../src/cloud/company-sessions.ts";
 import { linkHref } from "../src/ui/dom.ts";
 import { fixture, id, profileA, staff, stubFigureMotion, team, userA } from "./fixtures.ts";
-import { storeWith, summary } from "./surface-fixtures.ts";
+import { storeWith } from "./surface-fixtures.ts";
 
 const NOW = Date.parse("2027-01-04T12:00:00Z");
 const back = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
@@ -78,6 +82,7 @@ const thing = (changes: Partial<CompanyThing> = {}): CompanyThing => ({
 	tried: false,
 	lastTitle: "Pick a time",
 	lastSummary: "A visitor picks a day.",
+	threadId: null,
 	sessionId: id(200),
 	staffAgentId: null,
 	address: null,
@@ -92,6 +97,7 @@ const day = (changes: Partial<CompanySessionsView["day"]> = {}): CompanySessions
 	undone: [],
 	strangerCan: [],
 	mailsSent: 0,
+	mailsWait: 0,
 	callsMade: 0,
 	serviceActs: 0,
 	browserRuns: 0,
@@ -109,6 +115,8 @@ const wentLive = (changes: Partial<CompanyWentLive> = {}): CompanyWentLive => ({
 	what: ["Prices"],
 	yesBy: userA.id,
 	withoutYes: 0,
+	yours: null,
+	yoursAt: null,
 	...changes,
 });
 const view = (changes: Partial<CompanySessionsView> = {}): CompanySessionsView => ({
@@ -256,7 +264,7 @@ describe("the last 24 hours", () => {
 	it("says that nothing changed for anybody outside when nothing did", () => {
 		const words = dayWords(view().day, names);
 		expect(words.nothing).toBe("As far as Qorpera can see, nothing changed for anybody outside the company.");
-		expect(words.facts).toEqual([{ label: "At work", value: "Nobody", note: "stood still 24 h" }]);
+		expect(words.facts).toEqual([{ label: "The company worked", value: "Not at all", note: "stood still 24 h" }]);
 	});
 
 	it("shows three facts and keeps the rest", () => {
@@ -271,11 +279,25 @@ describe("the last 24 hours", () => {
 		);
 		expect(words.nothing).toBeUndefined();
 		expect(words.facts.map(({ label, value, note }) => [label, value, note])).toEqual([
-			["At work", "20 h 40 min", "stood still 3 h 20 min"],
+			["The company worked", "20 h 40 min", "stood still 3 h 20 min"],
 			["Went live", "Website", "3 changes, you said yes"],
-			["A stranger tried it, and it works", "A stranger can see a price", "and 1 more"],
+			["Tried by another agent, and it works", "A stranger can see a price", "and 1 more"],
+			["Emails", "2 went out", undefined],
 		]);
-		expect(words.more.map(({ value }) => value)).toEqual(["2 went out"]);
+		expect(words.more).toEqual([]);
+	});
+
+	it("counts the yeses of whoever reads, with the time of the last one", () => {
+		const note = (live: readonly CompanyWentLive[]) => dayWords(day({ live }), names, NOW).facts[1]!.note;
+		const at = back(20);
+		expect(note([wentLive({ changes: 1, yours: 1, yoursAt: at })])).toMatch(/^1 change, you said yes \d/);
+		expect(note([wentLive({ changes: 2, yours: 1, yoursAt: at })])).toMatch(
+			/^2 changes, you said yes to 1 of them \S/,
+		);
+		expect(note([wentLive({ changes: 2, yours: 0, yesBy: names.me })])).toBe("2 changes");
+		expect(note([wentLive({ changes: 3, yours: 1, yoursAt: null, withoutYes: 1 })])).toBe(
+			"3 changes, 1 without a yes, you said yes to 1 of them",
+		);
 	});
 
 	it.each([
@@ -283,18 +305,20 @@ describe("the last 24 hours", () => {
 		[{ serviceActs: 3 }, ["In other services", "3 things done"]],
 		[{ browserRuns: 2 }, ["On websites, with a browser", "2 pieces of work"]],
 		[{ mailsSent: 1 }, ["Emails", "1 went out"]],
+		[{ mailsSent: 2, mailsWait: 1 }, ["Emails", "2 went out · 1 waits for your yes"]],
+		[{ mailsWait: 2 }, ["Emails", "2 wait for your yes"]],
 		[{ privateActs: 1 }, ["In members' private talks", "1 thing done there"]],
 		[{ privateActs: 4 }, ["In members' private talks", "4 things done there"]],
 		[{ closed: [{ title: "Website", at: back(9) }] }, ["Closed to the public", "Website"]],
 		[{ live: [wentLive({ opened: true, changes: 0 })] }, ["Opened to everybody", "Website"]],
 		[{ live: [wentLive({ ownHost: true })] }, ["Sent to the company's own host", "Website"]],
 		[{ live: [wentLive()] }, ["Went live", "Website"]],
-		[{ strangerCan: ["A stranger can pay"] }, ["A stranger tried it, and it works", "A stranger can pay"]],
+		[{ strangerCan: ["A stranger can pay"] }, ["Tried by another agent, and it works", "A stranger can pay"]],
 	] as const)("does not say that nothing changed outside when something did: %j", (changed, fact) => {
 		const words = dayWords(day(changed as Partial<CompanySessionsView["day"]>), names);
 		expect(words.nothing).toBeUndefined();
 		expect([...words.facts, ...words.more].map(({ label, value }) => [label, value])).toEqual([
-			["At work", "Nobody"],
+			["The company worked", "Not at all"],
 			fact,
 		]);
 	});
@@ -409,7 +433,11 @@ describe("the read", () => {
 	});
 });
 
-async function opened(facts: CompanySessionsView, host: Partial<CompanyHomeHost> = {}) {
+async function opened(
+	facts: CompanySessionsView,
+	host: Partial<CompanyHomeHost> = {},
+	before?: (company: CompanyController) => void,
+) {
 	const f = fixture();
 	const company = new CompanyController(f.api, profileA, userA.id);
 	company.store.set({
@@ -429,6 +457,7 @@ async function opened(facts: CompanySessionsView, host: Partial<CompanyHomeHost>
 		surfaces.dispose();
 		company.stop();
 	});
+	before?.(company);
 	const home = new CompanyHome(company, {
 		companyName: "Wheelhouse",
 		send: vi.fn(async () => id(77)),
@@ -436,6 +465,8 @@ async function opened(facts: CompanySessionsView, host: Partial<CompanyHomeHost>
 		picture: () => document.createElement("span"),
 		openLogins: vi.fn(),
 		turnCheckInOn: vi.fn(),
+		letters: vi.fn(async () => ({ letters: [], more: false })),
+		answerLetter: vi.fn(async () => undefined),
 		...host,
 	});
 	cleanup.push(() => home.dispose());
@@ -494,7 +525,7 @@ describe("the company's page", () => {
 		expect(cards.map((card) => card.querySelector(".company-thing-line-words")?.textContent)).toEqual([
 			"1 change waits for your yes",
 			"Changed 1 hour ago",
-			"A stranger is trying it",
+			"Another agent is trying it",
 		]);
 		expect(document.querySelector(".company-thing img, .company-thing iframe")).toBeNull();
 		expect(text(".company-thing-words")).toBe("Pick a timeA visitor picks a day.");
@@ -585,15 +616,204 @@ describe("the company's page", () => {
 		]);
 	});
 
+	it("puts what waits and who works first on a phone, and keeps the day first where there is a list beside", async () => {
+		const order = () => [...document.querySelector(".company-home-inner")!.children].map((part) => part.className);
+		const wide = await opened(view());
+		const at = (name: string) => order().indexOf(name);
+		expect(at("company-day")).toBeLessThan(at("company-home-sessions"));
+		vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+		wide.home.update();
+		expect(order().slice(1, 4)).toEqual([
+			"company-home-head",
+			expect.stringContaining("company-still"),
+			"company-home-sessions",
+		]);
+		expect(at("company-day")).toBeLessThan(at("company-ask"));
+	});
+
+	it("opens the letters of the last day where it says that mails went out", async () => {
+		const letter = {
+			letterId: id(900),
+			state: "sent" as const,
+			at: back(60),
+			to: ["kim@example.invalid"],
+			cc: [],
+			subject: "Your flat tyre",
+			text: "Hello Kim",
+			by: "Answers",
+			threadId: null,
+			answers: [],
+			answerIn: null,
+			cut: false,
+			bcc: [],
+		};
+		const letters = vi.fn(async () => ({ letters: [letter], more: false }));
+		const facts = view({
+			day: day({ atWorkSeconds: 600, mailsSent: 3, live: [wentLive()], strangerCan: ["One", "Two"], callsMade: 1 }),
+		});
+		await opened(facts, { letters });
+		const open = [...document.querySelectorAll<HTMLButtonElement>(".company-day button")].find(
+			(item) => item.textContent === "3 went out",
+		)!;
+		expect(letters).not.toHaveBeenCalled();
+		Element.prototype.scrollIntoView = vi.fn();
+		open.click();
+		document.querySelector(".company-letters")!.dispatchEvent(new Event("toggle"));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(letters).toHaveBeenCalledExactlyOnceWith(24, expect.any(AbortSignal));
+		expect(text(".company-letters .letter summary")).toMatch(
+			/^To kim@example\.invalidYour flat tyreSent .* · written by Answers$/,
+		);
+		expect(text(".company-letters .letter-text")).toBe("Hello Kim");
+		expect(text(".company-letters > p")).toBe("2 more went out from a connected mailbox. Their text is there.");
+		expect(document.activeElement?.textContent).toBe("Emails: 3 went out");
+	});
+
+	const standing = (more: Partial<StandingWord> = {}): StandingWord => ({
+		wordId: id(70),
+		says: "We repair children's bikes",
+		by: "Somebody",
+		at: back(1),
+		heard: 1,
+		of: 2,
+		takenBack: null,
+		mayTakeBack: true,
+		...more,
+	});
+	async function withEverybody(words: StandingWords) {
+		let now = words;
+		const client = {
+			read: vi.fn(async () => now),
+			say: vi.fn(async (_clientId: string, says: string) => standing({ says })),
+			takeBack: vi.fn(async (_wordId: string) =>
+				standing({ takenBack: { by: "Somebody", at: back(0), left: false } }),
+			),
+		};
+		const everybody = new Everybody(client, new AbortController().signal);
+		everybody.setActive(true);
+		await vi.advanceTimersByTimeAsync(0);
+		const made = await opened(view(), {}, (controller) => attachEverybody(controller, everybody));
+		made.home.update();
+		const next = (to: StandingWords) => {
+			now = to;
+		};
+		const press = () =>
+			[...document.querySelectorAll<HTMLButtonElement>(".company-ask > .btn")].find(
+				(item) => item.textContent === "Tell everybody",
+			)!;
+		const field = document.querySelector<HTMLTextAreaElement>(".company-ask-input")!;
+		const tell = async () => {
+			press().click();
+			await vi.advanceTimersByTimeAsync(0);
+			made.home.update();
+		};
+		return { ...made, client, field, press, tell, next };
+	}
+	const WORDS: StandingWords = { schema: "qorpera.standing-words/v1", words: [], takenBack: [], maySay: true };
+
+	it("tells everybody what one wrote, and shows how many have heard it", async () => {
+		const { client, field, tell, next } = await withEverybody(WORDS);
+		await tell();
+		expect([client.say.mock.calls.length, field.placeholder, document.activeElement === field]).toEqual([
+			0,
+			"What should everybody know?",
+			true,
+		]);
+		field.value = " We repair children's bikes ";
+		next({ ...WORDS, words: [standing()] });
+		await tell();
+		expect(client.say.mock.calls.map(([, says]) => says)).toEqual(["We repair children's bikes"]);
+		expect([field.value, text(".tell-all summary small")]).toEqual(["", "Heard by 1 of 2"]);
+		expect(text(".tell-all details")).toContain("It stands until somebody takes it back.");
+	});
+
+	it("keeps the words when nobody has been told, says why, and sends the same word again", async () => {
+		const { client, field, tell } = await withEverybody(WORDS);
+		client.say.mockRejectedValueOnce(new Error("qorpera_something broke"));
+		field.value = "And cargo bikes";
+		await tell();
+		expect([field.value, text(".company-ask .notice")]).toEqual([
+			"And cargo bikes",
+			expect.stringContaining("Nobody has been told."),
+		]);
+		client.say.mockRejectedValueOnce(new CloudRpcError("qorpera_say_to_threads", { message: "no", code: "54000" }));
+		await tell();
+		expect(text(".company-ask .notice")).toContain("Twelve things stand already.");
+		await tell();
+		expect(new Set(client.say.mock.calls.map(([clientId]) => clientId)).size).toBe(1);
+		field.value = "x".repeat(601);
+		await tell();
+		expect([client.say.mock.calls.length, text(".company-ask .notice")]).toEqual([
+			3,
+			expect.stringContaining("It can be at most 600 characters, and this is 601."),
+		]);
+	});
+
+	it("takes a word to everybody back on a second press, and keeps telling that for a day", async () => {
+		const { client, home, next } = await withEverybody({ ...WORDS, words: [standing()] });
+		const acts = () => [...document.querySelectorAll<HTMLButtonElement>(".tell-all button")];
+		acts()[0]!.click();
+		expect(client.takeBack).not.toHaveBeenCalled();
+		next({ ...WORDS, takenBack: [standing({ takenBack: { by: "Somebody", at: back(1), left: false } })] });
+		acts()[0]!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		home.update();
+		expect(client.takeBack).toHaveBeenCalledExactlyOnceWith(id(70));
+		expect([acts(), text(".tell-all details")]).toEqual([[], expect.stringContaining("1 have been told that.")]);
+	});
+
+	it("has no press for everybody for somebody who may not, and still shows what stands", async () => {
+		const { press } = await withEverybody({
+			...WORDS,
+			words: [standing({ heard: 2, mayTakeBack: false })],
+			maySay: false,
+		});
+		expect([press().hidden, text(".tell-all summary small"), document.querySelector(".tell-all button")]).toEqual([
+			true,
+			"All 2 have heard it",
+			null,
+		]);
+	});
+
+	it("says in fitting words that a message did not go, and keeps it", async () => {
+		const send = vi.fn(async () => {
+			throw new Error("Account usage could not be refreshed. Try again shortly.");
+		});
+		await opened(view(), { send });
+		const field = document.querySelector<HTMLTextAreaElement>(".company-ask-input")!;
+		field.value = "Children's bikes too";
+		field.dispatchEvent(new Event("input"));
+		document.querySelector<HTMLFormElement>(".company-ask-form")!.requestSubmit();
+		await vi.advanceTimersByTimeAsync(0);
+		expect([field.value, text(".company-ask .notice")]).toEqual([
+			"Children's bikes too",
+			expect.stringContaining("Your message was not sent. It still stands here."),
+		]);
+	});
+
+	it("sends what a press under the field says", async () => {
+		const send = vi.fn(async () => id(77));
+		await opened(view({ day: day({ atWorkSeconds: 600 }) }), { send });
+		const chip = [...document.querySelectorAll<HTMLButtonElement>(".company-ask-chips button")].find(
+			(item) => item.textContent === "What did you do today?",
+		);
+		chip!.click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(send).toHaveBeenCalledExactlyOnceWith("What did you do today?", expect.any(AbortSignal));
+	});
+
 	it("says what it does not see, where the day's details are", async () => {
 		const { to } = await opened(view());
-		const unseen =
-			"Not seen here: what is done on a company machine, with commands or on its screen, unless a member approved it or its review found that it reaches out, and what a live app's own server sends.";
-		expect(text(".company-each summary")).toBe("What this does not see");
-		expect(text(".company-unseen")).toBe(unseen);
+		const unseen = () => [text(".company-unseen > p"), text(".company-unseen details")];
+		const both = [
+			"Qorpera does not see everything an agent does on its own machine.",
+			expect.stringMatching(/^Read moreEverything from the company's own addresses stands here\./),
+		];
+		expect(text(".company-each summary")).toBe("What Qorpera does not see");
+		expect(unseen()).toEqual(both);
 		await to(view({ day: day({ live: [wentLive()] }) }));
-		expect(text(".company-each summary")).toBe("See each");
-		expect(text(".company-unseen")).toBe(unseen);
+		expect(text(".company-each summary")).toBe("See details");
+		expect(unseen()).toEqual(both);
 	});
 
 	it("opens a page outside in a tab of its own, and one of the app in this one", async () => {
@@ -635,7 +855,7 @@ describe("the company's page", () => {
 		input.dispatchEvent(new Event("input"));
 		form.dispatchEvent(new Event("submit", { cancelable: true }));
 		await vi.advanceTimersByTimeAsync(0);
-		expect(text(".company-ask-problem")).toBe("No account");
+		expect(text(".company-ask-problem")).toBe("Your message was not sent. It still stands here. Try again shortly.");
 		expect(input.value).toBe("Show me the prices");
 		form.dispatchEvent(new Event("submit", { cancelable: true }));
 		await vi.advanceTimersByTimeAsync(0);
@@ -683,7 +903,7 @@ describe("the company's page", () => {
 describe("the sessions in the rail", () => {
 	it("takes an old sign out of the green, and a silent one out of what works now", async () => {
 		const { company } = await opened(view());
-		const list = new SessionList(company);
+		const list = new SessionList(company, vi.fn());
 		list.update(
 			view({
 				working: [work(), work({ id: id(201), signAt: back(7) })],
@@ -699,9 +919,13 @@ describe("the sessions in the rail", () => {
 
 	it("keeps three new things in sight and the old ones behind a line", async () => {
 		const { company } = await opened(view());
-		const list = new SessionList(company);
+		const openOld = vi.fn();
+		const list = new SessionList(company, openOld);
 		const shown = () => list.el.querySelectorAll(".is-needs .session-row").length;
-		const more = list.el.querySelector<HTMLButtonElement>(".session-list-more")!;
+		const [more, old] = [...list.el.querySelectorAll<HTMLButtonElement>(".session-list-more")] as [
+			HTMLButtonElement,
+			HTMLButtonElement,
+		];
 		const many = Array.from({ length: 6 }, (_, index) => need({ sessionId: id(310 + index) }));
 		list.update(view({ needs: many }), NOW);
 		expect([shown(), more.textContent]).toEqual([3, "3 more wait for you"]);
@@ -709,13 +933,20 @@ describe("the sessions in the rail", () => {
 		expect([shown(), more.textContent, more.getAttribute("aria-expanded")]).toEqual([6, "Show less", "true"]);
 		more.click();
 		list.update(view({ needs: [need({ since: back(60 * 24 * 30) })] }), NOW);
-		expect([shown(), more.textContent]).toEqual([0, "1 has waited more than a week"]);
+		expect([shown(), more.hidden, old.hidden, old.textContent]).toEqual([
+			0,
+			true,
+			false,
+			"1 has waited more than a week",
+		]);
+		old.click();
+		expect(openOld).toHaveBeenCalledOnce();
 		expect(list.el.querySelector<HTMLElement>(".session-list-group.is-needs")!.hidden).toBe(false);
 	});
 
 	it("keeps a session's figure while its words change", async () => {
 		const { company } = await opened(view());
-		const list = new SessionList(company);
+		const list = new SessionList(company, vi.fn());
 		list.update(view({ working: [work()] }), NOW);
 		const figure = list.el.querySelector(".figure");
 		list.update(view({ working: [work({ doing: "Reads the answers" })] }), NOW);
@@ -727,37 +958,46 @@ describe("the sessions in the rail", () => {
 		const { company, to } = await opened(view({ working: [work()] }));
 		const rail = new SessionRail(company, vi.fn());
 		const places = () => [rail.places.textContent, rail.places.querySelectorAll("i").length];
-		rail.update(true);
+		rail.update({ home: true });
 		expect(places()).toEqual(["1 at work", 0]);
 		expect(linkHref(rail.el.querySelector("a")!)).toBe(`#/c/${profileA.profileId}`);
 		await to(view({ working: [work()], places: 3, plans: 2 }));
-		rail.update(false);
-		expect(places()).toEqual(["1 of 3 at work2 plans", 3]);
+		rail.update({ home: false });
+		expect(places()).toEqual(["1 of 3 at work2 Claude plans", 3]);
 		await to(view({ working: [work(), work({ id: id(201) })], places: 1, plans: 1 }));
-		rail.update(false);
+		rail.update({ home: false });
 		expect(places()).toEqual(["2 at workroom for 1", 1]);
 		await to(view({ working: [work()], workingElsewhere: 2, places: 3, plans: 1 }));
-		rail.update(false);
-		expect(places()).toEqual(["3 of 3 at work1 plan", 3]);
+		rail.update({ home: false });
+		expect(places()).toEqual(["3 of 3 at work1 Claude plan", 3]);
 		expect(rail.el.querySelector(".session-list-group.is-working .session-list-none")?.textContent).toBe(
 			"2 in other members' private talks",
 		);
 		await to(view({ places: 0, plans: 1 }));
-		rail.update(false);
+		rail.update({ home: false });
 		expect(places()).toEqual(["0 at workno room right now", 0]);
 	});
 
-	it("opens the session it names in its interface", async () => {
-		const { company, surfaces } = await opened(view());
-		const open = vi.spyOn(surfaces, "openDrawer").mockImplementation(() => undefined);
-		const known = surfaces.state.surfaces[0] ?? summary();
-		const list = new SessionList(company);
+	it("opens the session a row names where it lies, and on its own page once threads are on", async () => {
+		const { company } = await opened(view());
+		const list = new SessionList(company, vi.fn());
 		document.body.append(list.el);
-		list.update(view({ working: [work({ surfaceSlug: known.slug })] }), NOW);
-		const row = list.el.querySelector<HTMLAnchorElement>("a.session-row")!;
-		expect(linkHref(row)).toBe(`#/c/${profileA.profileId}/s/${known.slug}`);
-		row.click();
-		expect(location.hash).toBe(`#/c/${profileA.profileId}/s/${known.slug}`);
-		expect(open).toHaveBeenCalledExactlyOnceWith(known.id, id(200));
+		list.update(view({ working: [work()], needs: [need({ kind: "publish", sessionId: null })] }), NOW);
+		const [publish, row] = [...list.el.querySelectorAll<HTMLAnchorElement>("a.session-row")];
+		expect(linkHref(publish!)).toBe(`#/c/${profileA.profileId}/s/booking`);
+		expect(linkHref(row!)).toBe(`#/c/${profileA.profileId}/s/booking`);
+		attachThreads(company, { on: true } as Threads);
+		list.update(view({ working: [work()] }), NOW);
+		list.el.querySelector<HTMLAnchorElement>("a.session-row")!.click();
+		expect(location.hash).toBe(`#/c/${profileA.profileId}/session/${id(200)}`);
+	});
+
+	it("opens the list of what has waited long, from wherever the member is", async () => {
+		const { home } = await opened(view({ needs: [need({ since: back(60 * 24 * 30) })] }));
+		const old = document.querySelector<HTMLDetailsElement>(".company-old")!;
+		expect([old.hidden, old.open]).toEqual([false, false]);
+		home.openOld();
+		expect(old.open).toBe(true);
+		expect(document.activeElement).toBe(old.querySelector("summary"));
 	});
 });

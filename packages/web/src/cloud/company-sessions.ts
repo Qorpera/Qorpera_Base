@@ -105,6 +105,8 @@ export interface CompanyWentLive {
 	readonly changes: number;
 	readonly what: readonly string[];
 	readonly yesBy: string | null;
+	readonly yours: number | null;
+	readonly yoursAt: string | null;
 	readonly withoutYes: number;
 }
 
@@ -121,6 +123,7 @@ export interface CompanyThing {
 	readonly lastTitle: string | null;
 	readonly lastSummary: string | null;
 	readonly sessionId: string | null;
+	readonly threadId: string | null;
 	readonly staffAgentId: string | null;
 	readonly address: string | null;
 	readonly site: { readonly id: string; readonly slug: string } | null;
@@ -144,6 +147,7 @@ export interface CompanyDay {
 	readonly closed: readonly { readonly title: string; readonly at: string }[];
 	readonly undone: readonly CompanyUndone[];
 	readonly mailsSent: number;
+	readonly mailsWait: number;
 	readonly callsMade: number;
 	readonly serviceActs: number;
 	readonly browserRuns: number;
@@ -177,24 +181,24 @@ export interface CompanySessionsView {
 
 const MANY = 1_000_000_000;
 
-function maybe<T>(value: unknown, read: (value: unknown) => T): T | null {
+export function maybe<T>(value: unknown, read: (value: unknown) => T): T | null {
 	return value === null || value === undefined ? null : read(value);
 }
 
-function words(value: unknown, label: string): string {
+export function words(value: unknown, label: string): string {
 	if (typeof value !== "string" || !value.trim() || value.length > 4_000) throw new CloudShapeError(label);
 	return value;
 }
 
-function yes(value: unknown, label: string): boolean {
+export function yes(value: unknown, label: string): boolean {
 	if (typeof value !== "boolean") throw new CloudShapeError(label);
 	return value;
 }
 
-const text = (value: unknown, label: string) => maybe(value, (item) => words(item, label));
-const maybeUuid = (value: unknown, label: string) => maybe(value, (item) => cloudUuid(item, label));
-const time = (value: unknown, label: string) => maybe(value, (item) => timestamp(item, label));
-function each<T>(value: unknown, label: string, read: (item: unknown) => T | readonly T[]): T[] {
+export const text = (value: unknown, label: string) => maybe(value, (item) => words(item, label));
+export const maybeUuid = (value: unknown, label: string) => maybe(value, (item) => cloudUuid(item, label));
+export const time = (value: unknown, label: string) => maybe(value, (item) => timestamp(item, label));
+export function each<T>(value: unknown, label: string, read: (item: unknown) => T | readonly T[]): T[] {
 	return array(value, label).flatMap((item) => {
 		try {
 			return read(item);
@@ -204,10 +208,10 @@ function each<T>(value: unknown, label: string, read: (item: unknown) => T | rea
 		}
 	});
 }
-const known = <T extends string>(value: unknown, all: readonly T[]): T | undefined =>
+export const known = <T extends string>(value: unknown, all: readonly T[]): T | undefined =>
 	all.find((item) => item === value);
 
-function parseWork(value: unknown): CompanyWork[] {
+export function parseWork(value: unknown): CompanyWork[] {
 	const work = cloudRecord(value, "company work");
 	const kind = known(work.kind, WORK_KINDS);
 	if (!kind) return [];
@@ -293,6 +297,8 @@ function parseWentLive(value: unknown): CompanyWentLive {
 		changes: boundedInteger(live.changes, "company went live", 0, MANY),
 		what: each(live.what, "company went live", (item) => words(item, "company went live")),
 		yesBy: maybeUuid(live.yesBy, "company went live"),
+		yours: maybe(live.yours ?? null, (count) => boundedInteger(count, "company went live", 0, MANY)),
+		yoursAt: time(live.yoursAt ?? null, "company went live"),
 		withoutYes: boundedInteger(live.withoutYes, "company went live", 0, MANY),
 	};
 }
@@ -317,6 +323,7 @@ function parseThing(value: unknown): CompanyThing[] {
 			lastTitle: text(thing.lastTitle, "company thing"),
 			lastSummary: text(thing.lastSummary, "company thing"),
 			sessionId: maybeUuid(thing.sessionId, "company thing session"),
+			threadId: maybeUuid(thing.threadId, "company thing session"),
 			staffAgentId: maybeUuid(thing.staffAgentId, "company thing agent"),
 			address: text(thing.address, "company thing address"),
 			site: site
@@ -379,6 +386,7 @@ export function parseCompanySessions(value: unknown): CompanySessionsView {
 				return { title: words(closed.title, "company day"), at: timestamp(closed.at, "company day") };
 			}),
 			mailsSent: boundedInteger(day.mailsSent, "company day", 0, MANY),
+			mailsWait: boundedInteger(day.mailsWait ?? 0, "company day", 0, MANY),
 			callsMade: boundedInteger(day.callsMade, "company day", 0, MANY),
 			serviceActs: boundedInteger(day.serviceActs, "company day", 0, MANY),
 			browserRuns: boundedInteger(day.browserRuns, "company day", 0, MANY),

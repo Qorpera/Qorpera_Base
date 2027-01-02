@@ -104,6 +104,7 @@ describe("what a spectator sees", () => {
 			invitations: 0,
 			route: { name: "company", profileId, section: "chat", id: session.sessionId },
 			openSettings() {},
+			openPlans() {},
 			openFeedback() {},
 			openFriends() {},
 		});

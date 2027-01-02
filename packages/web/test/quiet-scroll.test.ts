@@ -68,6 +68,7 @@ describe("quiet scrollers", () => {
 			auth,
 			invitations: 0,
 			openSettings: () => {},
+			openPlans: () => undefined,
 			openFeedback: () => {},
 			openFriends: () => {},
 		});

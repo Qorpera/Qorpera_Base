@@ -277,6 +277,7 @@ describe("the rail", () => {
 				invitations: 0,
 				route: { name: "company", profileId: profileA.profileId, section: "home" },
 				openSettings() {},
+				openPlans() {},
 				openFeedback() {},
 				openFriends() {},
 			});

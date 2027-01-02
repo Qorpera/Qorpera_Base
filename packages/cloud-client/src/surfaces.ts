@@ -654,6 +654,25 @@ export class CloudSurfacesClient {
 		return sessionOf(data);
 	}
 
+	async takeBackChange(changeId: string, signal?: AbortSignal): Promise<void> {
+		await this.#rpc("qorpera_take_back_change", { p_change_id: changeId }, signal);
+	}
+
+	async answerShownWork(
+		sessionId: string,
+		shown: Readonly<Record<string, string | null>>,
+		yes: boolean,
+		why?: string,
+		signal?: AbortSignal,
+	): Promise<SurfaceSession> {
+		const data = await this.#rpc(
+			"qorpera_answer_shown_work",
+			{ p_session_id: sessionId, p_shown: shown, p_yes: yes, ...(why ? { p_why: why } : {}) },
+			signal,
+		);
+		return sessionOf(data);
+	}
+
 	async discardSurfaceChange(
 		changeId: string,
 		signal?: AbortSignal,

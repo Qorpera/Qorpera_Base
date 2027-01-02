@@ -104,6 +104,7 @@ import {
 	surfacesDisabledOf,
 	surfacesOf,
 } from "../surfaces-store.ts";
+import { threadsOn } from "../threads.ts";
 import type { WorkspaceActions } from "../workspace-actions.ts";
 import type { AgentCardActions } from "./agent-details.ts";
 import type { CardFootActions } from "./card-foot.ts";
@@ -129,6 +130,7 @@ export interface ShellContext {
 	invitations: number;
 	accountAlerts?: number;
 	openSettings: (tab?: SettingsTab) => void;
+	openPlans: () => void;
 	openFeedback: () => void;
 	/** Friends, a window of its own beside the account (friends-window.ts). */
 	openFriends: () => void;
@@ -372,7 +374,8 @@ export function renderTopbar(
 	company: CompanyController | undefined,
 ): void {
 	const menu = company ? undefined : accountMenuElement(context);
-	const key = `${Boolean(company)}:${context.route.name === "hub"}:${Boolean(context.navigation)}:${Boolean(context.navigation?.open)}:${presentationLocale()}`;
+	const name = company?.profile.profileName ?? "";
+	const key = `${name}:${Boolean(company)}:${context.route.name === "hub"}:${Boolean(context.navigation)}:${Boolean(context.navigation?.open)}:${presentationLocale()}`;
 	const prev = topbarState.get(container);
 	const unchanged =
 		prev !== undefined &&
@@ -408,7 +411,7 @@ export function renderTopbar(
 				)
 			: null,
 		lead,
-		company ? null : h("span", { class: "spacer" }),
+		company ? h("span", { class: "topbar-name" }, name) : h("span", { class: "spacer" }),
 		menu ?? null,
 	);
 	topbarState.set(container, { key, toggle: context.navigation?.toggle, menu });
@@ -737,7 +740,8 @@ const membersHeld = (fold: MembersFold) => fold.holding.some((userId) => !fold.r
 
 function paintMembersFold(parts: RailParts): void {
 	const fold = parts.membersFold;
-	const shown = fold.open || membersHeld(fold) || parts.collapsed;
+	const shown =
+		fold.open || membersHeld(fold) || parts.collapsed || parts.members.el.classList.contains("is-opened-below");
 	parts.members.el.classList.toggle("is-open", shown);
 	parts.members.title.setAttribute("aria-expanded", String(shown));
 	fold.body.toggleAttribute("inert", !shown);
@@ -1474,9 +1478,7 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 	const surfaces = surfacesOf(company);
 	container.classList.toggle("has-surface-rail", surfaces !== undefined);
 	const sessionRail =
-		surfaces && !companySessionsOf(company)?.state.missing
-			? sessionRailFor(company, () => context.openSettings("ai-subscriptions"))
-			: undefined;
+		surfaces && !companySessionsOf(company)?.state.missing ? sessionRailFor(company, context.openPlans) : undefined;
 	let legacyDrawerData:
 		| {
 				readonly interfacesShown: readonly CompanyInterface[];
@@ -2105,8 +2107,23 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 	membersFold.released = new Set(membersFold.holding.filter((userId) => membersFold.released.has(userId)));
 	paintMembersFold(parts);
 	surfaceRail?.update(activeSurfaceSlug);
-	sessionRail?.update(section === "home");
-	const interfaces = surfaceRail && sessionRail ? interfacesFoldFor(company, surfaceRail, parts.collapsed) : undefined;
+	sessionRail?.update({
+		home: section === "home",
+		...(route.name === "company" && (section === "thread" || section === "session") && route.id
+			? { id: route.id }
+			: {}),
+		...(activeSurfaceSlug ? { slug: activeSurfaceSlug } : {}),
+		members: {
+			people,
+			unread: memberIds.reduce((sum, userId) => sum + (memberChats?.[userId]?.unread ?? 0), 0),
+			active: activeMemberId !== undefined,
+		},
+	});
+	const plain = sessionRail && threadsOn(company) ? sessionRail.plain : undefined;
+	const showsMembers = (people > 0 || placing) && (!plain || sessionRail?.membersOpen === true);
+	parts.members.el.classList.toggle("is-opened-below", plain !== undefined);
+	const interfaces =
+		surfaceRail && sessionRail && !plain ? interfacesFoldFor(company, surfaceRail, parts.collapsed) : undefined;
 	const companyAgents = active.filter(
 		(agent) => agent.id !== cofounderId && !foldedAgents[agent.id] && !hidden.has(agent.id),
 	);
@@ -2123,15 +2140,16 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 			: activeSessionId
 				? (state.sessions.find((session) => session.sessionId === activeSessionId)?.staffAgentId ?? undefined)
 				: undefined;
-	const agentsHub = surfaceRail
-		? syncAgentsHub(company, {
-				profileId,
-				activeAgentId,
-				workingStaff,
-				scheduledStaff,
-				idleStaff,
-			})
-		: null;
+	const agentsHub =
+		surfaceRail && !plain
+			? syncAgentsHub(company, {
+					profileId,
+					activeAgentId,
+					workingStaff,
+					scheduledStaff,
+					idleStaff,
+				})
+			: null;
 	// Collapsed, where section titles hide, a short line parts each group of agents from the
 	// group above it: never under the Co-Founder, never around a section with no one in it.
 	let above = interfaces !== undefined || (surfaceRail ? agentsHub !== null : pinnedElements.length > 0);
@@ -2151,6 +2169,7 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 	].filter((element) => element !== null);
 	const reattachedSurfaceRail =
 		surfaceRail !== undefined &&
+		!plain &&
 		(interfaces ? interfaces.el.parentElement !== parts.dock : surfaceRail.el.parentElement !== parts.list);
 	const reattachedAgentsHub = agentsHub !== null && agentsHub.parentElement !== parts.dock;
 	reconcile(
@@ -2159,12 +2178,12 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 			...listNotices,
 			cofounderElement ? parts.cofounderGroup : null,
 			sessionRail ? sessionRail.el : null,
-			surfaceRail && !interfaces ? surfaceRail.el : null,
+			surfaceRail && !interfaces && !plain ? surfaceRail.el : null,
 			parts.loading ?? null,
 			...(agentsHub || surfaceRail ? [] : legacyNodes),
 			hiddenCount ? hiddenGroup.el : null,
 			empty && !surfaceRail ? parts.empty : null,
-			agentsHub || interfaces || people || placing ? parts.dock : null,
+			agentsHub || interfaces || plain || showsMembers ? parts.dock : null,
 			parts.hover.attached ?? null,
 			parts.selection.moving ?? null,
 		].filter((element) => element !== null),
@@ -2174,11 +2193,12 @@ export function renderRail(container: HTMLElement, company: CompanyController, c
 		[
 			interfaces ? interfaces.el : null,
 			agentsHub,
-			people || placing ? parts.members.el : null,
+			showsMembers ? parts.members.el : null,
+			plain ?? null,
 			parts.dockHover.attached ?? null,
 		].filter((element) => element !== null),
 	);
-	if (!interfaces || interfaces.shown) surfaceRail?.revealActive();
+	if (!plain && (!interfaces || interfaces.shown)) surfaceRail?.revealActive();
 	if (shouldMeasure) parts.selection.move(parts.list);
 	parts.hover.settle();
 	parts.dockHover.settle();

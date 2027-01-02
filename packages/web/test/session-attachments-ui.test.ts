@@ -233,6 +233,7 @@ describe("actual product conversation attachments", () => {
 			name === "qorpera_list_member_open_decisions" ||
 			name === "qorpera_list_company_open_decisions" ||
 			name === "qorpera_read_company_sessions" ||
+			name === "qorpera_read_threads" ||
 			// Company figures ask for the company's logo (app/company-logos.ts).
 			name === "qorpera_company_logos";
 		expect(vi.mocked(f.cloud.rpc).mock.calls.filter(([name]) => !companyRead(name))).toEqual([]);

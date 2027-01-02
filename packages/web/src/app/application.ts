@@ -25,6 +25,7 @@ import { createWebDefaultModels } from "../cloud/default-models.ts";
 import { createDigitalPostKeys, readDigitalPost } from "../cloud/digital-post.ts";
 import { createWebEventHooks } from "../cloud/event-hooks.ts";
 import { interfacePageCalls } from "../cloud/interface-pages.ts";
+import { readLetters } from "../cloud/letters.ts";
 import { createWebLoginTroubles } from "../cloud/login-troubles.ts";
 import { connectExistingGoogleMailbox, pauseGoogleMailbox, reusableGoogleMailAccounts } from "../cloud/mail.ts";
 import { createWebMemberNotifications } from "../cloud/member-notifications.ts";
@@ -36,10 +37,13 @@ import { canPayForRoutine, createWebRoutines, latestVersions } from "../cloud/ro
 import { createWebSessionAttachments } from "../cloud/session-attachments.ts";
 import { createWebSessionInputWriter } from "../cloud/session-input.ts";
 import { createWebSessionModel, modelProvider } from "../cloud/session-model.ts";
+import { readSessionPage } from "../cloud/session-page.ts";
 import { createWebSessionRunControl } from "../cloud/session-run-control.ts";
 import { type CompanySiteHostingState, createWebSiteHosting } from "../cloud/site-hosting.ts";
 import { type CompanySite, createWebSites } from "../cloud/sites.ts";
 import { loadSkillSuggestions, SkillLists } from "../cloud/skills.ts";
+import { createWebStandingWords } from "../cloud/standing-words.ts";
+import { createWebThreads } from "../cloud/threads.ts";
 import type { HostedProfile } from "../cloud/types.ts";
 import { agentFigure, nativeColorOf } from "../ui/avatar.ts";
 import { watchBrowserBar } from "../ui/browser-bar.ts";
@@ -57,6 +61,7 @@ import { RailLayout } from "../ui/rail-layout.ts";
 import { blankSkeleton, pageSkeleton, railSkeleton, threadSkeleton } from "../ui/skeleton.ts";
 import { deferOffFrame } from "../ui/time-slice.ts";
 import { AgentNotes } from "./agent-notes.ts";
+import { answerLetter } from "./answer-letter.ts";
 import type { AppTellSource, HeldNote } from "./app-actions.ts";
 import { AuthController, accountName, displayName, needsPassword } from "./auth.ts";
 import { offersWaitingOn } from "./automation-owner.ts";
@@ -76,6 +81,7 @@ import { attachCompanySessions, CompanySessions, companySessionsOf } from "./com
 import { CompanyWordmarkCache, companyWordmarks, setCompanyWordmarks } from "./company-wordmark.ts";
 import { DATA_PAGE, wantDataList } from "./data-page.ts";
 import { deepEqual } from "./deep-equal.ts";
+import { attachEverybody, Everybody, everybodyOf } from "./everybody.ts";
 import { folderImageReader } from "./folder-images.ts";
 import type { FoundingController } from "./founding.ts";
 import {
@@ -112,6 +118,7 @@ import {
 } from "./surfaces-store.ts";
 import { showWaitingInTitle } from "./tab-title.ts";
 import { noteReceiver, type TellAccounts, tellAgent } from "./tell-agent.ts";
+import { attachThreads, Threads, threadsOf, threadsOn } from "./threads.ts";
 import { createGroupDeleter, createGroupUpdater } from "./update-group.ts";
 import type { AccountViewState } from "./views/account.ts";
 import type { AgentDetails } from "./views/agent-details.ts";
@@ -140,9 +147,12 @@ import {
 	type Viewer,
 } from "./views/new-company.ts";
 import type { NewConversationView } from "./views/new-conversation.ts";
+import type { NewThread } from "./views/new-thread.ts";
+import { PlansDialog } from "./views/plans-dialog.ts";
 import type { NewProgramPage, ProgramAddHost } from "./views/program-add.ts";
 import type { QuestionDockHost } from "./views/question-dock.ts";
 import { whatsNewEntry } from "./views/release-desk.ts";
+import { threadsFailed, threadsUnread } from "./views/session-rail.ts";
 import type { SettingsView } from "./views/settings.ts";
 import type { MyGoodWillView } from "./views/settings-good-will.ts";
 import type { SettingsTab } from "./views/settings-places.ts";
@@ -164,6 +174,8 @@ import { landStartCrown, settleStartCrown } from "./views/start-crown.ts";
 import { decorateSurfaceFigure, surfacesBySlug } from "./views/surface-figure-row.ts";
 import type { SurfaceMount, SurfaceView } from "./views/surface-view.ts";
 import type { TeamFeedback } from "./views/team.ts";
+import type { ThingPage } from "./views/thing-page.ts";
+import type { ThreadPage } from "./views/thread-page.ts";
 import type { WhatsNewView } from "./views/whats-new.ts";
 import type { WorkspaceActions } from "./workspace-actions.ts";
 
@@ -206,6 +218,9 @@ void _bootHub;
 // WHY: Wait for deferred view stylesheets alongside lazy bundles so Surface and secondary views paint without FOUC.
 const surfaceViewModule = lazyModule(() =>
 	Promise.all([import("./views/surface-view.ts"), waitForDeferredStyles()]).then(([mod]) => mod),
+);
+const threadPageModule = lazyModule(() =>
+	Promise.all([import("./views/lazy-thread.ts"), waitForDeferredStyles()]).then(([mod]) => mod),
 );
 // WHY: Splitting secondary views into four domain barrels keeps Cmd+K small without exploding boot preload chunks.
 const lazyQuickModule = lazyModule(() =>
@@ -254,6 +269,7 @@ export function registerLazyApplicationModules(modules: {
 	readonly lazyFounding?: typeof import("./views/lazy-founding.ts");
 	readonly interfaceView?: typeof import("./views/interface.ts");
 	readonly surfaceView?: typeof import("./views/surface-view.ts");
+	readonly threadPage?: typeof import("./views/lazy-thread.ts");
 	readonly companyFolder?: typeof import("./views/company-folder.ts");
 	readonly founding?: {
 		readonly FoundingController: typeof FoundingController;
@@ -316,6 +332,7 @@ export function registerLazyApplicationModules(modules: {
 	}
 	if (modules.interfaceView) interfaceViewModule.set(modules.interfaceView);
 	if (modules.surfaceView) surfaceViewModule.set(modules.surfaceView);
+	if (modules.threadPage) threadPageModule.set(modules.threadPage);
 	if (modules.companyFolder) companyFolderModule.set(modules.companyFolder);
 	if (modules.founding) foundingModule.set(modules.founding);
 	if (modules.concepts) conceptsModule.set(modules.concepts);
@@ -913,6 +930,19 @@ export function mountApplication(
 	let sitesRead: CompanyController | undefined;
 	let sitesOncePublished: ReturnType<typeof readSitesOncePublished> | undefined;
 	let companyHome: { readonly company: CompanyController; readonly view: CompanyHome } | undefined;
+	let threadPage: { readonly company: CompanyController; readonly id: string; readonly view: ThreadPage } | undefined;
+	let newThread: { readonly company: CompanyController; readonly view: NewThread } | undefined;
+	let thingPage: { readonly company: CompanyController; readonly view: ThingPage } | undefined;
+	function closeThreadPage(): void {
+		threadPage?.view.dispose();
+		threadPage?.view.el.remove();
+		threadPage = undefined;
+	}
+	function closeThingPage(): void {
+		thingPage?.view.dispose();
+		thingPage?.view.el.remove();
+		thingPage = undefined;
+	}
 	function closeCompanyHome(): void {
 		if (!companyHome) return;
 		companyHome.view.dispose();
@@ -1147,6 +1177,27 @@ export function mountApplication(
 			false,
 		).folder();
 
+	function openPlans(): void {
+		const controller = company;
+		const manage = () => openSettings("ai-subscriptions");
+		if (!controller) {
+			manage();
+			return;
+		}
+		const accounts = createWebNativeSubscription(
+			cloud,
+			controller.profile.profileId,
+			controller.userId,
+			controller.signal,
+			() => company === controller,
+		);
+		const { listClaudeLogins } = accounts;
+		if (!listClaudeLogins) {
+			manage();
+			return;
+		}
+		void new PlansDialog({ read: (signal) => listClaudeLogins(signal), manage }).open();
+	}
 	function shellContext(user: User | null, route: Route): ShellContext {
 		return {
 			profiles,
@@ -1154,6 +1205,7 @@ export function mountApplication(
 			route,
 			auth,
 			openSettings,
+			openPlans,
 			openFeedback,
 			openFriends,
 			invites: api,
@@ -1226,6 +1278,8 @@ export function mountApplication(
 		conceptsView?.dispose();
 		conceptsView = undefined;
 		closeCompanyHome();
+		closeThreadPage();
+		closeThingPage();
 		siteView?.view.dispose();
 		siteView = undefined;
 		whatsNewPage?.view.dispose();
@@ -1263,6 +1317,8 @@ export function mountApplication(
 		agentNotes = undefined;
 		sidePanel = undefined;
 		closeCompanyHome();
+		closeThreadPage();
+		closeThingPage();
 		appPage?.dispose();
 		for (const el of [
 			appPage?.el,
@@ -1339,6 +1395,8 @@ export function mountApplication(
 			active.suspend();
 			surfacesStoreOf(active)?.suspend();
 			companySessionsOf(active)?.setActive(false);
+			threadsOf(active)?.setActive(false);
+			everybodyOf(active)?.setActive(false);
 			appQuestions.get(active)?.pause();
 			appMissions.get(active)?.setAccess(false, false);
 			appData.get(active)?.pause();
@@ -1489,6 +1547,8 @@ export function mountApplication(
 				const warmSurfacesStore = surfacesStoreOf(warm);
 				warmSurfacesStore?.resume();
 				companySessionsOf(warm)?.setActive(true);
+				threadsOf(warm)?.setActive(true);
+				everybodyOf(warm)?.setActive(threadsOn(warm));
 				appQuestions.get(warm)?.resume();
 				appData.get(warm)?.resume();
 				appNumbers.get(warm)?.resume();
@@ -1847,9 +1907,33 @@ export function mountApplication(
 				sessions.store.subscribe(() => {
 					if (company === controller) render();
 				});
+				const threads = new Threads(
+					createWebThreads(cloud, controller.profile.profileId),
+					new CloudSurfacesClient(cloud.supabase),
+					controller.profile.profileId,
+					controller.signal,
+				);
+				attachThreads(controller, threads);
+				threads.setActive(true);
+				const everybody = new Everybody(
+					createWebStandingWords(cloud, controller.profile.profileId),
+					controller.signal,
+				);
+				attachEverybody(controller, everybody);
+				threads.store.subscribe(() => everybody.setActive(threads.on && company === controller));
+				everybody.store.subscribe(() => {
+					if (company === controller) render();
+				});
+				threads.store.subscribe(() => {
+					if (company === controller) render();
+				});
 				controller.signal.addEventListener(
 					"abort",
-					controller.onInvalidate((resource) => sessions.hint(resource)),
+					controller.onInvalidate((resource) => {
+						sessions.hint(resource);
+						threads.hint(resource);
+						everybody.hint(resource);
+					}),
 					{ once: true },
 				);
 				// WHY: Guard store listeners against parked warm companies so background updates never render an inactive company.
@@ -2133,7 +2217,12 @@ export function mountApplication(
 		frame.classList.toggle(
 			"has-thread",
 			route.name === "company" &&
-				(route.section === "chat" || route.section === "new" || route.section === "member"),
+				(route.section === "chat" ||
+					route.section === "new" ||
+					route.section === "member" ||
+					route.section === "thread" ||
+					route.section === "session" ||
+					route.section === "thing"),
 		);
 		frame.classList.toggle("has-concepts", route.name === "company" && route.section === "concepts");
 		if (route.name !== "company") {
@@ -2628,6 +2717,14 @@ export function mountApplication(
 				},
 			},
 		});
+		const siteHostingOf = () => {
+			const client = hostingNotingPublic(controller.store, createWebSiteHosting(cloud, controller.profile));
+			return (surface: SurfaceSummary) => {
+				if (isLocalSurfaceId(surface.id) || !surface.siteSlug) return undefined;
+				const site = liveWebsite(surface.siteSlug);
+				return site ? { siteId: site.id, client } : undefined;
+			};
+		};
 		const managesSites = () => {
 			const role = controller.store.get().team?.role;
 			return role === "owner" || role === "admin";
@@ -3168,6 +3265,15 @@ export function mountApplication(
 			conceptsView = undefined;
 		}
 		if (route.section !== "home" || companyHome?.company !== controller) closeCompanyHome();
+		if (
+			(route.section !== "thread" && route.section !== "session") ||
+			threadPage?.company !== controller ||
+			threadPage.id !== `${route.section}:${route.id}`
+		)
+			closeThreadPage();
+		if (route.section !== "thread" || route.id !== "new" || newThread?.company !== controller) newThread = undefined;
+		if (route.section !== "thing" || thingPage?.company !== controller || thingPage.view.slug !== route.id)
+			closeThingPage();
 		if (route.section !== "site" || siteView?.company !== controller || siteView.slug !== route.id) {
 			siteView?.view.dispose();
 			siteView = undefined;
@@ -3264,6 +3370,25 @@ export function mountApplication(
 			controller.store
 				.get()
 				.siteList?.find((site) => site.slug === slug && site.kind === "files" && site.state === "live");
+		const loadStudioFiles = async (
+			surface: SurfaceSummary,
+			signal: AbortSignal,
+		): Promise<Readonly<Record<string, string>>> => {
+			const roots = surfaceFolderRoots(surface);
+			const team = controller.store.get().team;
+			if (!roots.length || !team) return {};
+			const readSignal = AbortSignal.any([controller.signal, signal]);
+			const folder = new WebCompanyFiles(
+				cloud,
+				controller.profile,
+				controller.userId,
+				team.role,
+				readSignal,
+				companyCurrent,
+				team.capabilities.write,
+			).folder();
+			return (await readSurfaceFolderFiles(folder, roots, readSignal)).files;
+		};
 		const surfaceMount = (surface: SurfaceSummary, signal: AbortSignal): SurfaceMount | undefined => {
 			if (surface.archetype === "live_build" && surface.siteSlug) {
 				const slug = surface.siteSlug;
@@ -3538,6 +3663,11 @@ export function mountApplication(
 									signal,
 								),
 							openLogins: () => openSettings("ai-subscriptions"),
+							...(surfaces && state.team?.capabilities.write
+								? { newInterface: () => openNewInterface(controller) }
+								: {}),
+							letters: (hours, signal) => readLetters(cloud, controller.profile.profileId, { hours }, signal),
+							answerLetter: (letter, yes) => answerLetter(controller, letter, yes),
 							turnCheckInOn: () => {
 								const checkIn = companySessionsOf(controller)?.state.view?.checkIn;
 								const surfaces = surfacesOf(controller);
@@ -3546,9 +3676,6 @@ export function mountApplication(
 										companySessionsOf(controller)?.refresh(),
 									);
 							},
-							...(surfaces && state.team?.capabilities.write
-								? { newInterface: () => openNewInterface(controller) }
-								: {}),
 						}),
 					};
 				}
@@ -3969,6 +4096,156 @@ export function mountApplication(
 				if (siteView.el.parentElement !== main) replace(main, siteView.el);
 				return;
 			}
+			case "thread":
+			case "session":
+			case "thing": {
+				const threads = threadsOf(controller);
+				const known = threads?.state;
+				if (known?.missing || known?.view?.on === false || (!surfaces && surfacesDisabledOf(controller))) {
+					navigate(
+						route.section === "thing" && surfaces
+							? {
+									name: "company",
+									profileId: controller.profile.profileId,
+									section: "surface",
+									id: route.id ?? "",
+								}
+							: { name: "company", profileId: controller.profile.profileId, section: "home" },
+						true,
+					);
+					return;
+				}
+				const loaded = surfaces && threads?.on ? threadPageModule.get() : undefined;
+				if (!loaded || !threads || !surfaces) {
+					if (known && !known.view && threadsFailed(controller)) {
+						if (!main.querySelector(":scope > .threads-unread-page"))
+							replace(
+								main,
+								h(
+									"section",
+									{ class: "page threads-unread-page" },
+									h(
+										"button",
+										{
+											type: "button",
+											class: "icon-button mobile-navigation-toggle",
+											"aria-label": t("Company navigation"),
+											"aria-controls": "company-navigation",
+											onclick: () => setNavigationOpen(!navigationOpen),
+										},
+										icon("navigation"),
+									),
+									threadsUnread(controller),
+								),
+							);
+						return;
+					}
+					showThreadSkeleton(t("Opening company"));
+					if (surfaces && threads?.on)
+						void threadPageModule.load().then(() => {
+							if (!disposed) render();
+						});
+					return;
+				}
+				const id = route.id ?? "";
+				const profileId = controller.profile.profileId;
+				const navigation = { open: () => navigationOpen, toggle: () => setNavigationOpen(!navigationOpen) };
+				if (route.section === "thing") {
+					thingPage ??= {
+						company: controller,
+						view: new loaded.ThingPage(controller, id, {
+							store: surfaces,
+							mount: surfaceMount,
+							loadStudioFiles,
+							live: { numbers: numbersHost(), data: dataHost() },
+							address: (surface) => surface.externalHostUrl ?? surface.liveUrl ?? undefined,
+							siteHosting: siteHostingOf(),
+							managesSites,
+							putLive: async (surface) => {
+								try {
+									await threads.surfaces.publishSurface(surface.id);
+									await surfaces.refreshSurfaces();
+									return undefined;
+								} catch (error) {
+									return describeError(error);
+								}
+							},
+							navigation,
+						}),
+					};
+					thingPage.view.update();
+					if (thingPage.view.el.parentElement !== main) replace(main, thingPage.view.el);
+					return;
+				}
+				if (route.section === "thread" && id === "new") {
+					newThread ??= {
+						company: controller,
+						view: new loaded.NewThread(
+							threads,
+							(threadId) => navigate({ name: "company", profileId, section: "thread", id: threadId }, true),
+							navigation,
+						),
+					};
+					if (newThread.view.el.parentElement !== main) {
+						replace(main, newThread.view.el);
+						newThread.view.focus();
+					}
+					return;
+				}
+				if (!threadPage) {
+					const sites = createWebSites(cloud, controller.profile);
+					const hasLive = (surface: SurfaceSummary) =>
+						surface.siteSlug !== null && liveWebsite(surface.siteSlug) !== undefined;
+					const live = (surface: SurfaceSummary, shown: (shown: boolean) => void, signal: AbortSignal) => {
+						const site = () => (surface.siteSlug ? liveWebsite(surface.siteSlug) : undefined);
+						return site()
+							? sitePicture(
+									{
+										site,
+										pass: (item, opening) => sites.memberPass(item, opening),
+										load: () => siteViewModule.load(),
+										shown,
+									},
+									surface.siteSlug ?? surface.slug,
+									signal,
+								)
+							: undefined;
+					};
+					const left = () => navigate({ name: "company", profileId, section: "home" });
+					const source =
+						route.section === "thread"
+							? new loaded.AgentThread(controller, threads, id, {
+									live,
+									isOwner: () => controller.store.get().team?.role === "owner",
+									canWrite: () => controller.store.get().team?.capabilities.write === true,
+									gone: left,
+									hasLive,
+									openLogins: () => openSettings("ai-subscriptions"),
+									letters: (threadId, signal) => readLetters(cloud, profileId, { threadId }, signal),
+									answerLetter: (letter, yes) => answerLetter(controller, letter, yes),
+								})
+							: new loaded.SessionThread(controller, surfaces, id, {
+									read: (signal) => readSessionPage(cloud, id, signal),
+									takeBack: (changeId) => new CloudSurfacesClient(cloud.supabase).takeBackChange(changeId),
+									live,
+									hasLive,
+									canWrite: () => controller.store.get().team?.capabilities.write === true,
+									moved: (to) => navigate({ name: "company", profileId, section: "session", id: to }, true),
+									left,
+								});
+					threadPage = {
+						company: controller,
+						id: `${route.section}:${id}`,
+						view: new loaded.ThreadPage(controller, source, navigation),
+					};
+				}
+				threadPage.view.update();
+				if (threadPage.view.el.parentElement !== main) {
+					replace(main, threadPage.view.el);
+					if (!frame.inert) threadPage.view.focus();
+				}
+				return;
+			}
 			case "surface": {
 				if (!surfaces) {
 					if (surfacesDisabledOf(controller)) {
@@ -4002,38 +4279,11 @@ export function mountApplication(
 						});
 						return;
 					}
-					const loadStudioFiles = async (
-						surface: SurfaceSummary,
-						signal: AbortSignal,
-					): Promise<Readonly<Record<string, string>>> => {
-						const roots = surfaceFolderRoots(surface);
-						const team = controller.store.get().team;
-						if (!roots.length || !team) return {};
-						const readSignal = AbortSignal.any([controller.signal, signal]);
-						const folder = new WebCompanyFiles(
-							cloud,
-							controller.profile,
-							controller.userId,
-							team.role,
-							readSignal,
-							companyCurrent,
-							team.capabilities.write,
-						).folder();
-						return (await readSurfaceFolderFiles(folder, roots, readSignal)).files;
-					};
-					const siteHosting = hostingNotingPublic(
-						controller.store,
-						createWebSiteHosting(cloud, controller.profile),
-					);
 					const view = new loadedSurface.SurfaceView(
 						{
 							store: surfaces,
 							mount: surfaceMount,
-							siteHosting: (surface) => {
-								if (isLocalSurfaceId(surface.id) || !surface.siteSlug) return undefined;
-								const site = liveWebsite(surface.siteSlug);
-								return site ? { siteId: site.id, client: siteHosting } : undefined;
-							},
+							siteHosting: siteHostingOf(),
 							siteTakenDown: (surface) => {
 								const site = surface.siteSlug ? liveWebsite(surface.siteSlug) : undefined;
 								return site !== undefined && controller.store.get().sitesTakenDown?.has(site.id) === true;
@@ -4045,6 +4295,7 @@ export function mountApplication(
 									{ ownerKind: "company", name: input.name, value: input.value, purpose: input.purpose },
 									signal,
 								),
+							plain: () => threadsOf(controller)?.state.view?.on === true,
 							availableDatabases: () => linkedCompanyDatabaseNames(controller.store.get().companyData),
 							refreshDatabases: () => companyDatabases?.refresh(),
 							canWrite: () => controller.store.get().team?.capabilities.write === true,

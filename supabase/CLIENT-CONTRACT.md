@@ -2838,6 +2838,20 @@ Five calls for signed-in members of the company; the shapes are `ThreadsPage`, `
 - `secretsNotReleased` on `qorpera_read_threads` (`20261001532000`): `[{name, changed}]`, the secrets the company's threads do not get, because nobody has read them and released them for agents. `changed`: an
   earlier value was released, and the new one has not been, so whoever changed it reads that agents don't get the new one before it is released. An owner or admin sees those of the company, a member
   their own, never a value. Only an operator of Qorpera releases one (`qorpera_release_thread_secret`), so a page says that it waits for that, and not how to do it.
+- `qorpera_say_to_threads(p_profile_id, p_client_id, p_says)` (`20261001524600`): one word of a person to every thread that lives, 1 to 600 characters. Who pays for the
+  company's own work now may say it, and its owners and admins (`maySay`); anybody else is `42501`, also who still pays for an old thread. It wakes no thread and stands until
+  `qorpera_take_back_standing_word(p_word_id)`, by those same and by the one who said it (`mayTakeBack` on each word). At most 12 stand at a time (`54000`), and what stands already is not
+  said again (`23505`). The same `p_client_id` answers the same.
+- `qorpera_read_standing_words(p_profile_id)`: `words` that stand, the newest last, and the last ten `takenBack`, the newest first. `heard` of `of` counts the threads that live now; for a word
+  that was taken back it counts who has heard that. `takenBack` is `{by, at, left}`: with `left` true nobody took it back, but `by`, who said it, has left the company.
+  In a thread each of its lines carries `standing: {wordId, over}`; `over` is true on the line that says it does not hold any more, so a page never reads that from the words.
+- `wishes` on a hand-in (`20261001524800`): what people wrote on the cards of that thing and nobody has decided yet, each with `by`, `says`, `at`, what the agent says of it (`done`, `did`) and
+  what a stranger saw (`met` is `met`, `not_met`, `unseen` or null where nobody has looked, and `saw` in their own words). `done` false: it was not done, and `did` says why. What is `not_met` comes
+  before nobody: the hand-in is `sent_back`. `stands` says where it is beside this version: `in`, a stranger looks at it in this one; `answered`, by an earlier version or by `did`; `behind`,
+  nobody has looked, because eight at most are looked at in one version, the oldest first; `after`, written after this version and not in it yet. A yes or a no closes `in` and `answered`;
+  `behind` and `after` stay open for the next version, so a page says so beside the yes.
+- `qorpera_withdraw_wish(p_thread_id, p_wish)`: whoever wrote it takes it back, where `mayWithdraw` is true. `p_wish` is its `wish`, and the answer is the line that says so, with
+  `withdraws`. The same again answers the same. `42501` for somebody else's, `55000` when a yes or a no has answered it. The agent reads the line in its next round and is not woken for it.
 - A page hears changes on the live topic `threads`. `qorpera_read_company_sessions` lists no hand-ins: a thread at work is one row, and so is a stranger.
 
 ### The company as its sessions (20261001523500_company_as_sessions)
@@ -2868,7 +2882,7 @@ Members of the company only, signed in; everyone else gets the same refusal as f
   from before the company began. Work that overlaps counts once, and a run's silence is no work, also after somebody stopped it. `live[]` also says what
   was `opened` to everybody without a new version, what went to the company's `ownHost`, and how many changes went live without a member's yes
   (`withoutYes`): those that landed by themselves. A change that nobody tried waits for a member also where an Interface applies work directly: it stands in
-  `needs[]` and in `made[].waiting`, and the yes it gets is a yes. `strangerCan[]` leaves out what was tried in another version than the one that went live, and what was undone since. `undone[]` is each step back
+  `needs[]` and in `made[].waiting`, and the yes it gets is a yes. `strangerCan[]` leaves out what was tried in another version than the one that went live, and what was undone since. A change that was taken back stands in `undone[]` too, and a step back and forward that no publish came between stands nowhere. `undone[]` is each step back
   (`back`) or forward in the history of a thing that somebody outside can open, with `what` and `byUserId`, once the page outside has it; the version such a step publishes is not in `live[]`. With `ownHost`
   it was sent to a host of its own, and nobody here knows when that host shows it. `serviceActs` counts
   acts in other services that were allowed, `browserRuns` the runs that acted on websites. What another member's private talk did counts in `privateActs`
@@ -3166,6 +3180,55 @@ machine.
 > **Scope reset, 2026-10-17.** The preview route (development server previews, step 5i) is deferred and outside
 > this rebuild ([the scope amendment](../QORPERA-REBUILD-SCOPE-AMENDMENT-2026-10-17.md), §3). Repositories and
 > coding executors stay.
+
+### One session as a page (20261001523600_session_page)
+
+`qorpera_read_session_page(p_session_id uuid) → jsonb` `{schema:"qorpera.session-page/v1", at, sessionId, surfaceId, surfaceSlug, surfaceTitle, startedAt,
+askedBy, work, seen, ownHost, goesLive, made[], sentence, tried}`, for every member of its company; `P0002` for anybody else. The conversation itself comes from
+the workspace, as before.
+
+- Asked for a stranger's session it answers with the one that is tried: compare `sessionId`.
+- `work` is the line of `working` or `waiting` with `alive`, or null when nobody is at it. `askedBy` is null for what the company started itself.
+- `goesLive` is `by_itself`, `after_yes`, `after_publish` (always so on a host of the company's own), or null for a thing that is no page. It does not say whether the page has an
+  address yet. `made[].liveAt` says when it was published; only with `seen` can
+  somebody outside open it.
+- `sentence` is what the session set out to show: `ended` is `proven`, `false`, `owner` or null, and `current` is false when it was shown with another version.
+  Found false is an answer, never a failure. `tried` is the last stranger's try, `current` in the same sense.
+
+`qorpera_answer_shown_work(p_session_id uuid, p_shown jsonb, p_yes boolean, p_why text default null) → the session` is a yes or a no to exactly what a card showed. `p_shown` is `{changeId: headSha|null}` with
+every open change of the session. Anything more, less or newer there is refused with `55000` and `details: "changed"`, and nothing is approved or discarded: read again, and show it again.
+It works where a yes publishes by itself too, which a reviewed `approve_all` refuses.
+
+`qorpera_take_back_change(p_change_id uuid) → {state, byUserId, at}` (`20261001525000_take_back_a_live_change`) takes exactly one live change out of the code and off the page outside. Later
+work stays. Asked again, or by two at once, it is one undoing. `takeBack` on `made[]` here and on `handIns[]` of a thread says how far it is: `asked`, `publishing`, `not_published` (out of the
+code, and the page outside still has it: call again to publish), `done`, `built_on` (newer work is built on it, and nothing was changed) or `failed` (nothing was changed). The change is `reverted`,
+and the hand-in `undone`, only once the page outside has been published without it. Refused with `55000` and `details`: `not_live`, `own_host` (every publishing there is looked through first),
+`not_by_itself`, `went_together` (it landed in one piece with other changes) or `others_wait` (something else is approved and not live yet, and would go live with it).
+
+Before the press: `takesBack` on a live hand-in (`qorpera_read_thread`) and on `made[]` of a session's page is `{answer, why, with, seconds, clean, saved}`, whether one press would take this change back at once, now. `yes` rests on a number:
+`seconds` is the longest of the last five publishings of the past day, each from the moment it was asked for and with its build, and it is below 60. On a website that is built first, a `yes` also needs that nothing has landed since.
+On a plain website it needs only that nothing later touched the same files: a missing file does not stop the publishing there, so the page outside is without the change, but something later may miss it. `clean` is stricter, for a rule that decides without a person: `yes`, and nothing at all has landed since, and never on a website with a server of its own: what a change has saved there does not come back with the code.
+`saved` is true where this change touches such data (migrations, a data folder, a database file); a page says so before the press. `tries` means that the press is taken, and why it may take longer or fail:
+`later_work`, `not_published`, `not_built`, `paused`, `no_hours`, `busy`, `slow` (60 seconds or more) or `time_unknown`. `no` is exactly what the press refuses, with the same reason in the error's detail: `own_host`, `not_by_itself`,
+`not_live`, `went_together` (`with` names the others), `under_way` (answered with how far it is, not refused), `others_wait` or `built_on`. Inside the database the rule is `qorpera_one_press_takes_back(p_change_id)`.
+
+`takeBack` says `not_built` when the website cannot be built without the change: the page outside keeps it, and the thread that made it is woken with what the build said. What was taken back leaves the history in both directions. A refresh of a page (`qorpera_surface_trigger_runtime_refresh`) shows what is live when a worker takes it, never what was live when it was asked for.
+
+`qorpera_read_thing_threads(p_surface_id uuid) → jsonb` (`20261001524200_threads_of_a_thing`) `{schema:"qorpera.thing-threads/v1", threads:[{threadId, sessionIds[]}]}`: the agent threads that
+have handed something in for one thing, the latest first. The same migration adds three facts: `holds[]` on a hand-in (`{headSha, title, saw, at}`, everything one yes covers, the oldest first;
+`headSha` and `saw` are null where nobody tried it by itself, and only what has a `headSha` may be named to `qorpera_refuse_hand_in`), `waits[]` on a thread (`{handInId, title, before, since}`)
+and `threadId` on `made[]` of the company's read. `whyCode` on a thread names why it stands (`switched_off`, `company_paused`,
+`no_hours`, `not_payer`, `used_up`, `sign_in`, `no_plan`, `share_used`, `room_unknown`, `no_machine`, `could_not_start`, `restarted`, `nightly_copy`, `back_empty`, `back_unheard`, `back_broke`, `back_reached`, `back_wrong`, `back_stuck` or `other`), and a thread that gives its goal back counts in `needsYou` for whoever pays for it.
+
+`20261001525500_the_front_page_says_who` adds `whyOwn` on a thread (the agent's own sentence beside a `back_` code), `answered` on a hand-in (`{yes, byUserId, at}`, null while it waits; `byUserId` is null for a no, whose
+sayer is not recorded), and on `day.live[]` of the company's read `yours` and `yoursAt`: how many of these changes the reader said yes to, and when the last one landed. `day.mailsWait` is how many letters
+this reader can say yes to, by the same condition as `answerIn`. `qorpera_read_letters` lists a waiting letter of the company however long it has waited, and with its whole text. `to`, `cc` and `bcc` stand apart.
+`cut` is true where a text is longer than what stands here; a page gives no yes to a letter with `cut`. On a session's page the title and the words of work that waits for a yes are never cut either.
+
+`qorpera_read_letters(p_profile_id uuid, p_thread_id uuid default null, p_hours integer default null)` → `{schema: "qorpera.letters/v1", letters[], more}` (`20261001524400_letters_can_be_opened`): what one
+thread sent, is sending or wants to send, or the whole company in the last 1 to 168 hours, the newest 100 first. Each letter is `{letterId, state: sent|sending|waits|failed, at, to[], cc[], subject, text, by, threadId,
+answers[], answerIn}`. Whoever may read the company's mail may read them (`42501` otherwise). An answer belongs to the newest letter sent before it. `text` is null once the mail itself has been cleared, `text` and `subject` where a letter that waits cannot be read, the text of an answer also where the company's mail hides it. `answerIn` is the
+conversation where this member can answer a letter that waits.
 
 ### Thread interactions (typed cards, bundle v75)
 

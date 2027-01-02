@@ -1103,6 +1103,7 @@ describe("account and route ownership", () => {
 			auth: new AuthController(f.cloud),
 			invitations: 0,
 			openSettings: () => {},
+			openPlans: () => undefined,
 			openFeedback: () => {},
 			openFriends: () => {},
 			route: { name: "company", profileId: profileA.profileId, section: "home" } as const,
@@ -1939,6 +1940,7 @@ describe("account and route ownership", () => {
 			auth: new AuthController(f.cloud),
 			invitations: 0,
 			openSettings: () => {},
+			openPlans: () => undefined,
 			openFeedback: () => {},
 			openFriends: () => {},
 		};
