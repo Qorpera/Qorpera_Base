@@ -58,7 +58,7 @@ Rollback: `select cron.unschedule('qorpera-company-deletions')`. Requests then w
 | Company File and folder objects (Storage, NAS) | artifact GC worker, deleted-profile phase (catalog rows outlive the purge) | exists; runs once the worker is deployed (not deployed on 29 Sep) |
 | Credential capsules and recovery backups in Storage | artifact GC worker, from `qorpera_company_storage_deletions` (D5a) | D5a; same worker |
 | Recovery backups on the recovery service's NAS and journal | operator runbook (a per-company service) | last |
-| Coding NAS workspaces `workers/<company>/` | coding executor (D5b) | D5b |
+| Coding NAS workspaces `workers/<company>/`: the text and output of every command its sessions ran, and the workspaces of sessions from before the company folder | coding executor, within an hour of the purge (migration 20261001575000, `storageClearing`) | counts until `storageClearing` is `"remove"`; workspaces that belong to session users stay and are counted as `notOurs`: operator runbook below |
 | Connected-account tokens at Google/GitHub | the broker or shared vault that sealed them, from `qorpera_connector_token_revocations` (D6) | D6; live once the broker and vault builds are rolled |
 | Model logins (ChatGPT, Claude) | our rows are purged and a node capsule's Storage object goes with D5a; the member signs out at the provider | by design |
 | Per-company broker units, recovery services, office host config (older companies), office reset archives, the emptied workbench mount and its NAS export | operator runbook | last |
@@ -233,8 +233,20 @@ records what it waits for.
      before then. It needs the object gateway with the `/v1/folder-gc` lane deployed.
 - **D5b** NAS: the Company Computer workbench, emptied by the office provider as the last step of its
   retirement (D3b above; "Office retirement" in RUNTIME-OFFICE-RETENTION.md), and coding workspaces
-  `workers/<company>/` (the coding executor cannot remove them alone: their files belong to session
-  users; not built yet).
+  `workers/<company>/` (migration 20261001575000). The coding executor lists the folders under `workers/`
+  by their ids and asks `qorpera_coding_storage_settled`, 200 at a time. The database answers only the
+  executor that works on exactly this storage, and calls a company gone only when its profile, its
+  environment and the session are all gone. Of a living company's sessions it names those archived 30 days
+  ago, and of these only the commands go (`guest-state/host-commands`). Everything it does not name stays.
+  - **Count first.** Without `storageClearing` in its configuration, or with `"count"`, the executor
+    removes nothing. Once a day it logs `coding-storage-settled` with `mode: "count"`, how many folders
+    it `listed`, and for `company` and `session` how many sessions, files and bytes a removal would take.
+    `complete: false` means that it stopped at two minutes, and the figures are a lower bound.
+  - **Then remove.** `"storageClearing": "remove"` is a step of its own, decided with those figures in hand.
+    The executor then clears at most 50 folders an hour, and logs how many it `removed`.
+  - **What stays:** files of sessions from before the company folder belong to the session's own user, whom
+    the executor is not. It counts such a folder as `notOurs` and goes on. An operator removes
+    `workers/<company>/` as root, after the same question to the database.
 - **ChatGPT plan logins** (Sign in with ChatGPT slice 1c, migration 20260928359960; built switched off with
   the login kind). Each finisher pass revokes the connections of the company's members' plan logins, as for
   a member who left. A connection that still pays a queued or leased job waits for a later pass: the stop

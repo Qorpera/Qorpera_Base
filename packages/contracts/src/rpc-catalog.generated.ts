@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1041,
-	lastMigration: "20261001523500_company_as_sessions.sql",
-	migrationsSha256: "f4d0f91ce196cbeaaf3b8a09b54e2e9b8fd674a40164f56657788ccdd9c94e66",
-	rpcCount: 3538,
+	migrationCount: 1042,
+	lastMigration: "20261001575000_coding_storage_is_cleared.sql",
+	migrationsSha256: "e7b45094f753cc273c5f5094d6c6f9a68acaeef66e0a73337d8b6a53041cc0bd",
+	rpcCount: 3539,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -627,6 +627,7 @@ export const RPC_CATALOG = {
 	qorpera_coding_snapshot_plan: { overloads: [{ r: ["p_state","p_snapshot"], o: ["p_build","p_waiting_until","p_failure"] }], roles: [] },
 	qorpera_coding_snapshot_view: { overloads: [{ r: ["p_snapshot"], o: [] }], roles: [] },
 	qorpera_coding_stopped_event: { overloads: [{ r: ["p_reason","p_stopped"], o: [] }], roles: [] },
+	qorpera_coding_storage_settled: { overloads: [{ r: ["p_owner","p_machine_id_sha256","p_root_path","p_sessions"], o: [] }], roles: ["service_role"] },
 	qorpera_coding_stranger: { overloads: [{ r: ["p_session_id"], o: [] }], roles: [] },
 	qorpera_coding_turn_failure: { overloads: [{ r: ["p_worker","p_summary"], o: [] }], roles: [] },
 	qorpera_coding_turn_id: { overloads: [{ r: ["p_worker_id","p_sequence"], o: [] }], roles: [] },
