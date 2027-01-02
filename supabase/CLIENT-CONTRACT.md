@@ -2888,6 +2888,12 @@ Members of the company only, signed in; everyone else gets the same refusal as f
   or decide. A question to the member who asked, and work of theirs that broke, is in that member's answer alone; finished changes are in everybody's
   who may approve them. For work that stopped, `what` is the newest change it had handed in, if any, and `count` how many: never call that failed. The versions of one exploration are one `choice`. A viewer gets none. `made[].waiting` is the same for everybody: to a viewer
   say that it waits for a member's yes.
+- `needs[]` of the kind `letter_unanswered`, for owners and admins: a conversation in which somebody outside has waited four hours for an answer, for 14 days,
+  50 at most. `title` is who wrote, `what` the newest subject, `count` how many letters, `since` the first of them, and `mailThread` (this kind alone has it)
+  the conversation for `qorpera_member_mail_thread`. It goes when anybody answers from the company in that conversation, when the conversation is archived or
+  thrown away, while an answer waits for a yes (that has its own line), and when a routine was woken by the letter and its run did not break off. Automated
+  letters, newsletters, codes for an account, blocked senders, members and the company's own mailboxes never stand there. **A mailbox kept in Gmail is left
+  out:** an answer written in Gmail itself is not brought in, so nobody here can say that nobody has answered. Who wrote is what the sender calls itself.
 - `places` is the sum over the `plans` that can pay for work here, as last reckoned. Of the check-in owner's own Claude plans these are the ones the company
   fills: the one in use, or all of them with `all_plans`, where a used-up plan has none and a refused or signed-out one is left out. Null where no plan says
   how many agents it has room for; then no number of places is shown.

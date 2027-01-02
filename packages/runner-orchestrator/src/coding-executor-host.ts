@@ -16,6 +16,9 @@ import {
 	idleRuleBusy,
 	isUuid,
 	parseCloudCodingNasPolicy,
+	type ThreadClaimedThing,
+	type ThreadHandInChecked,
+	type ThreadHandInToCheck,
 	UUID_PATTERN,
 } from "@qorpera/contracts";
 import { withAbortScope, withAbortScopes, withTimeoutScope } from "./abort-scope.ts";
@@ -59,6 +62,7 @@ import {
 	codingFolderBoundarySaving,
 	codingFolderBoundaryUnreadable,
 	codingFolderSaveRefused,
+	codingFolderViewSaved,
 } from "./coding-folder-control.ts";
 import {
 	CODING_FOLDER_COMPANY_ROOT,
@@ -145,6 +149,7 @@ import { CodingSiteCollector } from "./coding-site-collector.ts";
 import type { CodingSnapshotBuilder } from "./coding-snapshots.ts";
 import type { CodingStandbyPool } from "./coding-standby-pool.ts";
 import { type CodingNasStorage, createCodingNasStorage } from "./coding-storage.ts";
+import { type CodingThreadRepositories, THREAD_HAND_IN_CHECK_ATTEMPTS } from "./coding-thread-repositories.ts";
 import { type LxdCodingVmBinding, lxdCodingVmPlan, lxdLegacyCodingMachineJournalPlan } from "./coding-vm.ts";
 import { publishCloudCodingDraftPullRequest } from "./coding-workspace.ts";
 import type {
@@ -304,7 +309,7 @@ export interface LxdCodingExecutorHostOptions {
 		control: Pick<CodingFolderControl, "boundary" | "restarted" | "secrets"> &
 			Partial<Pick<CodingFolderControl, "releaseReads">>;
 		client: LxdInstanceExecStreamClient;
-		repositories?: CodingFolderRepositories;
+		repositories?: CodingFolderRepositories & Partial<CodingThreadRepositories>;
 		onMount?(mount: {
 			workerId: string;
 			machineId: string;
@@ -1457,6 +1462,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		let started: { bootId: string; uid: number; starts: number };
 		let baseSha: string | null;
 		let cwd: string;
+		let checkouts: CodingWorkspace["checkouts"];
 		let resolvedSetup: ParsedCodingSetup | null = discoveredSetup;
 		if (isSurfaceWorkspace) {
 			started = await startPromise;
@@ -1518,6 +1524,12 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 					this.#repositorySession(gitClaim, machine, storage, initialUid, sha, root),
 					overlapSignal,
 				);
+				if (claim.thread)
+					checkouts = await this.#checkOutThings(
+						claim.thread.things,
+						this.#repositorySession(gitClaim, machine, storage, initialUid, sha, root),
+						overlapSignal,
+					);
 				return { root, baseSha: sha, cwd: repoCwd, preparedWorktree: true, setup: discoveredSetup };
 			})();
 			let repo: {
@@ -1588,7 +1600,39 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 			folder: { uid: started.uid, cwd, packageCaches },
 		};
 		this.#prepared.set(claim.workerId, ready);
-		return { workspace: { vmId: machine.machineId, baseSha }, setup: resolvedSetup };
+		return {
+			workspace: { vmId: machine.machineId, baseSha, ...(checkouts ? { checkouts } : {}) },
+			setup: resolvedSetup,
+		};
+	}
+	async #checkOutThings(
+		things: readonly ThreadClaimedThing[],
+		session: CodingFolderRepositorySession,
+		signal: AbortSignal,
+	): Promise<CodingWorkspace["checkouts"]> {
+		const folder = this.#options.folder;
+		if (!folder?.repositories?.checkOutThings) return undefined;
+		const { workerId } = session.claim;
+		const { machineId } = session.machine;
+		let asked: Promise<boolean> | undefined;
+		// WHY: a view that outlived the last turn may still hold writes the folder has not seen; moving its files then
+		// would set that work against the new ones.
+		const saved = () => {
+			asked ??= (async () => {
+				const held = await folder.views.held(workerId, signal);
+				if (!held) return true;
+				const own = await folder.views.viewOf?.(workerId, signal);
+				if (own === undefined || held.machineId !== machineId) return false;
+				const boundary = await folder.control.boundary(machineId, [], signal);
+				return codingFolderViewSaved(boundary.views.find((view) => view.viewId === own));
+			})().catch((error: unknown) => {
+				signal.throwIfAborted();
+				this.#checksReport({ event: "thread-saved-unknown", workerId, error });
+				return false;
+			});
+			return asked;
+		};
+		return await folder.repositories.checkOutThings(session, things, saved, signal);
 	}
 	#startFolder(
 		folder: FolderOptions,
@@ -2052,6 +2096,80 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		if (ttl < 1000) throw new Error("CODING_HOST_LEASE_REFRESH_EXPIRED");
 		await transport.refresh(scope, leaseHash, ttl, signal);
 	}
+	async #saved(folder: FolderOptions, ready: Prepared, signal: AbortSignal): Promise<void> {
+		const { claim, machine, storage } = ready;
+		const views = this.#options.folder?.views;
+		const starts = this.#folderStarts.get(machine.machineId) ?? 0;
+		// WHY: the export reads only what this session's own view saved; another session's unsaved view shows it nothing.
+		const own = await views?.viewOf?.(claim.workerId, signal);
+		const mine = own === undefined ? undefined : [own];
+		const savedBy = performance.now() + CODING_FOLDER_SAVE_WAIT_MS;
+		let boundary = await folder.control.boundary(machine.machineId, [], signal);
+		for (;;) {
+			const saving = codingFolderBoundarySaving(boundary, mine);
+			if (saving && performance.now() >= savedBy) throw new Error("CODING_FOLDER_SAVE_SLOW");
+			if (!saving && !codingFolderBoundaryChecking(boundary, mine)) break;
+			await setTimeout(CODING_FOLDER_CHECK_RETRY_MS, undefined, { signal });
+			boundary = await folder.control.boundary(machine.machineId, [], signal);
+		}
+		const held = codingFolderBoundaryHeld(boundary, mine),
+			unreadable = codingFolderBoundaryUnreadable(boundary);
+		if (held === "READS_UNPROVEN" || unreadable)
+			await this.#exclusive(machine.machineId, signal, async () => {
+				if ((this.#folderStarts.get(machine.machineId) ?? 0) !== starts) {
+					if (unreadable) await this.#markForFolder(machine, true, signal);
+					return;
+				}
+				const journal = lxdCodingMachineJournalPlan(machine, this.#placement);
+				await this.#run(claim, machine, storage, signal);
+				await this.#stopForFolder(folder, machine, journal, signal, unreadable);
+				await this.#runFolder(folder, claim, machine, storage, journal, signal);
+			});
+		const refusal = codingFolderSaveRefused(boundary, mine);
+		if (refusal) throw new CodingSaveRefused(refusal === "unchecked");
+		if (held !== undefined) throw new Error(`CODING_FOLDER_BOUNDARY_HELD:${held}`);
+		this.#current(ready);
+	}
+	async handInsSaved(claim: CodingSessionClaim, signal: AbortSignal): Promise<void> {
+		const ready = this.#active(claim);
+		const folder = this.#options.folder;
+		if (!folder || !ready.folder) throw new Error("CODING_REPOSITORY_NOT_HERE");
+		await this.#saved(folder, ready, signal);
+	}
+	async checkHandIn(
+		claim: CodingSessionClaim,
+		handIn: ThreadHandInToCheck,
+		place: number,
+		signal: AbortSignal,
+	): Promise<ThreadHandInChecked> {
+		const ready = this.#active(claim);
+		const repositories = this.#options.folder?.repositories;
+		if (!repositories?.checkHandIn || !ready.folder || !ready.baseSha) throw new Error("CODING_REPOSITORY_NOT_HERE");
+		const home = this.#repositorySession(
+			requireGitClaim(claim),
+			ready.machine,
+			ready.storage,
+			ready.folder.uid,
+			ready.baseSha,
+			await this.#directory("git", signal),
+		);
+		const named = { ...claim, repository: handIn.repository };
+		return await repositories.checkHandIn(
+			{
+				...home,
+				claim: named,
+				checksSwitch: async () => ({ checks: handIn.checks, site: false }),
+				runChecks: (input, checked) =>
+					this.#checksRunner.runChecks(
+						named,
+						{ ...input, attempt: place * THREAD_HAND_IN_CHECK_ATTEMPTS + input.attempt },
+						checked,
+					),
+			},
+			handIn,
+			signal,
+		);
+	}
 	async publish(
 		claim: CodingSessionClaim,
 		submission: Extract<CodingSubmission, { kind: "finish" }>,
@@ -2070,37 +2188,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 			throw new Error("CODING_REPOSITORY_NOT_HERE");
 		let bundle: Buffer;
 		if (folder && ready.folder) {
-			const { machine, storage } = ready;
-			const starts = this.#folderStarts.get(machine.machineId) ?? 0;
-			// WHY: the export reads only what this session's own view saved; another session's unsaved view shows it nothing.
-			const own = await folder.views.viewOf?.(claim.workerId, signal);
-			const mine = own === undefined ? undefined : [own];
-			const savedBy = performance.now() + CODING_FOLDER_SAVE_WAIT_MS;
-			let boundary = await folder.control.boundary(machine.machineId, [], signal);
-			for (;;) {
-				const saving = codingFolderBoundarySaving(boundary, mine);
-				if (saving && performance.now() >= savedBy) throw new Error("CODING_FOLDER_SAVE_SLOW");
-				if (!saving && !codingFolderBoundaryChecking(boundary, mine)) break;
-				await setTimeout(CODING_FOLDER_CHECK_RETRY_MS, undefined, { signal });
-				boundary = await folder.control.boundary(machine.machineId, [], signal);
-			}
-			const held = codingFolderBoundaryHeld(boundary, mine),
-				unreadable = codingFolderBoundaryUnreadable(boundary);
-			if (held === "READS_UNPROVEN" || unreadable)
-				await this.#exclusive(machine.machineId, signal, async () => {
-					if ((this.#folderStarts.get(machine.machineId) ?? 0) !== starts) {
-						if (unreadable) await this.#markForFolder(machine, true, signal);
-						return;
-					}
-					const journal = lxdCodingMachineJournalPlan(machine, this.#placement);
-					await this.#run(claim, machine, storage, signal);
-					await this.#stopForFolder(folder, machine, journal, signal, unreadable);
-					await this.#runFolder(folder, claim, machine, storage, journal, signal);
-				});
-			const refusal = codingFolderSaveRefused(boundary, mine);
-			if (refusal) throw new CodingSaveRefused(refusal === "unchecked");
-			if (held !== undefined) throw new Error(`CODING_FOLDER_BOUNDARY_HELD:${held}`);
-			this.#current(ready);
+			await this.#saved(folder, ready, signal);
 			if (gitClaim.repository.host === "qorpera") {
 				const repositories = folder.repositories;
 				if (claim.surfaceSession) {

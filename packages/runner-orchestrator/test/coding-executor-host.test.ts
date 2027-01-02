@@ -30,6 +30,7 @@ import {
 	parseCloudCodingNasPolicy,
 	parseCodingGuestAnswer,
 	parseCodingGuestRequest,
+	type ThreadHandInToCheck,
 } from "@qorpera/contracts";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { type CodeCheck, type CodeSiteRecipe, codeChecksTail } from "../src/code-checks.ts";
@@ -99,6 +100,7 @@ import {
 import type { CodingSecretMask } from "../src/coding-secret-mask.ts";
 import { type ParsedCodingSetup, parseCodingSetup } from "../src/coding-setup.ts";
 import { CodingSetupLifecycle } from "../src/coding-setup-lifecycle.ts";
+import type { CodingThreadRepositories } from "../src/coding-thread-repositories.ts";
 import { type LxdCodingVmBinding, lxdCodingVmPlan } from "../src/coding-vm.ts";
 import {
 	type LxdExecPipeRequest,
@@ -5024,6 +5026,76 @@ describe("a coding session on the folder model", () => {
 			expect(recorded.at(-1)).toBeInstanceOf(Error);
 		}
 	});
+	it("checks a thread's things out before its view is mounted, and only once the last turn's writes are saved", async () => {
+		const f = await folderFixture();
+		f.claim.repository = { host: "qorpera", owner: "acme", name: "desk", baseBranch: "main" };
+		const surfaceId = randomUUID();
+		f.claim.thread = {
+			threadId: randomUUID(),
+			number: 1,
+			round: 1,
+			things: [
+				{
+					surfaceId,
+					slug: "site",
+					title: "Site",
+					repository: { host: "qorpera", owner: "acme", name: "site", baseBranch: "main" },
+					subpath: null,
+					started: true,
+					recorded: false,
+					settled: [],
+				},
+			],
+		};
+		const saved: boolean[] = [];
+		const out = [{ surfaceId, says: "Not today." }];
+		const checkOutThings = vi.fn<CodingThreadRepositories["checkOutThings"]>(async (_session, _things, ask) => {
+			saved.push(await ask(), await ask());
+			return out;
+		});
+		const start = vi.fn<NonNullable<CodingFolderRepositories["start"]>>(async () => ({ baseSha: f.baseSha }));
+		Object.assign(f.repositories, { start, checkOutThings });
+		const viewOf = vi.fn(async (): Promise<string | undefined> => f.viewId);
+		Object.assign(f.views, { viewOf });
+
+		const workspace = await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		expect(workspace).toEqual({ vmId: f.machine.machineId, baseSha: f.baseSha, checkouts: out });
+		const [session, things] = checkOutThings.mock.calls[0] as Parameters<CodingThreadRepositories["checkOutThings"]>;
+		expect([session.claim.workerId, session.machine.machineId]).toEqual([f.claim.workerId, f.machine.machineId]);
+		expect(things).toBe(f.claim.thread.things);
+		const order = (mock: { mock: { invocationCallOrder: number[] } }) => mock.mock.invocationCallOrder[0] as number;
+		expect(order(f.repositories.prepare)).toBeLessThan(order(checkOutThings));
+		expect(order(checkOutThings)).toBeLessThan(order(f.views.attach));
+		expect(f.boundary).not.toHaveBeenCalled();
+		f.host.endTurn(f.claim);
+
+		const views = (unsaved: number) => ({
+			machine: f.machine.machineId,
+			reads: "released" as const,
+			views: [
+				{ viewId: randomUUID(), unsaved: 3 },
+				{ viewId: f.viewId, unsaved },
+			],
+		});
+		f.boundary.mockResolvedValueOnce(views(0));
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		f.host.endTurn(f.claim);
+		f.boundary.mockResolvedValueOnce(views(1));
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		f.host.endTurn(f.claim);
+		f.boundary.mockRejectedValueOnce(new Error("the folder service is away"));
+		await f.host.prepareWorkspace(f.claim, f.turn(), f.signal);
+		expect(saved).toEqual([true, true, true, true, false, false, false, false]);
+		expect(f.boundary).toHaveBeenCalledTimes(3);
+
+		delete f.claim.thread;
+		f.host.endTurn(f.claim);
+		expect(await f.host.prepareWorkspace(f.claim, f.turn(), f.signal)).toEqual({
+			vmId: f.machine.machineId,
+			baseSha: f.baseSha,
+		});
+		expect(checkOutThings).toHaveBeenCalledTimes(4);
+	});
 	it("returns noChange for a Qorpera repository when headSha equals baseSha without landing or pushing", async () => {
 		const f = await folderFixture();
 		f.claim.repository = { host: "qorpera", owner: "acme", name: "shop", baseBranch: "main" };
@@ -6110,6 +6182,47 @@ describe("a run of a repository's checks in the session's machine (own code stor
 	/** The check a command of a run is, by its environment: undefined for the copy. */
 	const checkOf = (run: { environment: Readonly<Record<string, string>> }) => run.environment.QORPERA_CHECK_RUN;
 
+	it("checks each hand-in of a thread in its own repository, by its own switch, in a folder of its own", async () => {
+		const f = await checksFixture();
+		const handIn = (name: string, checks: boolean): ThreadHandInToCheck => ({
+			handInId: randomUUID(),
+			surfaceId: randomUUID(),
+			repository: { host: "qorpera", owner: "acme", name, baseBranch: "main" },
+			headSha: COMMIT,
+			checks,
+			settled: [],
+		});
+		const seen: unknown[] = [];
+		const checkHandIn = vi.fn<CodingThreadRepositories["checkHandIn"]>(async (session, { headSha }, signal) => {
+			seen.push([
+				session.claim.repository.name,
+				session.claim.workerId,
+				(await session.checksSwitch?.(signal))?.checks,
+			]);
+			for (const attempt of [1, 2] as const)
+				await session.runChecks?.({ commit: headSha, checks: CHECKS.slice(0, 1), attempt, site: null }, signal);
+			return { outcome: "unchanged" };
+		});
+		Object.assign(f.repositories, { checkHandIn });
+		await f.host.handInsSaved(f.claim, f.signal);
+		expect(f.boundary).toHaveBeenCalledTimes(1);
+		for (const [place, one] of [handIn("site", true), handIn("app", false)].entries())
+			expect(await f.host.checkHandIn(f.claim, one, place, f.signal)).toEqual({ outcome: "unchanged" });
+		expect(seen).toEqual([
+			["site", f.claim.workerId, true],
+			["app", f.claim.workerId, false],
+		]);
+		expect(f.calls("qorpera_code_checks_switch")).toEqual([]);
+		const attempts = f.logged.filter((event) => event.event === "code-checks" && event.step === "run");
+		expect(attempts.map((event) => [event.attempt, event.state])).toEqual([1, 2, 3, 4].map((at) => [at, "passed"]));
+		const copies = f
+			.ran()
+			.filter((run) => checkOf(run) === undefined)
+			.map((run) => JSON.stringify(run));
+		expect(copies.filter((run) => run.includes("/company/code/acme/site/repo.git")).length).toBeGreaterThan(0);
+		expect(copies.filter((run) => run.includes("/company/code/acme/app/repo.git")).length).toBeGreaterThan(0);
+		expect(copies.filter((run) => run.includes("/company/code/acme/shop/"))).toEqual([]);
+	});
 	it("lands through a session that runs the checks: the switch under the turn's lease, then a run that passes", async () => {
 		const f = await checksFixture();
 		expect(CODING_HOST_RPCS).toContain("qorpera_code_checks_switch");
