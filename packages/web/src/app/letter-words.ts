@@ -43,12 +43,19 @@ export function letterWhyWords(letter: Letter, mine: (name: string) => boolean, 
 		case "first_answer": {
 			const name = why.who ? listed(why.who.split(", ")) : who;
 			if (letter.state !== "waits")
-				return t("It asked, because nobody here had written to {name} before.", { name });
+				return [
+					t("It asked, because nobody here had written to {name} before.", { name }),
+					letter.state === "sent"
+						? t("It has gone out, so nobody is asked again just because they are new here.")
+						: "",
+				]
+					.filter(Boolean)
+					.join(" ");
 			return [
 				why.kind === "first_letter"
 					? t("It asks, because nobody here has written with {name} before.", { name })
 					: t("It asks, because nobody here has written to {name} before.", { name }),
-				t("After a yes, agents may write to them without asking."),
+				t("Once it has gone out, nobody is asked again just because they are new here."),
 			].join(" ");
 		}
 		case "doubt":

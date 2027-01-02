@@ -1,7 +1,7 @@
 # Changelog
 
 ## [Unreleased]
-- A letter that waits because nobody here has written to somebody before says whom that is about, an answer as well as a first letter, and that a yes lets agents write to them without asking (`app/letter-words.ts`).
+- A letter that waits because nobody here has written to somebody before says whom that is about, an answer as well as a first letter, and that nobody is asked again just because they are new, once it has gone out (`app/letter-words.ts`).
 - What a person stumbled over in a real browser, in companies whose agents have goals:
   - One truth about who is at work (`app/company-now.ts`): an agent's work stands once, and the front page no longer says that the company stands still beside an agent that works or is next in line.
   - Nothing that the platform writes to an agent stands in its conversation (`app/agent-words.ts`). What a member pressed stands as what they did, never as words under their name.

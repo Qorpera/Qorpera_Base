@@ -114,7 +114,7 @@ describe("the letters", () => {
 		await opened(letters([waits(), letter(), letter({ letterId: id(902), state: "sending" })]));
 		expect(all(".letters-waiting .letter")).toHaveLength(1);
 		expect(text(".letters-waiting .letter-why")).toBe(
-			"It asks, because nobody here has written with Ole before. After a yes, agents may write to them without asking.",
+			"It asks, because nobody here has written with Ole before. Once it has gone out, nobody is asked again just because they are new here.",
 		);
 		expect(text(".letters-waiting .letter-received")).toContain("Can you fetch it?");
 		expect(all(".letters-body > section h2").map((item) => item.textContent)).toEqual([
@@ -138,7 +138,7 @@ describe("the letters", () => {
 	});
 
 	it("says why a first letter and a first answer ask, whom that is about, and what a yes opens", () => {
-		const opens = "After a yes, agents may write to them without asking.";
+		const opens = "Once it has gone out, nobody is asked again just because they are new here.";
 		const asks = { state: "waits", to: ["kim@example.com", "bo@example.com"] } as const;
 		expect(said(why("first_letter", { who: "bo@example.com" }), asks)).toBe(
 			`It asks, because nobody here has written with bo@example.com before. ${opens}`,
@@ -152,6 +152,9 @@ describe("the letters", () => {
 		expect(said(why("first_letter"), asks)).toContain("written with kim@example.com before.");
 		expect(said(why("first_answer", { who: "bo@example.com" }), { ...asks, state: "failed" })).toBe(
 			"It asked, because nobody here had written to bo@example.com before.",
+		);
+		expect(said(why("first_answer", { who: "bo@example.com" }), { ...asks, state: "sent" })).toBe(
+			"It asked, because nobody here had written to bo@example.com before. It has gone out, so nobody is asked again just because they are new here.",
 		);
 	});
 
