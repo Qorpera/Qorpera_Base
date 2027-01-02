@@ -9,6 +9,9 @@ import {
 
 /** The node's agent exit writes its own health check here every 10 seconds (deploy/agent-exit, `health`). */
 export const AGENT_EXIT_HEALTH_PATH = "/run/qorpera-agent-exit/health.json";
+export const AGENT_EXIT_RULES_APPLIED_PATH = "/run/qorpera-agent-exit/rules-applied.json";
+const RULES_APPLIED_FRESH_MS = 60_000;
+const RULES_APPLIED_MAX = 500;
 const SHA = /^[0-9a-f]{64}$/;
 
 export interface RuntimeNodeAgentExit {
@@ -22,8 +25,10 @@ export interface RuntimeNodeAgentExit {
 	checkedAt: string | null;
 	healthy: boolean;
 	problemCount: number;
+	rulesApplied?: AgentExitRulesApplied;
 }
 
+export type AgentExitRulesApplied = Record<string, string | null> | null;
 export type AgentExitHealth = Pick<RuntimeNodeAgentExit, "checkedAt" | "healthy" | "problemCount">;
 /** The exit's answer: {schema, healthy, checkedAt (seconds, UTC), problems}. Only whether it is healthy, how many
  * problems it saw and when it checked leave the node: the problem texts name machines and addresses. Anything else
@@ -66,6 +71,23 @@ function readAgentExitHealth(bytes: Buffer | null): { health: AgentExitHealth; c
 	};
 }
 
+export function parseAgentExitRulesApplied(bytes: Buffer | null, now: number): AgentExitRulesApplied | undefined {
+	if (!bytes) return undefined;
+	let value: Record<string, unknown> | null;
+	try {
+		value = JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(bytes));
+	} catch {
+		return null;
+	}
+	if (value?.schema !== "qorpera.agent-exit-rules-applied/v1" || typeof value.at !== "string") return null;
+	if (!(Math.abs(now - Date.parse(value.at)) <= RULES_APPLIED_FRESH_MS)) return undefined;
+	const { companies } = value;
+	if (!companies || typeof companies !== "object" || Array.isArray(companies)) return null;
+	const entries = Object.entries(companies);
+	const known = entries.every(([company, version]) => isUuid(company) && (version === null || isUuid(version)));
+	return known && entries.length <= RULES_APPLIED_MAX ? Object.fromEntries(entries) : null;
+}
+
 /** Reports the node's agent exit to the database (qorpera_observe_runtime_node_agent_exit) on its own connection, apart
  * from the inventory: an unhealthy exit keeps new agent road machines off this node, never runs or sign-ins. One report
  * at a time. */
@@ -75,6 +97,7 @@ export class RuntimeNodeAgentExitPublisher {
 	readonly #policySha256: string;
 	readonly #registry: RuntimeNodeObserverRegistry;
 	readonly #read: () => Promise<Buffer | null>;
+	readonly #readApplied: () => Promise<Buffer | null>;
 	#pending = false;
 	constructor(
 		nodeId: string,
@@ -83,6 +106,8 @@ export class RuntimeNodeAgentExitPublisher {
 		registry: RuntimeNodeObserverRegistry,
 		// A file that cannot be read (missing, unprotected) is an unhealthy exit with no check (observe).
 		read: () => Promise<Buffer | null> = () => readLxdOfficeProtectedFile(AGENT_EXIT_HEALTH_PATH, 65536),
+		readApplied: () => Promise<Buffer | null> = () =>
+			readLxdOfficeProtectedFile(AGENT_EXIT_RULES_APPLIED_PATH, 65536).catch(() => null),
 	) {
 		if (!isUuid(nodeId) || !SHA.test(machineIdSha256) || !SHA.test(policySha256))
 			throw new Error("INVALID_NODE_AGENT_EXIT_PUBLISHER");
@@ -91,6 +116,7 @@ export class RuntimeNodeAgentExitPublisher {
 		this.#policySha256 = policySha256;
 		this.#registry = registry;
 		this.#read = read;
+		this.#readApplied = readApplied;
 	}
 	/** Posts the exit's answer and returns it, with why it is unhealthy for the observer's log line: the read's own code
 	 * (a missing or unprotected file) or the answer's (readAgentExitHealth). The report never carries the reason. */
@@ -106,6 +132,7 @@ export class RuntimeNodeAgentExitPublisher {
 				(error: unknown) => ({ bytes: null, failed: runtimeNodeObserverCode(error) }),
 			);
 			const { health, code } = readAgentExitHealth(read.bytes);
+			const rulesApplied = parseAgentExitRulesApplied(await this.#readApplied(), Date.now());
 			const observation: RuntimeNodeAgentExit = {
 				schema: "qorpera.runtime-node-agent-exit/v1",
 				nodeId: this.#nodeId,
@@ -114,6 +141,7 @@ export class RuntimeNodeAgentExitPublisher {
 				observationId: randomUUID(),
 				observedAt: new Date().toISOString(),
 				...health,
+				...(rulesApplied === undefined ? {} : { rulesApplied }),
 			};
 			signal.throwIfAborted();
 			const answer = (await this.#registry.call(

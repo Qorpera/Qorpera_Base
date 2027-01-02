@@ -640,6 +640,12 @@ machines (the entries LXD backs), and:
   seconds or failing for 2 minutes (meanwhile the rules last read stay in force), a resolver not answering or that
   cannot be started, reloaded or stopped, systemd or the DNS map that cannot be read or set.
 
+- writes `/run/qorpera-agent-exit/rules-applied.json` (`{schema, at, companies}`, mode 0644) every pass: each company with a
+  machine here and the version of its rules that is in force, seen from the kernel's maps, its resolver and the connections
+  still to end. A company keeps the version before until the newer one is all in force, and another's failure does not hold
+  it back; null is an open company, or one with no version in force yet. `companies` is null above 500 companies. The node
+  observer sends it on as `rulesApplied` while the file is under a minute old. The file goes when the reconciler stops.
+
 `X status` lists the map `dns_port` (each machine's address and its resolver's port; 53 is the main dnsmasq).
 
 The agent plug clears a machine's elements when it unplugs it, also while the names reconciler is down. Without
