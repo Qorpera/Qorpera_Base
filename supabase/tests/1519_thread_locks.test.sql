@@ -231,6 +231,14 @@ begin
 	perform pg_temp.base_assert(v -> 'waited' = 'true' and v -> 'error' = 'null' and v #>> '{second,mailId}' is not null and (select count(*) = 2 from public.qorpera_company_mail_outbox where recipients_to && array['two@example.com', 'three@example.com']),
 		'7: a yes and a correction at the same moment wait for each other and do not block: ' || v::text);
 end $$;
+select dblink_exec('tl_' || name, 'reset role'), dblink_exec('tl_' || name, 'set role service_role'), dblink_exec('tl_' || name, 'set request.jwt.claims = ''{"role":"service_role"}''') from unnest(array['run', 'again']) as name;
+do $$
+declare v jsonb; v_call constant text := 'public.qorpera_send_agent_mail(%L, %L, %L)';
+begin
+	v := pg_temp.tl_race('run', format(v_call, pg_temp.tl('run 2'), 'k1', pg_temp.tl_letter('known@example.com')), 'again', format(v_call, pg_temp.tl('run 3'), 'k2', pg_temp.tl_letter('known@example.com')));
+	perform pg_temp.base_assert(v -> 'waited' = 'true' and v -> 'error' = 'null' and v #>> '{first,schema}' = 'qorpera.agent-mail/v1' and v #>> '{second,schema}' = 'qorpera.agent-mail-held/v1' and (select count(*) = 1 from public.qorpera_company_mail_outbox where 'known@example.com' = any (recipients_to)),
+		'8: of two threads that write to the same person at the same moment the second is told: ' || v::text);
+end $$;
 do $$
 begin
 	execute (select were from pg_temp.tl_mails_were);

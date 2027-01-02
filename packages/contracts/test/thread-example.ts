@@ -407,6 +407,32 @@ export const threadExample = {
 		},
 		answer: { recorded: true },
 	},
+	qorpera_thread_letter_asks: {
+		args: {
+			p_binding: binding,
+			p_request: {
+				from: "hello",
+				to: ["ann@example.com"],
+				subject: "A time for your bike",
+				text: "Does Wednesday at ten suit you?",
+			},
+		},
+		answer: {
+			schema: "qorpera.thread-letter/v1",
+			held: true,
+			says: 'Nothing of yours was sent. Booking wrote to ann@example.com, 2 Jan 10:05 UTC: "Your flat tyre". Read that first. If your letter is still needed, send it again and say in knowsOf what you know of theirs and why yours is needed.',
+			others: [
+				{
+					by: "Booking",
+					at: "2027-01-02T10:05:00.000Z",
+					to: "ann@example.com",
+					subject: "Your flat tyre",
+					says: "We come on Wednesday.",
+					state: "sent",
+				},
+			],
+		},
+	},
 	qorpera_thread_leaves: {
 		args: {
 			p_binding: binding,
