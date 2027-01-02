@@ -2,13 +2,12 @@ import { expect, it } from "vitest";
 import { type FindingTurn, findingBrief } from "../src/cloud-found-false.ts";
 import {
 	doubtAboutLiveLink,
-	LIVE_LINK_IS_NO_FAULT,
 	liveLinksForMaker,
+	liveLinksForReviewer,
 	liveLinksForStranger,
 	parseLiveAddresses,
 } from "../src/cloud-live-addresses.ts";
-import { SURFACE_COMPLETION_WAKE_PROTOCOL } from "../src/cloud-surface-completion-wake.ts";
-import { buildSurfaceCriticPrompt } from "../src/cloud-surface-verifier.ts";
+import { buildSurfaceCriticPrompt, parseSurfaceVerificationInspection } from "../src/cloud-surface-verifier.ts";
 import { strangerBrief } from "../src/cloud-to-prove.ts";
 
 const LIVE = [
@@ -45,6 +44,7 @@ it("tells a stranger what cannot be opened from there, and that any other dead l
 	);
 	expect(brief).toContain('begin your summary with "Not opened from here:" and the address');
 	expect(brief).toContain("Any other address that does not open is a fault like any other");
+	expect(brief).toContain("describes behind such a link you have not seen, and then it is `failed`");
 	expect(strangerBrief(STRANGER, "Website")).not.toContain("Not opened from here");
 	expect(liveLinksForStranger([])).toBe("");
 });
@@ -52,24 +52,27 @@ it("tells a stranger what cannot be opened from there, and that any other dead l
 it("tells whoever looks at a finding, whoever makes and whoever reviews the same", () => {
 	expect(findingBrief(FINDING, "Website", LIVE)).toContain(liveLinksForMaker(LIVE));
 	expect(findingBrief(FINDING, "Website")).not.toContain("cannot be opened from here");
-	expect(SURFACE_COMPLETION_WAKE_PROTOCOL).toContain(LIVE_LINK_IS_NO_FAULT);
-	expect(
-		buildSurfaceCriticPrompt("Build it", {
-			sessionId: "1",
-			surfaceSlug: "site",
-			surfaceTitle: "Website",
-			surfaceArchetype: "studio",
-			surfaceSourceKind: "code_repo",
-			title: "Front page",
-			state: "ready",
-			reviewPolicy: "critic",
-			checksSummary: null,
-			latestReply: null,
-			changes: [],
-			artifacts: [],
-			preview: null,
-		}),
-	).toContain(LIVE_LINK_IS_NO_FAULT);
+	expect(liveLinksForMaker(LIVE)).toContain("A sentence about such a link stops at where the link leads");
+	const raw = {
+		sessionId: "1",
+		surfaceSlug: "site",
+		surfaceTitle: "Website",
+		surfaceArchetype: "studio",
+		surfaceSourceKind: "code_repo",
+		title: "Front page",
+		state: "ready",
+		reviewPolicy: "critic",
+		checksSummary: null,
+		latestReply: null,
+		changes: [],
+		artifacts: [],
+		preview: null,
+	};
+	const read = parseSurfaceVerificationInspection({ ...raw, liveAddresses: LIVE })!;
+	expect(buildSurfaceCriticPrompt("Build it", read)).toContain(liveLinksForReviewer(LIVE)[0]);
+	expect(buildSurfaceCriticPrompt("Build it", parseSurfaceVerificationInspection(raw)!)).not.toContain(
+		"cannot open them",
+	);
 });
 
 it("asks back when an answer that would send the work back names a live address", () => {
@@ -85,5 +88,23 @@ it("asks back when an answer that would send the work back names a live address"
 		doubtAboutLiveLink({ status: "failed", summary: "https://elsewhere.example.test/ is dead" }, false, LIVE),
 	).toBeUndefined();
 	expect(doubtAboutLiveLink(refused, false, [])).toBeUndefined();
+	for (const other of [
+		"myshop.example.test",
+		"shop.example.test.evil.test",
+		"a.shop.example.test",
+		"shop.example.tests",
+	])
+		expect(
+			doubtAboutLiveLink({ status: "failed", summary: `https://${other}/ is dead` }, false, LIVE),
+		).toBeUndefined();
+	for (const said of [
+		"shop.example.test.",
+		"https://shop.example.test:443/a",
+		"(shop.example.test)",
+		"to shop.example.test",
+	])
+		expect(doubtAboutLiveLink({ status: "failed", summary: said }, false, LIVE)).toContain(
+			"Not opened from here: https://shop.example.test/",
+		);
 	expect(doubtAboutLiveLink(null, false, LIVE)).toBeUndefined();
 });

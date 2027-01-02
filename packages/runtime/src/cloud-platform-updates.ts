@@ -851,7 +851,7 @@ export const PLATFORM_UPDATES: readonly PlatformUpdate[] = Object.freeze([
 		kind: "behaviour",
 		date: "2027-01-02",
 		title: "Your machines cannot open the company's live sites",
-		text: "Machines of agents are kept off the platform's own servers, so the company's live sites cannot be opened from them: the connection is refused, also when all is well. Coding sessions and the strangers who try their work are now told the company's own live addresses, and judge a link to one of them by the address alone. Work is no longer sent back only because such a link did not open. A link to any other address that does not open is still a fault. Never tell a member that a site is down because a machine of yours could not open it.",
+		text: "Machines of agents are kept off the platform's own servers, so the company's live sites cannot be opened from them: the connection is refused, also when all is well. Coding sessions, the strangers who try their work and the reviewers now get the company's own live addresses. A link to one of them is right when it leads there. What is behind it no stranger can see, so a sentence to be shown stops at where the link leads. A link to any other address that does not open is still a fault. Never tell a member that a site is down because a machine of yours could not open it.",
 	},
 ]);
 

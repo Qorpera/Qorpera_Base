@@ -30,7 +30,7 @@ const listed = (live: readonly LiveAddress[]): string =>
 
 export function liveLinksForStranger(live: readonly LiveAddress[]): string {
 	if (live.length === 0) return "";
-	return `- A link to what the company already has live, at one of the addresses below. ${SHUT_FROM_HERE} That says nothing about the work, so do not judge by it and do not try again. Read where the link leads, letter by letter. If it is one of these addresses or a page below one, it leads where it should: count it as seen, and begin your summary with "Not opened from here:" and the address. What is behind it is not part of what you try.
+	return `- A link to what the company already has live, at one of the addresses below. ${SHUT_FROM_HERE} That says nothing about the work, so do not try again. Read where the link leads, letter by letter: if it is one of these addresses or a page below one, it leads where it should. What is behind it you cannot see, and then you begin your summary with "Not opened from here:" and the address. But whatever "You would see it like this" describes behind such a link you have not seen, and then it is \`failed\`.
 ${listed(live)}
   Any other address that does not open is a fault like any other, also one that looks like these.
 `;
@@ -38,13 +38,22 @@ ${listed(live)}
 
 export function liveLinksForMaker(live: readonly LiveAddress[]): string {
 	return `## What is live and cannot be opened from here
-These addresses show what the company has live. ${SHUT_FROM_HERE}
+These addresses show what the company has live. ${SHUT_FROM_HERE} The same holds for the stranger who tries your work.
 ${listed(live)}
-Check a link to one of them by its address, never by opening it, and never call one of them down because it does not open here. To see what is live, read its files instead. A link to any other address that does not open is a fault.`;
+Check a link to one of them by its address, never by opening it, and never call one of them down because it does not open here. To see what is live, read its files instead. A sentence about such a link stops at where the link leads: what is behind it nobody can see from here. A link to any other address that does not open is a fault.`;
 }
 
-export const LIVE_LINK_IS_NO_FAULT =
-	"Agents' machines cannot open the addresses at which the platform shows what the company has live: there the connection is refused also when all is well. So a link to one of the company's own live addresses that somebody here could not open is no reason to revise. Judge such a link by its address alone. A link to an address that is not the company's own and does not open is a fault.";
+export function liveLinksForReviewer(live: readonly LiveAddress[]): string[] {
+	if (live.length === 0) return [];
+	return [
+		`The company has these addresses live, and agents' machines cannot open them: there the connection is refused also when all is well.\n${listed(live)}\nA link to one of them, or to a page below one, is right when it leads there. That somebody here could not open it is no reason to revise. A link to any other address that does not open is a fault.`,
+	];
+}
+
+function standsIn(text: string, host: string): boolean {
+	const whole = new RegExp(`(?<![a-z0-9.-])${host.replaceAll(".", "\\.")}(?!\\.?[a-z0-9-])`);
+	return whole.test(text.toLowerCase());
+}
 
 export function doubtAboutLiveLink(
 	report: { readonly status: string; readonly summary?: string | null } | null | undefined,
@@ -52,11 +61,11 @@ export function doubtAboutLiveLink(
 	live: readonly LiveAddress[],
 ): string | undefined {
 	if (report?.status !== (looksAt ? "passed" : "failed")) return undefined;
-	const said = report.summary?.toLowerCase() ?? "";
-	const named = live.find(({ address }) => said.includes(new URL(address).host));
+	const named = live.find(({ address }) => standsIn(report.summary ?? "", new URL(address).host));
 	if (!named) return undefined;
 	const shut = `You name ${named.address}. Your machine cannot open it, because the platform keeps agents' machines off its own servers, so a refused connection there says nothing.`;
+	const begin = `Begin your summary with "Not opened from here: ${named.address}" in either case`;
 	return looksAt
-		? `${shut} If that is all you saw, you have not seen the same: report \`failed\`. If you saw it in another way, report \`passed\` once more and say how.`
-		: `${shut} If the link leads to that address and nothing else stopped you, report \`passed\` and begin your summary with "Not opened from here: ${named.address}". If something else stopped you, report \`failed\` once more and name that first.`;
+		? `${shut} If that is all you saw, you have not seen the same: report \`failed\`. If you saw it in another way, report \`passed\` once more. ${begin}, and then say what you saw.`
+		: `${shut} If "You would see it like this" asks only where the link leads, and you saw the rest, report \`passed\`. If it describes what is behind the link, or something else stopped you, report \`failed\` once more. ${begin}, and then name the one thing that stopped you.`;
 }

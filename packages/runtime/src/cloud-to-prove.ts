@@ -221,7 +221,7 @@ export function createToProveTool(options: {
 				),
 				shownWhen: text(
 					TEXTS.shownWhen,
-					"What somebody who has never seen the company does, and what they then see. The stranger who tries it sends no form that sends something outside the machine, to the company or to anybody else, so stop at what is seen before sending.",
+					"What somebody who has never seen the company does, and what they then see. The stranger who tries it sends no form that sends something outside the machine, to the company or to anybody else, so stop at what is seen before sending. Nor can they open what the company has live, so a link to it is seen only as where it leads.",
 				),
 				ifFalse: text(TEXTS.ifFalse, "What falls with it if it is false."),
 				rank: { type: "integer", minimum: 1, maximum: 1000 },
