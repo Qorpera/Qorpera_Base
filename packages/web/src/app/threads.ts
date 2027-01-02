@@ -1,5 +1,5 @@
 import type { CloudSurfacesClient } from "@qorpera/cloud-client";
-import type { ThreadChange, ThreadEntry, ThreadHandIn, ThreadPage, ThreadSummary } from "@qorpera/contracts";
+import type { GoesLive, ThreadChange, ThreadEntry, ThreadHandIn, ThreadPage, ThreadSummary } from "@qorpera/contracts";
 import { CloudRpcError, describeError } from "../cloud/client.ts";
 import type { RealtimeResource } from "../cloud/realtime.ts";
 import type { ThreadsClient, ThreadsRead } from "../cloud/threads.ts";
@@ -21,6 +21,9 @@ const START_KEY = "qorpera.web.thread-start.v1";
 export type ThreadSurfaces = Pick<
 	CloudSurfacesClient,
 	| "answerShownWork"
+	| "yesPutsItLive"
+	| "readGoesLive"
+	| "putLiveWhatWasShown"
 	| "publishSurface"
 	| "getSurfaceWorkspace"
 	| "setPreviewSelection"
@@ -376,6 +379,7 @@ export class ThreadRoom {
 		yes: boolean,
 		looked?: Looked,
 		no?: { readonly why?: string; readonly mayReturn: readonly string[] },
+		along?: Readonly<Record<string, string | null>>,
 	): Promise<string | undefined> {
 		const { sessionId, changeId } = handIn;
 		if (!sessionId || !changeId) return t("This can not be answered yet.");
@@ -397,6 +401,7 @@ export class ThreadRoom {
 			}
 			const shown = { [changeId]: change.headSha };
 			if (!yes && no?.mayReturn.length) await this.#client.refuse(handIn.handInId, shown, no.mayReturn, no.why);
+			else if (yes && along) await this.#surfaces.yesPutsItLive(sessionId, shown, along);
 			else await this.#surfaces.answerShownWork(sessionId, shown, yes, no?.why);
 			await this.refresh();
 			this.#changed();
@@ -420,8 +425,20 @@ export class ThreadRoom {
 		}
 	}
 
-	putLive(surfaceId: string): Promise<string | undefined> {
-		return this.#press(() => this.#surfaces.publishSurface(surfaceId));
+	goesLive(surfaceId: string): Promise<GoesLive> {
+		return this.#surfaces.readGoesLive(surfaceId, this.#signal);
+	}
+
+	async putLive(surfaceId: string, shown?: Readonly<Record<string, string | null>>): Promise<string | undefined> {
+		if (!shown) return this.#press(() => this.#surfaces.publishSurface(surfaceId));
+		try {
+			await this.#surfaces.putLiveWhatWasShown(surfaceId, shown);
+			await this.refresh();
+			return undefined;
+		} catch (error) {
+			void this.refresh();
+			return answerRefused(error).says;
+		}
 	}
 
 	async #press(act: () => Promise<unknown>): Promise<string | undefined> {

@@ -340,6 +340,7 @@ export function notHeardYet(now: ThreadNow): string {
 export interface ThingFacts {
 	readonly hasAddress: boolean;
 	readonly goesLiveByYes: boolean;
+	readonly yesPutsLive?: boolean;
 	readonly ownHost: boolean;
 	readonly seen: boolean | undefined;
 }
@@ -422,7 +423,7 @@ export function resultState(
 			if (!thing.hasAddress) return t("In use");
 			if (thing.ownHost) return t("Sent to the company's own host");
 			if (thing.seen === undefined) return t("On the page");
-			return thing.seen ? t("Live") : t("On the page, but the page is not public");
+			return thing.seen ? t("Live") : t("Live, for you in the company only");
 		},
 		undone: () =>
 			handIn.changedAt

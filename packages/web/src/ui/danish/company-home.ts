@@ -280,4 +280,32 @@ export const COMPANY_HOME: Record<string, string> = {
 	"It has not begun yet.": "Den er ikke gået i gang endnu.",
 	"written by “{name}”": "skrevet af »{name}«",
 	"written by “{name}”, sent by {sender}": "skrevet af »{name}«, sendt af {sender}",
+	"May this be approved?": "Må det godkendes?",
+	"Yes, approve it": "Ja, godkend det",
+	"After that you look it through and send it to the company's own host.":
+		"Bagefter ser I det igennem og sender det til virksomhedens egen udbyder.",
+	"It goes live only when somebody presses “Put it live” after that.":
+		"Det bliver først live, når nogen trykker på »Sæt live« bagefter.",
+	"Everybody who can open the page sees it at once.": "Alle, der kan åbne siden, ser det med det samme.",
+	"The page is public, so everybody sees it at once.": "Siden er offentlig, så alle ser det med det samme.",
+	"Only you in the company can see the page so far.": "Siden er endnu kun for jer i virksomheden.",
+	"Approved. It goes live now, for you in the company only.": "Godkendt. Det går live nu, kun for jer i virksomheden.",
+	"Approved, but it could not be put live": "Godkendt, men det kunne ikke sættes live",
+	"Live since {time}, for you in the company only": "Live siden {time}, kun for jer i virksomheden",
+	"Live, for you in the company only": "Live, kun for jer i virksomheden",
+	"Make it public for everybody": "Gør den offentlig for alle",
+	"Open it to everybody on the internet?": "Åbn den for alle på internettet?",
+	"It is not public yet. Try again.": "Den er ikke offentlig endnu. Prøv igen.",
+	"Looking at what else goes live with it.": "Ser efter, hvad der ellers går live sammen med det.",
+	"More has come to the page since. Look at it, and say yes again.":
+		"Der er kommet mere til siden. Se det, og sig ja igen.",
+	"The page can not be put live from here right now.": "Siden kan ikke sættes live herfra lige nu.",
+	"It also takes away what was taken back: {titles}.": "Det tager også det væk, der blev taget tilbage: {titles}.",
+	"The page has not been live before, so all of it goes live.": "Siden har ikke været live før, så det hele går live.",
+	"The page also follows GitHub. What has come from there since last time goes live too.":
+		"Siden følger også GitHub. Det, der er kommet derfra siden sidst, går med live.",
+	"It shares its code with {titles}. What has come from there since last time can go live too.":
+		"Den deler kode med {titles}. Det, der er kommet derfra siden sidst, kan gå med live.",
+	"Something else has come into the code since last time. It goes live too.":
+		"Der er også kommet andet i koden siden sidst. Det går med live.",
 };

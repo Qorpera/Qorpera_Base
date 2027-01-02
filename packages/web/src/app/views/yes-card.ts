@@ -316,6 +316,7 @@ export class YesCard {
 			behind,
 			stillOpen,
 			hold,
+			ask.reach,
 			along,
 			nothing,
 			cannotOpen,
@@ -396,7 +397,7 @@ export class YesCard {
 	}
 
 	#acts(ask: AskedYes): HTMLElement {
-		const { yes, busy, asked, old, hold } = ask;
+		const { yes, busy, asked, old, hold, reach } = ask;
 		const opens = (what: "no" | "change", label: string) =>
 			h(
 				"button",
@@ -436,6 +437,7 @@ export class YesCard {
 			"div",
 			{ class: "thread-yes-acts" },
 			hold ? h("p", { class: "thread-yes-may", role: "status" }, hold) : null,
+			reach ? h("p", { class: "thread-yes-reach" }, reach) : null,
 			button(yes, () => ask.say(true), { primary: true, disabled: busy || Boolean(hold) }),
 			ask.askForChange ? opens("change", t("Ask for a change")) : null,
 			opens("no", t("No")),

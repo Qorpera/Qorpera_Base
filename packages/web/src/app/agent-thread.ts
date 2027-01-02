@@ -1,6 +1,7 @@
 import type {
 	Agreement,
 	AgreementAnswer,
+	GoesLive,
 	SurfaceSummary,
 	ThreadCannotOpen,
 	ThreadHandIn,
@@ -10,7 +11,8 @@ import type {
 import { CloudRpcError } from "../cloud/client.ts";
 import type { Letter, Letters } from "../cloud/letters.ts";
 import { h } from "../ui/dom.ts";
-import { t } from "../ui/preferences.ts";
+import { phrase, t } from "../ui/preferences.ts";
+import { addressRefusal } from "./address-refusal.ts";
 import { Answering } from "./answering.ts";
 import type { CompanyController } from "./company.ts";
 import { agreementsOf } from "./company-agreements.ts";
@@ -73,6 +75,7 @@ const READ_MS = 60_000;
 const ANSWER_MS = 60_000;
 const PICTURE_COMES = () => t("The picture is on its way. You can say yes once you have seen it.");
 const LETTERS_AGAIN_MS = 60_000;
+const GOES_AGAIN_MS = 15_000;
 const HIDDEN: ReadonlySet<string> = new Set(["unchanged", "dropped"]);
 
 function missingInDatabase(error: unknown): boolean {
@@ -83,13 +86,60 @@ export interface AgentThreadHost {
 	live(surface: SurfaceSummary, shown: (shown: boolean) => void, signal: AbortSignal): HTMLElement | undefined;
 	hasLive(surface: SurfaceSummary): boolean;
 	isOwner(): boolean;
+	mayOpen(): boolean;
 	canWrite(): boolean;
 	openLogins(): void;
 	letters(threadId: string, signal: AbortSignal): Promise<Letters>;
 	answerLetter(letter: Letter, yes: boolean): Promise<string | undefined>;
 	correctLetter(letter: Letter, sendId: string, subject: string, text: string): Promise<string | undefined>;
 	answerAgreement(agreement: Agreement, answer: AgreementAnswer, says?: string): Promise<string | undefined>;
+	openToEverybody(siteId: string): Promise<void>;
 	gone(): void;
+}
+
+function alongWords(titles: readonly string[]): string {
+	return titles.length === 1
+		? t("Together with: {titles}, which already has a yes.", { titles: titles[0]! })
+		: t("Together with: {titles}, which already have a yes.", { titles: listed(titles) });
+}
+
+function othersWords(goes: GoesLive["goes"]): string {
+	const titles = (takenBack: boolean) => goes.filter((one) => one.takenBack === takenBack).map(({ title }) => title);
+	const [with_, without] = [titles(false), titles(true)];
+	return [
+		with_.length ? alongWords(with_) : "",
+		without.length ? t("It also takes away what was taken back: {titles}.", { titles: listed(without) }) : "",
+	]
+		.filter(Boolean)
+		.join(" ");
+}
+
+function besideWords({ beyond: { first, fromGitHub, apps, other } }: GoesLive): string {
+	return [
+		first ? t("The page has not been live before, so all of it goes live.") : "",
+		fromGitHub ? t("The page also follows GitHub. What has come from there since last time goes live too.") : "",
+		apps.length
+			? t("It shares its code with {titles}. What has come from there since last time can go live too.", {
+					titles: listed(apps),
+				})
+			: "",
+		other ? t("Something else has come into the code since last time. It goes live too.") : "",
+	]
+		.filter(Boolean)
+		.join(" ");
+}
+
+function headsOf({ goes }: GoesLive): Readonly<Record<string, string | null>> {
+	return Object.fromEntries(goes.map(({ changeId, headSha }) => [changeId, headSha]));
+}
+
+function reachWords({ goesLiveByYes, ownHost, seen }: ThingFacts): string {
+	if (ownHost) return t("After that you look it through and send it to the company's own host.");
+	if (!goesLiveByYes) return t("It goes live only when somebody presses “Put it live” after that.");
+	if (seen === undefined) return t("Everybody who can open the page sees it at once.");
+	return seen
+		? t("The page is public, so everybody sees it at once.")
+		: t("Only you in the company can see the page so far.");
 }
 
 // WHY: the cloud's client has no limit of its own, and a press that never hears back would leave the card shut until somebody reloads.
@@ -129,6 +179,10 @@ export class AgentThread implements ThreadSource {
 	#restTimer: ReturnType<typeof setTimeout> | undefined;
 	#lookedBackFor = "";
 	readonly #openedAgain = new Set<string>();
+	readonly #goes = new Map<
+		string,
+		{ readonly key: string; readonly at: number; readonly view?: GoesLive; readonly failed?: true }
+	>();
 	readonly #abort = new AbortController();
 	#letters: Letters | undefined;
 	#lettersFailed = false;
@@ -179,6 +233,7 @@ export class AgentThread implements ThreadSource {
 				surface.liveHeadSha,
 				surface.unpublishedChangeCount,
 				surface.publishStatus,
+				surface.pendingChangeCount,
 			]),
 		);
 	}
@@ -222,6 +277,7 @@ export class AgentThread implements ThreadSource {
 		this.#talk.update();
 		void this.#findQuestion();
 		void this.#readLetters();
+		void this.#readGoes();
 	}
 
 	async #answerLetter(act: () => Promise<string | undefined>): Promise<string | undefined> {
@@ -263,6 +319,38 @@ export class AgentThread implements ThreadSource {
 		}
 	}
 
+	#asked(surface: SurfaceSummary | undefined): surface is SurfaceSummary {
+		return surface?.yesPutsLive === true && surface.autoPublish !== true;
+	}
+
+	async #readGoes(): Promise<void> {
+		const open = (this.#room.state.page?.handIns ?? []).filter(
+			({ state }) => state === "waiting" || state === "landed",
+		);
+		for (const surfaceId of new Set(open.map(({ thing }) => thing.surfaceId))) {
+			const surface = this.#surface(surfaceId);
+			if (!this.#asked(surface)) continue;
+			const key = JSON.stringify([
+				surface.liveHeadSha,
+				surface.unpublishedChangeCount,
+				surface.pendingChangeCount,
+				surface.publishStatus,
+			]);
+			const before = this.#goes.get(surfaceId);
+			if (before?.key === key && Date.now() - before.at < GOES_AGAIN_MS) continue;
+			this.#goes.set(surfaceId, { ...before, key, at: Date.now() });
+			let next: { readonly view: GoesLive } | { readonly failed: true };
+			try {
+				next = { view: await this.#room.goesLive(surfaceId) };
+			} catch {
+				next = { failed: true };
+			}
+			if (this.#disposed) return;
+			this.#goes.set(surfaceId, { key, at: Date.now(), ...next });
+			this.#changed();
+		}
+	}
+
 	#surface(surfaceId: string): SurfaceSummary | undefined {
 		return surfacesOf(this.#company)?.state.surfaces.find((item) => item.id === surfaceId);
 	}
@@ -271,11 +359,14 @@ export class AgentThread implements ThreadSource {
 		const hasAddress = surface?.archetype === "live_build";
 		const ownHost = hasAddress && (surface?.publishTarget ?? "qorpera_edge") !== "qorpera_edge";
 		const made = companySessionsOf(this.#company)?.state.view?.made.find((item) => item.id === surface?.id);
+		const goes = surface && this.#goes.get(surface.id);
 		return {
 			hasAddress,
 			ownHost,
-			goesLiveByYes: hasAddress && !ownHost && surface?.autoPublish === true,
-			seen: made && made.state === "live",
+			goesLiveByYes:
+				hasAddress && !ownHost && (surface?.autoPublish === true || (this.#asked(surface) && !goes?.failed)),
+			...(this.#asked(surface) && !goes?.failed ? { yesPutsLive: true } : {}),
+			seen: goes?.view ? goes.view.public : made && made.state === "live",
 		};
 	}
 
@@ -580,14 +671,16 @@ export class AgentThread implements ThreadSource {
 	}
 
 	#yes(handIn: ThreadHandIn): AskedYes {
-		const { goesLiveByYes, seen } = this.#facts(this.#surface(handIn.thing.surfaceId));
-		const closed = goesLiveByYes && seen === false;
+		const facts = this.#facts(this.#surface(handIn.thing.surfaceId));
+		const { goesLiveByYes, hasAddress } = facts;
 		const key = handIn.handInId;
 		const problem = this.#problems.get(key);
 		const pieces = piecesOf(handIn);
 		const several = pieces.length > 1;
 		const answered = handIn.state !== "waiting";
 		const picture = this.#picture(handIn);
+		const goes = facts.yesPutsLive ? this.#goes.get(handIn.thing.surfaceId)?.view : undefined;
+		const others = goes ? [othersWords(goes.goes), besideWords(goes)].filter(Boolean).join(" ") : "";
 		const along = goesLiveByYes ? [] : (this.#previewOf(handIn)?.along ?? []);
 		const { entries } = this.#room.state;
 		const asked = this.#notIn(handIn);
@@ -599,8 +692,13 @@ export class AgentThread implements ThreadSource {
 		return {
 			key,
 			thing: handIn.thing.title,
-			asks: closed ? t("May this go on the page?") : goesLiveByYes ? t("May this go live?") : t("May this be used?"),
-			yes: closed ? t("Yes, put it on the page") : goesLiveByYes ? t("Yes, put it live") : t("Yes, use it"),
+			asks: goesLiveByYes
+				? t("May this go live?")
+				: hasAddress
+					? t("May this be approved?")
+					: t("May this be used?"),
+			yes: goesLiveByYes ? t("Yes, put it live") : hasAddress ? t("Yes, approve it") : t("Yes, use it"),
+			...(hasAddress ? { reach: [others, reachWords(facts)].filter(Boolean).join(" ") } : {}),
 			may: handIn.mayDecide,
 			...(several
 				? {
@@ -673,15 +771,9 @@ export class AgentThread implements ThreadSource {
 							}),
 						}
 					: {}),
-			...(along.length && !answered
-				? {
-						along:
-							along.length === 1
-								? t("Together with: {titles}, which already has a yes.", { titles: along[0]! })
-								: t("Together with: {titles}, which already have a yes.", { titles: listed(along) }),
-					}
-				: {}),
+			...(along.length && !answered ? { along: alongWords(along) } : {}),
 			...(answered ? {} : this.#without(handIn)),
+			...(facts.yesPutsLive && !goes && !answered ? { hold: t("Looking at what else goes live with it.") } : {}),
 			...(answered ? { receipt: { ...this.#receipt(handIn), answered: this.#answeredWords(handIn) } } : {}),
 			say: (yes, no) => void this.#answer(handIn, yes, no),
 			...(this.#room.state.page?.mayWrite
@@ -700,7 +792,13 @@ export class AgentThread implements ThreadSource {
 			!yes && piece.headSha && no?.mayReturn.includes(piece.headSha) ? [piece.title] : [],
 		);
 		this.#answered.set(handIn.handInId, { yes, at: new Date().toISOString(), back: listed(back) });
-		const done = await this.#act(handIn.handInId, () => this.#room.decide(handIn, yes, preview?.looked, no));
+		const { surfaceId } = handIn.thing;
+		const { yesPutsLive } = this.#facts(this.#surface(surfaceId));
+		const along = yesPutsLive ? this.#goes.get(surfaceId)?.view : undefined;
+		const done = await this.#act(handIn.handInId, () =>
+			this.#room.decide(handIn, yes, preview?.looked, no, along && headsOf(along)),
+		);
+		this.#goes.delete(surfaceId);
 		if (done) return;
 		this.#answered.delete(handIn.handInId);
 		preview?.again();
@@ -736,19 +834,22 @@ export class AgentThread implements ThreadSource {
 		const back = this.#takeBack(handIn, this.#busy.has(handIn.handInId), handIn.handInId);
 		const acts = back.act ? [back.act] : [];
 		const note = back.asked ? { note: back.asked } : {};
-		const goes = facts.seen === false ? t("Approved. It goes on the page now.") : t("Approved. It goes live now.");
+		const goes =
+			facts.seen === false
+				? t("Approved. It goes live now, for you in the company only.")
+				: t("Approved. It goes live now.");
 		switch (handIn.state) {
 			case "landing":
 				return { says: facts.goesLiveByYes ? goes : t("Approved. It is on its way in."), good: true, acts };
 			case "landed":
 				if (surface?.publishStatus === "failed")
 					return {
-						says: t("Approved, but it could not be put on the page"),
+						says: t("Approved, but it could not be put live"),
 						good: false,
 						acts: [...this.#putLive(surface), ...acts],
 						...note,
 					};
-				if (facts.goesLiveByYes || surface?.publishStatus === "publishing")
+				if ((facts.goesLiveByYes && !facts.yesPutsLive) || surface?.publishStatus === "publishing")
 					return { says: goes, good: true, acts, ...note };
 				if (!facts.hasAddress)
 					return { says: t("Approved, and in use {time}", { time }), good: true, acts, ...note };
@@ -756,7 +857,7 @@ export class AgentThread implements ThreadSource {
 					says: t("Approved, not live yet"),
 					good: true,
 					acts: [...this.#putLive(surface), ...acts],
-					...note,
+					...this.#withOthers(handIn, note),
 				};
 			case "live":
 				return {
@@ -767,10 +868,10 @@ export class AgentThread implements ThreadSource {
 							: facts.ownHost
 								? t("Sent to the company's own host {time}", { time })
 								: facts.seen === false
-									? t("On the page since {time}, but the page is not public", { time })
+									? t("Live since {time}, for you in the company only", { time })
 									: t("Live since {time}", { time }),
 					good: !takeBackState(handIn.takeBack),
-					acts,
+					acts: takeBackState(handIn.takeBack) ? acts : [...this.#openToEverybody(surface, facts), ...acts],
 					...note,
 				};
 			case "undone":
@@ -786,7 +887,6 @@ export class AgentThread implements ThreadSource {
 
 	#result(handIn: ThreadHandIn): ResultCard {
 		const { says, good, note, acts } = this.#receipt(handIn);
-		const act = acts.at(-1);
 		return {
 			thing: handIn.thing.title,
 			title: listed(piecesOf(handIn).map((piece) => piece.title)),
@@ -794,7 +894,7 @@ export class AgentThread implements ThreadSource {
 			good,
 			href: thingHash(this.#company.profile.profileId, handIn.thing.slug),
 			...(note ? { note } : {}),
-			...(act ? { act } : {}),
+			...(acts.length ? { acts } : {}),
 		};
 	}
 
@@ -824,10 +924,56 @@ export class AgentThread implements ThreadSource {
 		return !problem;
 	}
 
+	#withOthers({ thing, changeId }: ThreadHandIn, { note }: { readonly note?: string }): { readonly note?: string } {
+		const view = this.#goes.get(thing.surfaceId)?.view;
+		const others = view ? [othersWords(view.goes.filter((one) => one.changeId !== changeId)), besideWords(view)] : [];
+		const says = [note, ...others].filter(Boolean).join(" ");
+		return says ? { note: says } : {};
+	}
+
+	#openToEverybody(surface: SurfaceSummary | undefined, { seen, ownHost }: ThingFacts): PressThing[] {
+		const site = companySessionsOf(this.#company)?.state.view?.made.find((item) => item.id === surface?.id)?.site;
+		if (seen !== false || ownHost || !surface || !site || !this.#host.mayOpen()) return [];
+		return [
+			{
+				label: t("Make it public for everybody"),
+				sure: t("Open it to everybody on the internet?"),
+				busy: this.#busy.has(surface.id),
+				press: () =>
+					void this.#act(surface.id, () =>
+						this.#host.openToEverybody(site.id).then(
+							() => undefined,
+							(error) => addressRefusal(error, phrase("It is not public yet. Try again.")),
+						),
+					),
+			},
+		];
+	}
+
 	#putLive(surface: SurfaceSummary | undefined): PressThing[] {
 		if (!surface || !this.#host.canWrite() || !(surface.unpublishedChangeCount > 0)) return [];
 		const facts = this.#facts(surface);
-		if (!facts.hasAddress || (facts.goesLiveByYes && surface.publishStatus !== "failed")) return [];
+		if (!facts.hasAddress || (facts.goesLiveByYes && !facts.yesPutsLive && surface.publishStatus !== "failed"))
+			return [];
+		if (facts.yesPutsLive) {
+			const goes = this.#goes.get(surface.id)?.view;
+			const count = goes?.goes.filter(({ takenBack }) => !takenBack).length ?? 0;
+			if (!goes || !count) return [];
+			return [
+				{
+					label: count > 1 ? t("Put {count} changes live", { count }) : t("Put it live"),
+					busy:
+						this.#busy.has(surface.id) ||
+						surface.publishStatus === "publishing" ||
+						goes.goes.some(({ landed }) => !landed),
+					press: () =>
+						void this.#act(surface.id, () => this.#room.putLive(surface.id, headsOf(goes))).then(() => {
+							this.#goes.delete(surface.id);
+							this.#changed();
+						}),
+				},
+			];
+		}
 		return [
 			{
 				label: facts.ownHost
@@ -880,9 +1026,13 @@ export class AgentThread implements ThreadSource {
 								.filter(Boolean)
 								.join(" ") || null,
 						state:
-							handIn.state === "landed" && facts.hasAddress && surface?.publishStatus === "publishing"
-								? t("Goes live now")
-								: resultState(handIn, facts, this.#room.state.page?.thread),
+							handIn.state !== "landed" || !facts.hasAddress
+								? resultState(handIn, facts, this.#room.state.page?.thread)
+								: surface?.publishStatus === "failed"
+									? t("Approved, but it could not be put live")
+									: surface?.publishStatus === "publishing" || (facts.goesLiveByYes && !facts.yesPutsLive)
+										? t("Goes live now")
+										: resultState(handIn, facts, this.#room.state.page?.thread),
 						...(back.asked || (handIn.answered && !waits)
 							? {
 									note: [back.asked, handIn.answered ? this.#whoSaid(handIn.answered) : ""]

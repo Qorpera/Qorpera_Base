@@ -106,6 +106,7 @@ export interface AskedYes {
 	readonly behind?: string;
 	readonly stillOpen?: readonly string[];
 	readonly hold?: string;
+	readonly reach?: string;
 	readonly along?: string;
 	readonly nothing?: string;
 	readonly cannotOpen?: { readonly says: string; readonly again?: PressThing };
@@ -181,7 +182,7 @@ export interface ResultCard {
 	readonly says: string;
 	readonly good: boolean;
 	readonly note?: string;
-	readonly act?: PressThing;
+	readonly acts?: readonly PressThing[];
 	readonly href?: string;
 }
 

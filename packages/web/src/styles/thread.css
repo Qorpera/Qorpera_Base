@@ -103,6 +103,7 @@
 .thread-yes-wish p { color: var(--text-muted); font-size: 13px; line-height: 18px; }
 .thread-page .thread-yes-acts.is-small .btn { min-height: 32px; padding: 5px 12px; font-size: 13px; }
 .thread-yes-acts > .thread-yes-may { flex: 1 1 100%; }
+.thread-yes-reach { flex: 1 1 100%; color: var(--text-muted); font-size: 13.5px; line-height: 19px; }
 .thread-outcome { display: grid; gap: 5px; margin: 4px 0; padding: 12px 15px; border: 1px solid var(--border); border-radius: 14px; font-size: 13.5px; line-height: 19px; }
 .thread-outcome > strong { font-weight: 620; }
 .thread-outcome b { color: var(--text-muted); font-weight: 620; }

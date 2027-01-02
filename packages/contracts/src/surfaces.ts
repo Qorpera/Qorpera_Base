@@ -350,6 +350,7 @@ export interface SurfaceSummary {
 	readonly needsAttentionCount: number;
 	readonly directApply?: boolean;
 	readonly autoPublishFixed?: boolean;
+	readonly yesPutsLive?: boolean;
 	readonly history?: SurfaceHistoryState | null;
 	readonly sortOrder: number;
 	readonly publishAsk?: SurfacePublishAsk | null;
@@ -1048,6 +1049,63 @@ export function isSurfaceExternalHostUrl(value: unknown): value is string {
 	);
 }
 
+export interface GoesLive {
+	readonly surfaceId: string;
+	readonly public: boolean;
+	readonly beyond: {
+		readonly first: boolean;
+		readonly fromGitHub: boolean;
+		readonly apps: readonly string[];
+		readonly other: boolean;
+	};
+	readonly goes: readonly {
+		readonly changeId: string;
+		readonly sessionId: string;
+		readonly title: string;
+		readonly headSha: string | null;
+		readonly landed: boolean;
+		readonly takenBack: boolean;
+	}[];
+}
+
+// WHY: a list that is not whole would let somebody put live what they were not told of, so an entry that can not be read refuses all of it.
+export function parseGoesLive(value: unknown, label = "goesLive"): GoesLive {
+	const raw = parseRecord(value, label);
+	if (raw.schema !== "qorpera.goes-live/v1" || typeof raw.public !== "boolean" || !Array.isArray(raw.goes))
+		throw new WireValueError(label);
+	const { first, fromGitHub, apps, other } = parseRecord(raw.beyond, `${label}.beyond`);
+	if (
+		typeof first !== "boolean" ||
+		typeof fromGitHub !== "boolean" ||
+		typeof other !== "boolean" ||
+		!Array.isArray(apps) ||
+		!apps.every((title): title is string => typeof title === "string")
+	)
+		throw new WireValueError(`${label}.beyond`);
+	return {
+		surfaceId: parseUuid(raw.surfaceId, `${label}.surfaceId`),
+		public: raw.public,
+		beyond: { first, fromGitHub, apps, other },
+		goes: raw.goes.map((item, index) => {
+			const entry = parseRecord(item, `${label}.goes[${index}]`);
+			if (
+				typeof entry.title !== "string" ||
+				typeof entry.landed !== "boolean" ||
+				typeof entry.takenBack !== "boolean"
+			)
+				throw new WireValueError(`${label}.goes[${index}]`);
+			return {
+				changeId: parseUuid(entry.changeId, `${label}.goes[${index}].changeId`),
+				sessionId: parseUuid(entry.sessionId, `${label}.goes[${index}].sessionId`),
+				title: entry.title,
+				headSha: parseOptionalText(entry.headSha, `${label}.goes[${index}].headSha`, 64),
+				landed: entry.landed,
+				takenBack: entry.takenBack,
+			};
+		}),
+	};
+}
+
 export function parseSurfaceSummary(value: unknown, label = "surface"): SurfaceSummary {
 	const raw = parseRecord(value, label);
 	if (typeof raw.autoPublish !== "boolean") throw new WireValueError(`${label}.autoPublish`);
@@ -1082,6 +1140,7 @@ export function parseSurfaceSummary(value: unknown, label = "surface"): SurfaceS
 	const publishBeingFixed = parseOptionalFlag(raw.publishBeingFixed, `${label}.publishBeingFixed`);
 	const directApply = parseOptionalFlag(raw.directApply, `${label}.directApply`);
 	const autoPublishFixed = parseOptionalFlag(raw.autoPublishFixed, `${label}.autoPublishFixed`);
+	const yesPutsLive = parseOptionalFlag(raw.yesPutsLive, `${label}.yesPutsLive`);
 	const history =
 		raw.history === undefined
 			? undefined
@@ -1176,6 +1235,7 @@ export function parseSurfaceSummary(value: unknown, label = "surface"): SurfaceS
 		needsAttentionCount: parseInteger(raw.needsAttentionCount ?? 0, `${label}.needsAttentionCount`, 0, 100_000),
 		...(directApply !== undefined ? { directApply } : {}),
 		...(autoPublishFixed !== undefined ? { autoPublishFixed } : {}),
+		...(yesPutsLive !== undefined ? { yesPutsLive } : {}),
 		...(history !== undefined ? { history } : {}),
 		sortOrder: parseInteger(raw.sortOrder ?? 0, `${label}.sortOrder`, -10_000, 100_000),
 		...(publishAsk !== undefined ? { publishAsk } : {}),

@@ -2,6 +2,7 @@
 import {
 	type Agreement,
 	type Agreements,
+	type GoesLive,
 	type ThreadPage as Page,
 	type SurfaceWorkspace,
 	THREAD_CARRIES,
@@ -58,6 +59,7 @@ import { fakeClient, previewFrame, storeWith, summary as surface } from "./surfa
 const LIST = threadExample.qorpera_read_threads.answer as ThreadList;
 const PAGE = threadExample.qorpera_read_thread.answer as unknown as Page;
 const THREAD = PAGE.thread.threadId;
+const BEYOND: GoesLive["beyond"] = { first: false, fromGitHub: false, apps: [], other: false };
 const SITE: ThreadHandIn = { ...PAGE.handIns[0]!, wishes: [] };
 const APP: ThreadHandIn = {
 	...SITE,
@@ -181,6 +183,16 @@ function fakeSurfaces(open: Open = shownOnly) {
 	const shown = new Map<string, readonly string[]>();
 	return {
 		answerShownWork: vi.fn(async (_session: string, _shown: object, _yes: boolean, _why?: string) => ({}) as never),
+		yesPutsItLive: vi.fn(async (_session: string, _shown: object, _along: object) => ({}) as never),
+		readGoesLive: vi.fn(
+			async (surfaceId: string): Promise<GoesLive> => ({
+				surfaceId,
+				public: false,
+				beyond: BEYOND,
+				goes: [],
+			}),
+		),
+		putLiveWhatWasShown: vi.fn(async (_surface: string, _shown: object): Promise<void> => undefined),
 		publishSurface: vi.fn(async () => ({}) as never),
 		undoSurfaceChange: vi.fn(async () => ({}) as never),
 		takeBackChange: vi.fn(async (_change: string) => undefined),
@@ -248,7 +260,7 @@ async function opened(
 ) {
 	const controller = await company(options.website);
 	if (options.state) {
-		const made = [{ id: SITE.thing.surfaceId, state: options.state }];
+		const made = [{ id: SITE.thing.surfaceId, state: options.state, site: { id: id(640), slug: "website" } }];
 		const before = new CompanySessions(async () => ({ made }) as unknown as CompanySessionsView, controller.signal);
 		attachCompanySessions(controller, before);
 		before.setActive(true);
@@ -269,6 +281,7 @@ async function opened(
 			askFirst: null,
 		}),
 	);
+	const openToEverybody = vi.fn(async (_site: string): Promise<void> => undefined);
 	const answerAgreement = vi.fn(
 		async (_agreement: Agreement, _answer: string, _says?: string): Promise<string | undefined> => undefined,
 	);
@@ -289,6 +302,8 @@ async function opened(
 		correctLetter: vi.fn(async () => undefined),
 		answerAgreement,
 		isOwner: () => options.owner === true,
+		mayOpen: () => options.owner === true,
+		openToEverybody,
 		canWrite: () => options.reader !== true,
 		gone,
 	});
@@ -313,6 +328,7 @@ async function opened(
 		letters,
 		answerLetter,
 		answerAgreement,
+		openToEverybody,
 		refresh,
 		room: threads.room(THREAD),
 	};
@@ -434,7 +450,7 @@ describe("the words of a thread", () => {
 		const event = (says: string) => ({ as: "event", says, good: true });
 		expect(both(website)).toEqual(["Live", event("Went live: Prices")]);
 		expect(both({ ...website, seen: false })).toEqual([
-			"On the page, but the page is not public",
+			"Live, for you in the company only",
 			event("On the page: Prices"),
 		]);
 		expect(both({ ...website, seen: undefined })).toEqual(["On the page", event("On the page: Prices")]);
@@ -1350,7 +1366,7 @@ describe("what needs a person", () => {
 
 	describe("waits for nothing without an end", () => {
 		const acts = () => all(".thread-yes-acts button").map((item) => item.textContent);
-		const hold = () => text(".thread-yes-acts > p");
+		const hold = () => text(".thread-yes-acts > .thread-yes-may");
 		const never = (() => new Promise(() => {})) as never;
 
 		it("says of a version without its change what is wrong, and never that a picture is on its way", async () => {
@@ -1601,7 +1617,7 @@ describe("what needs a person", () => {
 						],
 					})),
 			});
-			const hold = () => text(".thread-yes-acts > p");
+			const hold = () => text(".thread-yes-acts > .thread-yes-may");
 
 			it("starts nothing by being looked at, has no yes, and says which one comes first", async () => {
 				const { surfaces } = await opened(page({ handIns: [SITE] }), stands(["src/a.ts"]));
@@ -2370,9 +2386,12 @@ describe("what needs a person", () => {
 			return says;
 		};
 		expect(await receipt("landing", { state: "live" })).toEqual(["Approved. It goes live now.", true]);
-		expect(await receipt("landing", { state: "closed" })).toEqual(["Approved. It goes on the page now.", true]);
+		expect(await receipt("landing", { state: "closed" })).toEqual([
+			"Approved. It goes live now, for you in the company only.",
+			true,
+		]);
 		expect(await receipt("landed", { state: "live" }, { publishStatus: "failed" })).toEqual([
-			"Approved, but it could not be put on the page",
+			"Approved, but it could not be put live",
 			false,
 		]);
 	});
@@ -2656,11 +2675,13 @@ describe("what needs a person", () => {
 
 	it("asks for what a yes does: on a page nobody can open yet, and on a host of the company's own", async () => {
 		const closed = await opened(page({ handIns: [SITE] }), { state: "closed" });
-		expect(cardButtons()).toContain("Yes, put it on the page");
+		expect(cardButtons()).toContain("Yes, put it live");
+		expect(text(".thread-yes-reach")).toBe("Only you in the company can see the page so far.");
 		closed.view.el.remove();
 		const own = { publishTarget: "github_pr", autoPublish: false, unpublishedChangeCount: 1 } as const;
 		await opened(page({ handIns: [SITE, { ...SITE, handInId: id(91), state: "landed" }] }), { website: own });
-		expect(cardButtons()).toContain("Yes, use it");
+		expect(cardButtons()).toContain("Yes, approve it");
+		expect(text(".thread-yes-reach")).toBe("After that you look it through and send it to the company's own host.");
 		await press("Look it through and send it");
 		expect(location.hash).toBe(surfaceHash(profileA.profileId, "website"));
 	});
@@ -3067,6 +3088,248 @@ describe("the list", () => {
 		expect(old.made.el.querySelector(".session-new")!.textContent).toBe("New session");
 		await vi.advanceTimersByTimeAsync(10 * 60_000);
 		expect(old.client.list).toHaveBeenCalledOnce();
+	});
+
+	describe("a yes that puts a page live", () => {
+		const OURS = { autoPublish: false, yesPutsLive: true } as const;
+		const shown = { [SITE.changeId!]: "a".repeat(40) };
+		const piece = (n: number, title: string, landed = true) => ({
+			changeId: id(n),
+			sessionId: id(n + 1),
+			title,
+			headSha: String(n % 10).repeat(40),
+			landed,
+			takenBack: false,
+		});
+		const goes =
+			(open: boolean, ...all: GoesLive["goes"]) =>
+			(surfaces: ReturnType<typeof fakeSurfaces>) =>
+				void surfaces.readGoesLive.mockImplementation(async (surfaceId) => ({
+					surfaceId,
+					public: open,
+					beyond: BEYOND,
+					goes: all,
+				}));
+
+		it("does what its button says: it goes live with the yes, and nothing else does", async () => {
+			const { surfaces } = await opened(page({ handIns: [SITE] }), { website: OURS, prepare: goes(true) });
+			expect([text(".thread-yes h3"), text(".thread-yes-reach")]).toEqual([
+				"May this go live?",
+				"The page is public, so everybody sees it at once.",
+			]);
+			await press("Yes, put it live");
+			expect(surfaces.yesPutsItLive.mock.calls).toEqual([[SITE.sessionId, shown, {}]]);
+			expect(surfaces.answerShownWork).not.toHaveBeenCalled();
+		});
+
+		it("names all that goes live with it, and carries exactly that", async () => {
+			const { surfaces } = await opened(page({ handIns: [SITE] }), {
+				website: OURS,
+				prepare: goes(false, piece(701, "A map"), piece(703, "New hours", false)),
+			});
+			expect(text(".thread-yes-acts > .thread-yes-reach")).toBe(
+				"Together with: A map and New hours, which already have a yes. Only you in the company can see the page so far.",
+			);
+			await press("Yes, put it live");
+			expect(surfaces.yesPutsItLive.mock.calls[0]?.[2]).toEqual({
+				[id(701)]: "1".repeat(40),
+				[id(703)]: "3".repeat(40),
+			});
+		});
+
+		it("names what it takes away as well, for that changes the page outside too", async () => {
+			const { surfaces } = await opened(page({ handIns: [SITE] }), {
+				website: OURS,
+				prepare: goes(true, { ...piece(701, "The old map"), takenBack: true }),
+			});
+			expect(text(".thread-yes")).toContain("It also takes away what was taken back: The old map.");
+			expect(text(".thread-yes")).not.toContain("Together with");
+			await press("Yes, put it live");
+			expect(surfaces.yesPutsItLive.mock.calls[0]?.[2]).toEqual({ [id(701)]: "1".repeat(40) });
+		});
+
+		it.each([
+			["it was never live", { first: true }, "The page has not been live before, so all of it goes live."],
+			[
+				"GitHub",
+				{ fromGitHub: true },
+				"The page also follows GitHub. What has come from there since last time goes live too.",
+			],
+			[
+				"an app in the same code",
+				{ apps: ["The portal"] },
+				"It shares its code with The portal. What has come from there since last time can go live too.",
+			],
+			["anything else", { other: true }, "Something else has come into the code since last time. It goes live too."],
+			["nothing", {}, ""],
+		])("says what goes live that no change here stands for: %s", async (_what, beside, words) => {
+			await opened(page({ handIns: [SITE] }), {
+				website: OURS,
+				prepare: (surfaces) =>
+					void surfaces.readGoesLive.mockImplementation(async (surfaceId) => ({
+						surfaceId,
+						public: true,
+						beyond: { ...BEYOND, ...beside },
+						goes: [],
+					})),
+			});
+			expect(text(".thread-yes-reach")).toBe(`${words} The page is public, so everybody sees it at once.`.trim());
+		});
+
+		it("takes no yes before it knows all that goes along", async () => {
+			let tell: ((goes: GoesLive) => void) | undefined;
+			const known = new Promise<GoesLive>((done) => {
+				tell = done;
+			});
+			const { surfaces } = await opened(page({ handIns: [SITE] }), {
+				website: OURS,
+				prepare: (given) => void given.readGoesLive.mockReturnValue(known),
+			});
+			const yes = () => all(".thread-yes-acts .btn-primary")[0] as HTMLButtonElement;
+			expect([yes().disabled, text(".thread-yes-may")]).toEqual([true, "Looking at what else goes live with it."]);
+			tell?.({ surfaceId: SITE.thing.surfaceId, public: true, beyond: BEYOND, goes: [] });
+			await settle();
+			expect([yes().disabled, document.querySelector(".thread-yes-may")]).toEqual([false, null]);
+			expect(surfaces.readGoesLive).toHaveBeenCalledTimes(1);
+		});
+
+		it("promises nothing where that can not be read", async () => {
+			await opened(page({ handIns: [SITE] }), {
+				website: OURS,
+				prepare: (given) => void given.readGoesLive.mockRejectedValue(new Error("offline")),
+			});
+			expect(text(".thread-yes-acts .btn-primary")).toBe("Yes, approve it");
+		});
+
+		it("shows what has come when a yes is refused for it, and asks again", async () => {
+			const { surfaces } = await opened(page({ handIns: [SITE] }), { website: OURS, prepare: goes(true) });
+			surfaces.yesPutsItLive.mockRejectedValueOnce(
+				new CloudRpcError("qorpera_yes_puts_it_live", {
+					message: "More",
+					code: "55000",
+					details: "more_goes_live",
+				}),
+			);
+			goes(true, piece(701, "A map"))(surfaces);
+			await press("Yes, put it live");
+			await settle();
+			expect(text(".thread-yes")).toContain("More has come to the page since. Look at it, and say yes again.");
+			expect(text(".thread-yes")).toContain("Together with: A map, which already has a yes.");
+			await vi.advanceTimersByTimeAsync(2_000);
+			await press("Yes, put it live");
+			expect(surfaces.yesPutsItLive.mock.calls.map((call) => Object.keys(call[2]))).toEqual([[], [id(701)]]);
+		});
+
+		it("says that it is in and not live where more came before it landed, and puts live what one sees there", async () => {
+			const landed = { ...SITE, state: "landed" as const, mayDecide: false };
+			const went = entry(7, { kind: "landed", from: PLATFORM, handInId: SITE.handInId, at: back(5) });
+			const own = { ...piece(0, SITE.title), changeId: SITE.changeId! };
+			const { surfaces } = await opened(page({ entries: [went], handIns: [landed] }), {
+				website: { ...OURS, unpublishedChangeCount: 2 },
+				prepare: goes(true, own, piece(701, "A map")),
+			});
+			expect(text(".thread-outcome b")).toBe("Approved, not live yet");
+			expect(text(".thread-outcome .thread-yes-note")).toBe("Together with: A map, which already has a yes.");
+			expect(text(".thread-thing li > span")).toBe("Approved, not live yet");
+			await press("Put 2 changes live", ".thread-outcome");
+			expect(surfaces.putLiveWhatWasShown.mock.calls).toEqual([
+				[SITE.thing.surfaceId, { [SITE.changeId!]: "0".repeat(40), [id(701)]: "1".repeat(40) }],
+			]);
+			expect(surfaces.publishSurface).not.toHaveBeenCalled();
+		});
+
+		it("says no as ever, and leaves a page that publishes by itself to do so", async () => {
+			const first = await opened(page({ handIns: [SITE] }), { website: OURS });
+			await press("No");
+			await press("Say no to it");
+			expect([
+				first.surfaces.yesPutsItLive.mock.calls.length,
+				first.surfaces.answerShownWork.mock.calls[0]?.[2],
+			]).toEqual([0, false]);
+			first.view.el.remove();
+			const { surfaces } = await opened(page({ handIns: [SITE] }), {
+				website: { autoPublish: true, yesPutsLive: true },
+			});
+			await press("Yes, put it live");
+			expect([surfaces.yesPutsItLive.mock.calls.length, surfaces.answerShownWork.mock.calls[0]?.[2]]).toEqual([
+				0,
+				true,
+			]);
+		});
+
+		it("promises nothing where the database can not do it yet", async () => {
+			const { surfaces } = await opened(page({ handIns: [SITE] }), { website: { autoPublish: false } });
+			expect([text(".thread-yes h3"), text(".thread-yes-reach")]).toEqual([
+				"May this be approved?",
+				"It goes live only when somebody presses “Put it live” after that.",
+			]);
+			await press("Yes, approve it");
+			expect([surfaces.yesPutsItLive.mock.calls.length, surfaces.answerShownWork.mock.calls.length]).toEqual([0, 1]);
+		});
+
+		it("says that it could not be put live, and offers it again", async () => {
+			const { surfaces } = await opened(page({ handIns: [{ ...SITE, state: "landed", mayDecide: false }] }), {
+				website: { ...OURS, publishStatus: "failed", unpublishedChangeCount: 1 },
+				prepare: goes(true, { ...piece(700, SITE.title), changeId: SITE.changeId! }),
+			});
+			expect(text(".thread-thing li > span")).toBe("Approved, but it could not be put live");
+			expect(all(".thread-thing .btn").map((item) => item.textContent)).toContain("Put it live");
+			await press("Put it live");
+			expect(surfaces.putLiveWhatWasShown.mock.calls).toEqual([
+				[SITE.thing.surfaceId, { [SITE.changeId!]: "0".repeat(40) }],
+			]);
+		});
+
+		it("says that it goes live until it is there", async () => {
+			await opened(page({ handIns: [{ ...SITE, state: "landed", mayDecide: false }] }), {
+				website: { ...OURS, publishStatus: "publishing" },
+			});
+			expect(text(".thread-thing li > span")).toBe("Goes live now");
+		});
+
+		describe("that only the company can see", () => {
+			const live = entry(7, { kind: "live", from: PLATFORM, handInId: SITE.handInId, at: back(5) });
+			const lives = page({
+				entries: [live],
+				handIns: [{ ...SITE, state: "live", mayDecide: false, changedAt: back(5) }],
+			});
+			const buttons = () => all(".thread-outcome button").map((item) => item.textContent);
+
+			it("is opened to everybody by a press of its own, asked twice, and only by who may", async () => {
+				const member = await opened(lives, { website: OURS, state: "closed" });
+				expect(text(".thread-outcome b")).toMatch(/^Live since .*, for you in the company only$/);
+				expect(buttons()).not.toContain("Make it public for everybody");
+				member.view.el.remove();
+				const { openToEverybody } = await opened(lives, { website: OURS, state: "closed", owner: true });
+				await press("Make it public for everybody");
+				expect([openToEverybody.mock.calls.length, buttons()[0]]).toEqual([
+					0,
+					"Open it to everybody on the internet?",
+				]);
+				await press("Open it to everybody on the internet?");
+				expect(openToEverybody.mock.calls).toEqual([[id(640)]]);
+			});
+
+			it("offers it no more once it is public", async () => {
+				await opened(lives, { website: OURS, state: "live", owner: true });
+				expect(buttons()).not.toContain("Make it public for everybody");
+			});
+
+			it("says why it could not be opened", async () => {
+				const { openToEverybody } = await opened(lives, { website: OURS, state: "closed", owner: true });
+				openToEverybody.mockRejectedValueOnce(
+					new CloudRpcError("qorpera_set_company_site_public", {
+						message: "PUBLIC_SITES_DISABLED",
+						code: "42501",
+					}),
+				);
+				await press("Make it public for everybody");
+				await press("Open it to everybody on the internet?");
+				expect(document.querySelector(".thread-page")!.textContent).toContain(
+					"Sites cannot go live for everyone yet.",
+				);
+			});
+		});
 	});
 
 	describe("as a person meets it in a real browser", () => {
