@@ -4901,6 +4901,89 @@ describe("a coding session on the folder model", () => {
 			expect(f.land).not.toHaveBeenCalled();
 		});
 
+		describe("with main's change under it", () => {
+			const to = "d".repeat(40);
+			async function moved(found: { missing?: string[]; unclear?: string[] } | Error, told = false, logged = false) {
+				const f = await unread();
+				const look = vi.fn<NonNullable<CodingFolderRepositories["moved"]>>(async () => {
+					if (found instanceof Error) throw found;
+					return {
+						tip: to,
+						logged,
+						moves: [{ to, files: ["a.txt", "b.txt"], missing: [], unclear: [], ...found }],
+					};
+				});
+				const repositories = {
+					...f.repositories,
+					start: f.start,
+					differing: f.differing,
+					land: f.land,
+					moved: look,
+				};
+				const host = new LxdCodingExecutorHost({
+					...f.options,
+					folder: { ...f.folder, unsaved: f.unsaved, report: f.report, repositories },
+				});
+				if (!told) look.mockResolvedValueOnce({ tip: "e".repeat(40), logged, moves: [] });
+				await host.prepareWorkspace(f.claim, f.turn(), f.signal);
+				const hands = () => host.publish(f.claim, f.submission, f.signal).catch((error: unknown) => error);
+				return { ...f, look, hands };
+			}
+
+			it("tells the session at the start of its turn which files to read again", async () => {
+				const f = await moved({}, true);
+				expect(f.look.mock.calls[0]?.[1]).toBeUndefined();
+				expect(f.unsaved.words(f.claim.workerId)?.text).toContain(
+					`"/company/${f.checkout}/a.txt", "/company/${f.checkout}/b.txt"`,
+				);
+				expect(await f.hands()).toMatchObject({ landed: f.landed });
+				expect(f.look.mock.calls[1]?.[1]).toBe(f.submission.headSha);
+				expect(f.look.mock.calls.map(([session]) => session.baseSha)).toEqual([f.baseSha, to]);
+			});
+
+			it("looks from the log once the session has a line in it, not from where the checkout stood", async () => {
+				const f = await moved({}, true, true);
+				await f.hands();
+				expect(f.look.mock.calls.map(([session]) => session.baseSha)).toEqual([f.baseSha, f.baseSha]);
+			});
+
+			it.each([
+				["a change that is missing, though it was told", { missing: ["a.txt"] }, true, ["a.txt"]],
+				[
+					"a change git cannot find, when nobody told it",
+					{ missing: ["a.txt"], unclear: ["b.txt"] },
+					false,
+					["a.txt", "b.txt"],
+				],
+			])("gives work back once for %s", async (_, found, told, named) => {
+				const f = await moved(found, told);
+				const back = await f.hands();
+				expect(back).toBeInstanceOf(CodingFilesUnsaved);
+				expect((back as CodingFilesUnsaved).summary).toContain(
+					`Main has changed ${named.map((path) => `"/company/${f.checkout}/${path}"`).join(", ")}, and your commit`,
+				);
+				expect(f.land).not.toHaveBeenCalled();
+				expect(await f.hands()).toMatchObject({ landed: f.landed });
+			});
+
+			it("takes work git is not sure of once the session was told of the move", async () => {
+				const f = await moved({ unclear: ["b.txt"] }, true);
+				expect(await f.hands()).toMatchObject({ landed: f.landed });
+			});
+
+			it("goes on when it cannot be looked at, and logs it without a path", async () => {
+				const f = await moved(new Error("CODE_HOST_INSPECT_FAILED"), true);
+				expect(await f.hands()).toMatchObject({ landed: f.landed });
+				expect(f.report).toHaveBeenCalledWith({
+					event: "coding-unsaved-files",
+					step: "moved",
+					state: "failed",
+					workerId: f.claim.workerId,
+					code: "CODE_HOST_INSPECT_FAILED",
+				});
+			});
+		});
+
 		it("looks only at files of the repository that is handed in", async () => {
 			const f = await unread();
 			f.unsaved.note(f.claim.workerId, {

@@ -140,6 +140,61 @@ describe("files the company folder did not take from a session", () => {
 		]);
 	});
 
+	it("says once which files main has changed, and remembers the move", async () => {
+		const first = await book();
+		const to = "b".repeat(40);
+		first.files.moved(WORKER, [{ to, paths: [A, B] }]);
+		const words = first.files.words(WORKER);
+		expect(words?.text).toBe(
+			`Qorpera: main has changed 2 files in your checkout since you last worked in it: "/company/${A}", "/company/${B}". Read each of them again before you write it: text you write over them unread takes the other change back.\n`,
+		);
+		note(first.files, [], [A]);
+		denies(first.files, []);
+		expect(first.files.words(WORKER)?.text).toBe(words?.text);
+		words?.said();
+		first.files.moved(WORKER, [{ to, paths: [A, B] }]);
+		expect(first.files.words(WORKER)).toBeUndefined();
+		expect(first.files.of(WORKER)).toEqual([]);
+		await first.files.written();
+		const second = await book({ root: first.root });
+		await second.files.load(signal());
+		expect([second.files.knowsMove(WORKER, to), second.files.knowsMove(OTHER, to)]).toEqual([true, false]);
+		expect([second.files.moveSentBack(WORKER, to), second.files.moveSentBack(WORKER, to)]).toEqual([false, true]);
+		await second.files.written();
+		const third = await book({ root: first.root });
+		await third.files.load(signal());
+		expect(third.files.moveSentBack(WORKER, to)).toBe(true);
+	});
+
+	it("remembers where each checkout stood, also when nothing else is known of the session", async () => {
+		const first = await book();
+		first.files.stands(WORKER, "code/a/shop/worktrees/w", "a".repeat(40));
+		first.files.stands(WORKER, "code/a/portal/worktrees/w", "b".repeat(40));
+		first.files.stands(WORKER, "code/a/shop/worktrees/w", "c".repeat(40));
+		first.files.stands(WORKER, "code/a/desk/worktrees/w", "d".repeat(40));
+		first.files.stands(WORKER, "code/a/desk/worktrees/w", null);
+		note(first.files, [A]);
+		note(first.files, [], [A]);
+		await first.files.written();
+		const second = await book({ root: first.root });
+		await second.files.load(signal());
+		expect(
+			["shop", "portal", "desk"].map((name) => second.files.stood(WORKER, `code/a/${name}/worktrees/w`)),
+		).toEqual(["c".repeat(40), "b".repeat(40), undefined]);
+	});
+
+	it("keeps a refusal above main's change of the same file, and no more than twenty moves", async () => {
+		const { files } = await book();
+		note(files, [A]);
+		const to = (n: number) => n.toString(16).padStart(40, "0");
+		files.moved(
+			WORKER,
+			Array.from({ length: 25 }, (_, n) => ({ to: to(n), paths: [A] })),
+		);
+		expect(files.of(WORKER).map((file) => file.kind)).toEqual(["changed"]);
+		expect([files.knowsMove(WORKER, to(4)), files.knowsMove(WORKER, to(5))]).toEqual([false, true]);
+	});
+
 	it("tells work that comes back which text stands where", () => {
 		const head = "a".repeat(40);
 		const both = new CodingFilesUnsaved(head, { committed: [A], lost: [B] }).summary;
@@ -148,6 +203,11 @@ describe("files the company folder did not take from a session", () => {
 		expect(both).toContain(`Your text of "/company/${B}" was not saved, and it is not in your commit either`);
 		expect(both).toContain("put both texts together and commit. Then hand the work in again.");
 		expect(new CodingFilesUnsaved(head, { committed: [A], lost: [] }).summary).not.toContain("either");
+		const main = new CodingFilesUnsaved(head, { committed: [], lost: [], missing: [A] }).summary;
+		expect(main).toContain(
+			`Main has changed "/company/${A}", and your commit aaaaaaaaaaaa does not hold that change`,
+		);
+		expect(main).not.toContain("Somebody else");
 		expect(both).not.toContain("[code=");
 	});
 

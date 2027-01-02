@@ -105,6 +105,11 @@ export interface CodingFolderRepositories {
 		options?: { maximumBytes?: number },
 	): Promise<Buffer>;
 	verifyStaged?(session: CodingFolderRepositorySession, headSha: string, signal: AbortSignal): Promise<CodingStaged>;
+	moved?(
+		session: CodingFolderStart & { readonly baseSha?: string },
+		headSha: string | undefined,
+		signal: AbortSignal,
+	): Promise<CodingMoves>;
 	differing?(
 		session: CodingFolderRepositorySession,
 		headSha: string,
@@ -117,6 +122,19 @@ export interface CodingFolderRepositories {
 export interface CodingFolderStart {
 	readonly claim: GitCodingSessionClaim;
 	assertAuthorized(signal: AbortSignal): Promise<void>;
+}
+
+export interface CodingMoved {
+	readonly to: string;
+	readonly files: readonly string[];
+	readonly missing: readonly string[];
+	readonly unclear: readonly string[];
+}
+
+export interface CodingMoves {
+	readonly tip: string | null;
+	readonly logged: boolean;
+	readonly moves: readonly CodingMoved[];
 }
 
 export interface CodingStagedDiffStats {

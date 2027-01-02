@@ -34,6 +34,7 @@ import {
 	discardSurfaceSessionWorktree,
 	ensureSurfaceStarterRepository,
 	inspectChangeRange,
+	movedUnderSession,
 	pathsNotAsCommitted,
 	rebaseSessionChanges,
 	restoreSurfaceHistoryCommit,
@@ -351,6 +352,227 @@ describe("code-host surfaces multi-change engine", () => {
 		},
 		20_000,
 	);
+
+	describe("a move of a session's branch", () => {
+		const ten = (first: string, last = "ten") =>
+			[first, "two", "three", "four", "five", "six", "seven", "eight", "nine", last, ""].join("\n");
+		async function moving() {
+			const f = await keptFixture();
+			const other = await f.startSession();
+			const first = await other.commit(
+				{ "both.txt": ten("one"), "theirs.txt": ten("one"), "gone.txt": "here\n" },
+				"Before",
+			);
+			const land = async (parentSha: string, headSha: string) => {
+				const landed = await cherryPickChangeUnits(f.job, {
+					repository: f.repository,
+					expectMainSha: await f.git(f.repo, "rev-parse", "main"),
+					changes: [{ changeId: randomUUID(), parentSha, headSha, title: "Landed" }],
+				});
+				return landed.mainAfter;
+			};
+			const baseSha = await land(f.baseSha, first);
+			const s = await f.startSession(baseSha);
+			const move = async (
+				ontoSha: string,
+				remainingChanges: { changeId: string; parentSha: string; headSha: string; title: string }[] = [],
+			) => {
+				const allowedBranchTips = [await f.git(s.worktree, "rev-parse", "HEAD")];
+				const moved = await rebaseSessionChanges(f.job, {
+					repository: f.repository,
+					workerId: s.workerId,
+					ontoSha,
+					updateBranchRef: true,
+					remainingChanges,
+					allowedBranchTips,
+				});
+				expect(moved).toMatchObject({ status: "clean", worktreeSynced: true });
+				return (moved as { branchHeadSha: string }).branchHeadSha;
+			};
+			const asked = async (headSha?: string, atBase = true) =>
+				(
+					await movedUnderSession(f.job, {
+						repository: f.repository,
+						workerId: s.workerId,
+						...(atBase ? { baseSha } : {}),
+						...(headSha ? { headSha } : {}),
+					})
+				).moves;
+			const others = async (files: Record<string, string>) => {
+				const peer = await f.startSession(await f.git(f.repo, "rev-parse", "main"));
+				const base = await f.git(peer.worktree, "rev-parse", "HEAD");
+				return await land(base, await peer.commit(files, "Theirs"));
+			};
+			return { ...f, s, land, move, asked, others };
+		}
+
+		it("names what others changed on main, and never what the session landed itself", async () => {
+			const f = await moving();
+			expect(await f.asked()).toEqual([]);
+			const base = await f.git(f.s.worktree, "rev-parse", "HEAD");
+			const mine = await f.s.commit({ "mine.txt": "mine\n" }, "Mine");
+			expect(await f.asked()).toEqual([]);
+			await f.land(base, mine);
+			const to = await f.move(await f.others({ "theirs.txt": ten("ONE"), "new/file.txt": "new\n" }));
+			expect(await f.asked()).toEqual([{ to, files: ["new/file.txt", "theirs.txt"], missing: [], unclear: [] }]);
+			await f.s.commit({ "later.txt": "later\n" }, "Later");
+			expect(await f.asked()).toEqual([]);
+		});
+
+		it("finds the files whose change on main a hand-in would take back, and only those", async () => {
+			const f = await moving();
+			const to = await f.move(
+				await f.others({
+					"theirs.txt": ten("ONE"),
+					"both.txt": ten("ONE"),
+					"gone.txt": "changed\n",
+					"new.txt": "new\n",
+				}),
+			);
+			await f.git(f.s.worktree, "status");
+			await f.git(f.s.worktree, "rm", "-q", "gone.txt");
+			const head = await f.s.commit(
+				{ "theirs.txt": ten("one", "TEN"), "both.txt": ten("ONE", "TEN"), "new.txt": "mine\n", "own.txt": "own\n" },
+				"Written over",
+			);
+			const files = ["both.txt", "gone.txt", "new.txt", "theirs.txt"];
+			expect(await f.asked(head)).toEqual([
+				{ to, files, missing: ["theirs.txt"], unclear: ["gone.txt", "new.txt"] },
+			]);
+			const mended = await f.s.commit(
+				{ "theirs.txt": ten("ONE", "TEN"), "new.txt": "new\nmine\n", "gone.txt": "changed\n" },
+				"Both",
+			);
+			expect(await f.asked(mended)).toEqual([{ to, files, missing: [], unclear: ["new.txt"] }]);
+		});
+
+		it("starts where the checkout stood while the session has no line of its own", async () => {
+			const f = await moving();
+			const look = (baseSha?: string, headSha?: string) =>
+				movedUnderSession(f.job, {
+					repository: f.repository,
+					workerId: f.s.workerId,
+					...(baseSha ? { baseSha } : {}),
+					...(headSha ? { headSha } : {}),
+				});
+			const first = await f.move(await f.others({ "theirs.txt": ten("ONE") }));
+			expect(await look()).toEqual({ tip: first, logged: false, moves: [] });
+			const second = await f.move(await f.others({ "both.txt": ten("ONE") }));
+			expect((await look(first)).moves).toEqual([{ to: second, files: ["both.txt"], missing: [], unclear: [] }]);
+			const head = await f.s.commit({ "both.txt": ten("one", "TEN") }, "Over it");
+			expect(await look(first, head)).toEqual({
+				tip: head,
+				logged: true,
+				moves: [{ to: second, files: ["both.txt"], missing: ["both.txt"], unclear: [] }],
+			});
+			expect((await look("1".repeat(40), head)).moves).toEqual([]);
+		});
+
+		it("leaves out the session's own work where its last lines are not in the log", async () => {
+			const f = await moving();
+			const log = join(f.repo, "worktrees", f.s.workerId, "logs/HEAD");
+			await f.s.commit({ "first.txt": "one\n" }, "First");
+			const kept = await readFile(log, "utf8");
+			const parentSha = await f.git(f.s.worktree, "rev-parse", "HEAD~1");
+			const headSha = await f.s.commit({ "second.txt": "two\n" }, "Second");
+			await writeFile(log, kept);
+			expect(await f.asked()).toEqual([]);
+			const to = await f.move(await f.others({ "theirs.txt": ten("ONE") }), [
+				{ changeId: randomUUID(), parentSha, headSha, title: "Both" },
+			]);
+			expect(await f.asked()).toEqual([{ to, files: ["theirs.txt"], missing: [], unclear: [] }]);
+		});
+
+		it("does not begin at the base when the log is cut, and passes over commits it does not know", async () => {
+			const f = await moving();
+			const log = join(f.repo, "worktrees", f.s.workerId, "logs/HEAD");
+			const line = (old: string, now: string) => `${old} ${now} Session <session@example.invalid> 1 +0000\tcommit\n`;
+			const to = await f.move(await f.others({ "theirs.txt": ten("ONE") }));
+			const head = await f.s.commit({ "theirs.txt": ten("one", "TEN") }, "Over it");
+			const over = [{ to, files: ["theirs.txt"], missing: ["theirs.txt"], unclear: [] }];
+			expect(await f.asked(head)).toEqual(over);
+			await writeFile(log, line(to, "1".repeat(40)) + line("2".repeat(40), head));
+			expect(await f.asked(head)).toEqual(over);
+			await writeFile(log, line(head, head).repeat(3000));
+			expect(await f.asked(head)).toEqual([]);
+		});
+
+		it("follows a file the session renamed", async () => {
+			const f = await moving();
+			const to = await f.move(await f.others({ "theirs.txt": ten("ONE") }));
+			await f.git(f.s.worktree, "mv", "theirs.txt", "renamed.txt");
+			const without = await f.s.commit({ "renamed.txt": ten("one", "TEN") }, "Renamed");
+			expect(await f.asked(without)).toEqual([{ to, files: ["theirs.txt"], missing: ["renamed.txt"], unclear: [] }]);
+			const both = await f.s.commit({ "renamed.txt": ten("ONE", "TEN") }, "With theirs");
+			expect(await f.asked(both)).toEqual([{ to, files: ["theirs.txt"], missing: [], unclear: [] }]);
+		});
+
+		it("looks at each move for itself, past a rebase, an amended commit and work that moved along", async () => {
+			const f = await moving();
+			const first = await f.move(await f.others({ "theirs.txt": ten("ONE") }));
+			const over = await f.s.commit({ "theirs.txt": ten("mine") }, "Over the first");
+			await f.git(f.s.worktree, "commit", "-q", "--amend", "-m", "Over the first, again");
+			const head = await f.git(f.s.worktree, "rev-parse", "HEAD");
+			expect(over).not.toBe(head);
+			const second = await f.move(await f.others({ "both.txt": ten("ONE") }), [
+				{ changeId: randomUUID(), parentSha: first, headSha: head, title: "Over the first" },
+			]);
+			const last = await f.s.commit({ "both.txt": ten("ONE", "TEN") }, "With the second");
+			expect(await f.asked(last)).toEqual([
+				{ to: first, files: ["theirs.txt"], missing: [], unclear: ["theirs.txt"] },
+				{ to: second, files: ["both.txt"], missing: [], unclear: [] },
+			]);
+		});
+
+		it("says nothing where the log does not tell, and takes a binary file it cannot put together as missing", async () => {
+			const f = await moving();
+			const to = await f.move(await f.others({ "picture.bin": "\0one\0" }));
+			expect(await f.asked()).toEqual([{ to, files: ["picture.bin"], missing: [], unclear: [] }]);
+			expect(await f.asked(undefined, false)).toEqual([]);
+			const head = await f.s.commit({ "picture.bin": "\0two\0" }, "Another picture");
+			expect(await f.asked(head)).toEqual([{ to, files: ["picture.bin"], missing: [], unclear: ["picture.bin"] }]);
+			const log = join(f.repo, "worktrees", f.s.workerId, "logs/HEAD");
+			const line = (old: string, now: string) => `${old} ${now} Session <session@example.invalid> 1 +0000\tcommit\n`;
+			await writeFile(log, `not git's\n${line("1".repeat(40), "2".repeat(40))}`);
+			expect(await f.asked(undefined, false)).toEqual([]);
+			await writeFile(log, line(to, head).repeat(3000));
+			expect(await f.asked()).toEqual([]);
+			await rm(log);
+			expect(await f.asked(undefined, false)).toEqual([]);
+			await expect(f.asked("main")).rejects.toThrow();
+		});
+	});
+
+	it("names the files whose commit and checkout do not agree", async () => {
+		const f = await keptFixture();
+		const s = await f.startSession();
+		const files = {
+			"same.txt": "one\n",
+			"theirs.txt": "mine\n",
+			"gone.txt": "mine\n",
+			"dir/a b.txt": "mine\n",
+			"*.txt": "mine\n",
+		};
+		await s.commit({ ...files, "removed.txt": "theirs\n" }, "Mine");
+		await f.git(s.worktree, "rm", "-q", "removed.txt");
+		await f.git(s.worktree, "commit", "-q", "-m", "Without it");
+		const headSha = await f.git(s.worktree, "rev-parse", "HEAD");
+		for (const path of ["theirs.txt", "dir/a b.txt", "removed.txt"])
+			await writeFile(join(s.worktree, path), "theirs\n");
+		await rm(join(s.worktree, "gone.txt"));
+		const asked = (paths: string[]) =>
+			pathsNotAsCommitted(f.job, { repository: f.repository, workerId: s.workerId, headSha, paths });
+		expect(await asked(["same.txt", "theirs.txt", "gone.txt", "dir/a b.txt", "removed.txt", "never.txt"])).toEqual([
+			"theirs.txt",
+			"gone.txt",
+			"dir/a b.txt",
+			"removed.txt",
+		]);
+		expect(await asked(["*.txt"])).toEqual([]);
+		await f.git(s.worktree, "checkout", "-q", "HEAD", "--", "theirs.txt");
+		expect(await asked(["theirs.txt"])).toEqual([]);
+		await expect(asked([])).rejects.toThrow("INVALID_CODE_HOST_JOB");
+	});
 
 	it("rebases clean peer sessions and reports exact conflict paths on overlapping peer sessions", async () => {
 		const f = await keptFixture();

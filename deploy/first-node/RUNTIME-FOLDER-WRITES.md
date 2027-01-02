@@ -185,7 +185,11 @@ always preserve non-`saved` outcomes. Then:
   saved the path takes it off, and so does a hand-in whose commit and checkout agree. A `denied` path, which comes with
   every report for as long as it lies there, is written down and told once in the same way. Outside `code/` it holds no
   hand-in back after that; in a checkout it does, because it would land with the commit. A report that was not refused
-  whole and is too short to have been cut takes it off when it no longer names it;
+  whole and is too short to have been cut takes it off when it no longer names it. What git has looked at counts as read,
+  so an unread write over it is no conflict. For that the executor asks git at the start of a turn and before a hand-in
+  whether the session's branch was moved: its checkout's HEAD log has a line for every step of the session's own machine
+  and none for a move, so a gap between two lines is one. It names the files `main` changed across it, and finds a
+  change of theirs that the work no longer holds by merging the two again;
 - **refused, denied, or not applied** (its folder was not made, the save did not get through) for a unit carrying new
   bytes: the change stays pending in this view, the report says why, and the next boundary tries it again. An agent
   fixes what was refused by changing it again (a structured file that does not parse), or by copying its bytes to a

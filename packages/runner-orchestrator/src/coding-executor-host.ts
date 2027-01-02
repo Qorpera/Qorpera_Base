@@ -73,6 +73,8 @@ import {
 	CODING_FOLDER_COMPANY_ROOT,
 	type CodingFolderRepositories,
 	type CodingFolderRepositorySession,
+	type CodingFolderStart,
+	type CodingMoved,
 	codingFolderNoRepositories,
 	type GitCodingSessionClaim,
 } from "./coding-folder-repositories.ts";
@@ -1577,6 +1579,15 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 						this.#repositorySession(gitClaim, machine, storage, initialUid, sha, root),
 						overlapSignal,
 					);
+				if (gitClaim.repository.host === "qorpera") {
+					const home = this.#repositorySession(gitClaim, machine, storage, initialUid, sha, root);
+					const things = (claim.thread?.things ?? []).filter((thing) => thing.started);
+					await this.#tellsOfMoves(
+						folder,
+						[home, ...things.map(({ repository }) => ({ ...home, claim: { ...gitClaim, repository } }))],
+						overlapSignal,
+					);
+				}
 				return { root, baseSha: sha, cwd: repoCwd, preparedWorktree: true, setup: discoveredSetup };
 			})();
 			let repo: {
@@ -2179,6 +2190,54 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 			throw new Error(`CODING_FOLDER_BOUNDARY_HELD:${held}`);
 		this.#current(ready);
 	}
+	// WHY: this only tells a session what it may not know. If it cannot be looked at, the work goes on without it.
+	async #moved(
+		folder: FolderOptions,
+		session: CodingFolderStart & { readonly baseSha?: string },
+		headSha: string | undefined,
+		signal: AbortSignal,
+	): Promise<readonly CodingMoved[]> {
+		const book = folder.unsaved;
+		if (!book || !folder.repositories?.moved) return [];
+		const { workerId, repository } = session.claim;
+		const checkout = `${codeAreaPath(repository)}/worktrees/${workerId}`;
+		const baseSha = book.stood(workerId, checkout) ?? session.baseSha;
+		try {
+			const found = await folder.repositories.moved(
+				{ ...session, ...(baseSha === undefined ? {} : { baseSha }) },
+				headSha,
+				signal,
+			);
+			// WHY: where a checkout stood stands for the first line of its log, so it counts only until there is one.
+			if (headSha === undefined) book.stands(workerId, checkout, found.logged ? null : found.tip);
+			return found.moves;
+		} catch (error) {
+			signal.throwIfAborted();
+			folder.report?.({
+				event: "coding-unsaved-files",
+				step: "moved",
+				state: "failed",
+				workerId,
+				code: structuredFailureCode(error, "UNAVAILABLE"),
+			});
+			return [];
+		}
+	}
+	async #tellsOfMoves(
+		folder: FolderOptions,
+		sessions: readonly (CodingFolderStart & { readonly baseSha?: string })[],
+		signal: AbortSignal,
+	): Promise<void> {
+		for (const session of sessions) {
+			const { workerId, repository } = session.claim;
+			const moves = await this.#moved(folder, session, undefined, signal);
+			const inside = `${codeAreaPath(repository)}/worktrees/${workerId}/`;
+			folder.unsaved?.moved(
+				workerId,
+				moves.map(({ to, files }) => ({ to, paths: files.map((path) => `${inside}${path}`) })),
+			);
+		}
+	}
 	async #readAgain(
 		folder: FolderOptions,
 		session: CodingFolderRepositorySession,
@@ -2190,7 +2249,7 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		const checkout = `${codeAreaPath(repository)}/worktrees/${workerId}/`;
 		const all = folder.unsaved.of(workerId);
 		const files = all.filter((file) => file.kind === "changed" && file.path.startsWith(checkout));
-		const members = all.filter((file) => file.kind !== "changed" && !file.told);
+		const members = all.filter((file) => file.kind.startsWith("members") && !file.told);
 		const inside = (path: string) => path.slice(checkout.length);
 		let differing: ReadonlySet<string> = new Set();
 		if (files.length)
@@ -2213,11 +2272,18 @@ export class LxdCodingExecutorHost implements CodingExecutorHost {
 		const back = files.filter((file) => !file.told || (committed.includes(file) && !file.sentBack));
 		const paths = (of: readonly CodingUnsavedFile[]) => of.map((file) => file.path);
 		folder.unsaved.settled(workerId, paths(files.filter((file) => !back.includes(file))));
-		if (back.length + members.length === 0) return;
+		const book = folder.unsaved;
+		const missing = (await this.#moved(folder, session, headSha, signal)).flatMap((move) => {
+			// WHY: where git cannot tell, a session that was told of the move has most likely written on main's text on purpose.
+			const open = [...move.missing, ...(book.knowsMove(workerId, move.to) ? [] : move.unclear)];
+			return open.length === 0 || book.moveSentBack(workerId, move.to) ? [] : open;
+		});
+		if (back.length + members.length + missing.length === 0) return;
 		folder.unsaved.sentBack(workerId, paths([...back, ...members]));
 		throw new CodingFilesUnsaved(headSha, {
 			committed: paths(back.filter((file) => committed.includes(file))),
 			lost: paths(back.filter((file) => !committed.includes(file))),
+			missing: [...new Set(missing)].map((path) => `${checkout}${path}`),
 			members,
 		});
 	}

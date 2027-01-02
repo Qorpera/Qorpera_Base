@@ -1,6 +1,9 @@
 # Changelog
 
 ## [Unreleased]
+- A coding session hears which files `main` has changed under it, after its branch was moved (`movedUnderSession` in `code-host-surfaces.ts`, `coding-executor-host.ts`, `coding-unsaved-files.ts`). The company folder refuses only a write over a file the machine has not read, and `git status` or `git commit` reads every changed file: after that an old text went over the new one and nobody heard of it.
+  - It is said once, with the end of the first command of its next turn. What the session landed itself is not named.
+  - Work that would take such a change back comes back once before it is landed, staged or pushed. Where both wrote on the same lines git cannot tell, and it comes back only if the session was never told of that move.
 - A coding session hears which of its files the company folder did not save, because they had changed since it last read them (`coding-unsaved-files.ts`, `coding-folder-control.ts`). Until now only the caller of that one save was told, often nobody: the commit had the session's text, the checkout kept the other one, and the next commit of everything took the session's own change back.
   - It is said once, with the end of its next command (`coding-channel-proxy.ts`, `coding-folder-command-transport.ts`), also in a later turn and after a restart of the executor: the file's path, that its text is in its commit if it has committed it, and to read the file again and put both together.
   - Work with such a file in it comes back once before it is landed, staged or pushed, with the same words (`coding-executor-host.ts`, `coding-executor.ts`): a thread's hand-in as refused, any other session's turn as failed, which an Interface session goes on from by itself the first time. It passes when the commit and the checkout agree, or when it is handed in again.
