@@ -7198,12 +7198,17 @@ export class SurfacesStore {
 					info.selection.toggledChangeIds.length > 0
 				) {
 					const lineageTarget = this.lineageReconciliationTarget(surfaceId, info.selection.toggledChangeIds);
-					if (lineageTarget && !this.reconciliationFor(surfaceId, lineageTarget.changeIds)) {
+					if (lineageTarget?.kind === "chain" && !this.reconciliationFor(surfaceId, lineageTarget.changeIds)) {
 						void this.ensureReconciliation(surfaceId, lineageTarget.changeIds, lineageTarget.conflictPaths);
 					}
 				}
 				try {
-					const previewState = await client.setPreviewSelection(surfaceId, info.selection);
+					const previewState = await client.setPreviewSelection(
+						surfaceId,
+						this.switchedOffBases(surfaceId).length
+							? { ...info.selection, toggledChangeIds: [] }
+							: info.selection,
+					);
 					if (this.#options.signal.aborted) return;
 					if ((this.#previewSyncGen.get(surfaceId) ?? 0) !== gen) continue;
 					if (
@@ -7378,6 +7383,39 @@ export class SurfacesStore {
 		);
 	}
 
+	// WHY: a picture of a change without one it shares a file with cannot be put together, and asking for it makes the server pay an agent to fit it in.
+	switchedOffBases(surfaceId: string): readonly SurfaceSession[] {
+		const workspace = this.workspace(surfaceId);
+		if (!workspace || !this.state.layered[surfaceId]) return [];
+		const open = new Map(
+			workspace.activeSessions.flatMap((session) =>
+				session.changes.filter(isOpenChange).map((change) => [change.id, { session, change }] as const),
+			),
+		);
+		const on = new Set(this.previewSelection(surfaceId).toggledChangeIds);
+		const off = new Set<SurfaceSession>();
+		for (const id of on) {
+			const top = open.get(id);
+			if (!top) continue;
+			const paths = new Set(top.change.affectedPaths);
+			const needed = new Set(top.change.dependsOnChangeIds);
+			const seen = new Set([id]);
+			const next = [...needed, ...(top.change.previewBaseChangeIds ?? [])];
+			while (next.length) {
+				const baseId = next.pop()!;
+				const base = open.get(baseId);
+				if (!base || seen.has(baseId)) continue;
+				seen.add(baseId);
+				next.push(...base.change.dependsOnChangeIds, ...(base.change.previewBaseChangeIds ?? []));
+				if (on.has(baseId) || base.session === top.session) continue;
+				const shares = base.change.affectedPaths;
+				if (needed.has(baseId) || !paths.size || !shares.length || shares.some((path) => paths.has(path)))
+					off.add(base.session);
+			}
+		}
+		return [...off];
+	}
+
 	isShownBeingBuilt(surfaceId: string): boolean {
 		return (
 			this.shownPreviewChangeCount(surfaceId) > 0 &&
@@ -7389,6 +7427,7 @@ export class SurfacesStore {
 	layerPreviewIssue(surfaceId: string): "failed" | "conflicted" | "changed" | undefined {
 		if (this.isPreviewSyncing(surfaceId)) return undefined;
 		if (this.layerFrameReady(surfaceId)) return this.#websiteHeadChanged(surfaceId) ? "changed" : undefined;
+		if (this.switchedOffBases(surfaceId).length) return "failed";
 		const state = this.workspace(surfaceId)?.previewState;
 		const primary = state?.primary.status === "live_baseline" && state.website ? state.website.frame : state?.primary;
 		if (primary?.status === "conflicted" || primary?.conflictReport) return "conflicted";

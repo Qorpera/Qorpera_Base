@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { CloudSurfacesError } from "@qorpera/cloud-client/surfaces";
 import type {
 	CompanyCodeRepositorySummary,
+	SurfaceChangeUnit,
 	SurfaceExplorationSet,
 	SurfacePreviewCompositionState,
 	SurfaceReconciliation,
@@ -1032,30 +1033,100 @@ describe("reviewing website proposals", () => {
 			done();
 		});
 
-		it("says which other change it builds on when it cannot be shown without it", async () => {
-			const based = session([], {
-				id: SUMMIT,
-				title: "Summit plan",
-				changes: [change(SUMMIT_CHANGE, 1, "staged", { sessionId: SUMMIT, dependsOnChangeIds: [HERO_CHANGE] })],
-				openChangeCount: 1,
-			});
-			const { store, client, settle, text, done } = await sitePanel({
-				sessions: [layer(HERO, "New hero", HERO_CHANGE), based],
-			});
-			vi.mocked(client.setPreviewSelection).mockImplementation(async (_id, selection) => {
-				const { primary, ...state } = workspace([]).previewState;
+		describe("a change that builds on another one that is switched off", () => {
+			const stacked = async (
+				paths: readonly string[],
+				more: Partial<SurfaceChangeUnit> = {},
+				base = HERO_CHANGE,
+			) => {
+				const hero = session([], {
+					id: HERO,
+					title: "New hero",
+					changes: [
+						change(HERO_CHANGE, 1, "staged", { sessionId: HERO, affectedPaths: ["src/a.ts", "src/b.ts"] }),
+					],
+					openChangeCount: 1,
+				});
+				const based = session([], {
+					id: SUMMIT,
+					title: "Summit plan",
+					changes: [
+						change(SUMMIT_CHANGE, 1, "staged", {
+							sessionId: SUMMIT,
+							affectedPaths: [...paths],
+							previewBaseChangeIds: [base],
+							...more,
+						}),
+					],
+					openChangeCount: 1,
+				});
+				const page = await sitePanel({
+					sessions: [hero, based],
+					shown: externalWebsite,
+					website: websitePreview,
+					off: true,
+				});
+				page.client.ensureSurfaceReconciliation = vi.fn();
+				vi.mocked(page.client.setPreviewSelection).mockClear();
+				follow(page.store, need(SUMMIT));
+				await page.settle();
+				page.store.closeDrawer();
+				await page.settle();
 				return {
-					...state,
-					primary: { ...primary, status: "conflicted", toggledChangeIds: [...selection.toggledChangeIds] },
+					...page,
+					asked: () =>
+						vi
+							.mocked(page.client.setPreviewSelection)
+							.mock.calls.map(([, selection]) => selection.toggledChangeIds),
 				};
+			};
+
+			it("is not asked for where it touches the same file, starts nothing, and says what to switch on", async () => {
+				const { client, store, panel, press, text, asked, done } = await stacked(["src/b.ts"]);
+				const idle = ".surface-site-publish-idle";
+				expect(text(idle)).toBe("It builds on another change. Switch on “New hero” too.");
+				expect(text(".surface-site-waits")).toBe("2 wait");
+				expect(store.layerPreviewReady(SURFACE)).toBe(false);
+				expect(asked().flat()).toEqual([]);
+				await store.retryPreview(SURFACE);
+				expect(asked().flat()).toEqual([]);
+				expect(client.ensureSurfaceReconciliation).not.toHaveBeenCalled();
+				expect(await store.publishLayers(SURFACE)).toBe(false);
+				await press(`layer:${HERO}`);
+				expect(asked().at(-1)).toEqual([HERO_CHANGE, SUMMIT_CHANGE]);
+				expect(client.ensureSurfaceReconciliation).not.toHaveBeenCalled();
+				expect(panel().querySelector<HTMLButtonElement>('[data-key="publish"]')!.disabled).toBe(false);
+				done();
 			});
-			follow(store, need(SUMMIT));
-			await settle();
-			store.closeDrawer();
-			await settle();
-			expect(text(".surface-site-publish-idle")).toContain("It builds on another change. Switch on “New hero” too.");
-			expect(text(".surface-site-publish-idle")).not.toContain("These changes clash");
-			done();
+
+			it("is shown by itself where the two share no file, and starts nothing either", async () => {
+				const { client, text, asked, done } = await stacked(["src/c.ts"]);
+				expect(asked().at(-1)).toEqual([SUMMIT_CHANGE]);
+				expect(text(".surface-site-publish-idle")).not.toContain("It builds on another change");
+				expect(client.ensureSurfaceReconciliation).not.toHaveBeenCalled();
+				done();
+			});
+
+			it("says so as well where it names the other as needed, or nobody knows its files", async () => {
+				for (const [paths, more] of [
+					[["src/c.ts"], { dependsOnChangeIds: [HERO_CHANGE] }],
+					[[], {}],
+				] as const) {
+					const { text, asked, done } = await stacked(paths, more);
+					expect(text(".surface-site-publish-idle")).toBe(
+						"It builds on another change. Switch on “New hero” too.",
+					);
+					expect(asked().flat()).toEqual([]);
+					done();
+				}
+			});
+
+			it("is asked for as before once the other one is gone", async () => {
+				const { text, asked, done } = await stacked(["src/b.ts"], {}, "discarded-long-ago");
+				expect(asked().at(-1)).toEqual([SUMMIT_CHANGE]);
+				expect(text(".surface-site-publish-idle")).not.toContain("It builds on another change");
+				done();
+			});
 		});
 
 		it("lets the others be switched on, and then says how many go", async () => {
