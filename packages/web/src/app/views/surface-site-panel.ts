@@ -25,7 +25,7 @@ import {
 } from "../../cloud/site-hosting.ts";
 import { conversationTimestampLabel } from "../../ui/conversation-timestamps.ts";
 import { h, icon } from "../../ui/dom.ts";
-import { phrase, t } from "../../ui/preferences.ts";
+import { phrase, presentationLocale, t } from "../../ui/preferences.ts";
 import { clashLine, leftOutLine } from "../surface-clashes.ts";
 import { claudeCannotStart } from "../surface-claude.ts";
 import { isExternallyHostedWebsite } from "../surface-kinds.ts";
@@ -620,6 +620,7 @@ export class SurfaceSitePanel {
 			surface,
 			state.mode,
 			state.layersOff,
+			state.layersOnly,
 			state.layerTrial,
 			state.drawer?.sessionId,
 			this.#host.previewReady(surface.id),
@@ -1110,8 +1111,10 @@ export class SurfaceSitePanel {
 		const target = surface.publishTarget ?? "qorpera_edge";
 		const word = wordOf(target);
 		const pending = store.hasPendingWebsiteChanges(surface);
+		const shown = this.#shownTogether(surface);
 		const previewReady = this.#host.previewReady(surface.id);
 		const issue = (on > 0 || pending) && !previewReady ? store.layerPreviewIssue(surface.id) : undefined;
+		const buildsOn = issue ? this.#buildsOn(surface) : "";
 		const review =
 			pending && !this.#armed
 				? h(
@@ -1156,7 +1159,7 @@ export class SurfaceSitePanel {
 					{ class: "surface-site-note", role: "status" },
 					leftOut
 						? `${leftOut} ${t("Switch off what is left out to publish the rest.")}`
-						: t("Preview unavailable. Try again."),
+						: buildsOn || t("Preview unavailable. Try again."),
 				),
 			);
 		}
@@ -1171,8 +1174,12 @@ export class SurfaceSitePanel {
 						? t("Confirm push")
 						: t("Push to {branch}", { branch: surface.defaultBranch ?? "main" })
 					: armed
-						? t("Confirm publish")
-						: t("Publish");
+						? shown.count > 1
+							? t("Confirm: publish {count} changes", { count: shown.count })
+							: t("Confirm publish")
+						: shown.count > 1
+							? t("Publish {count} changes", { count: shown.count })
+							: t("Publish");
 		const entry = this.#loaded?.entry;
 		if (
 			word === "edge" &&
@@ -1212,7 +1219,7 @@ export class SurfaceSitePanel {
 					: issue === "changed"
 						? t("The repository has changed since these edits were prepared. Check the included changes.")
 						: issue === "conflicted"
-							? t("These changes clash. Switch off a change or ask for a fix.")
+							? buildsOn || t("These changes clash. Switch off a change or ask for a fix.")
 							: !previewReady
 								? t("Check the preview before publishing.")
 								: armed
@@ -1222,6 +1229,7 @@ export class SurfaceSitePanel {
 			"div",
 			{ class: "surface-site-publish-idle" },
 			review,
+			shown.says ? h("span", { class: "surface-site-together", role: "status" }, shown.says) : null,
 			surface.autoPublish && on > 0
 				? h("span", { class: "surface-site-note" }, t("Publishing turns off auto-publish on approval."))
 				: null,
@@ -1252,6 +1260,53 @@ export class SurfaceSitePanel {
 				note,
 			),
 		);
+	}
+
+	#shownTogether(surface: SurfaceSummary): { readonly count: number; readonly says: string } {
+		const store = this.#host.store;
+		const landed = unpublishedChanges(store.state, surface.id).map(({ change }) => change.title);
+		const unnamed = Math.max(0, surface.unpublishedChangeCount - landed.length);
+		const going = store.layerSelection(surface.id);
+		const titles = [
+			...going.map(({ id, changes }) => {
+				const session = store.session(id);
+				const title = session?.title || session?.prompt || "";
+				return changes.length > 1 ? `${title} (${changes.length})` : title;
+			}),
+			...landed,
+		];
+		const count = going.reduce((sum, { changes }) => sum + changes.length, landed.length + unnamed);
+		if (count < 2 || store.state.mode === "live") return { count, says: "" };
+		const named = unnamed ? [...titles, t("{count} more", { count: unnamed })] : titles;
+		return {
+			count,
+			says: t("Shows {count} changes together: {titles}", {
+				count,
+				titles: new Intl.ListFormat(presentationLocale(), { type: "conjunction" }).format(named),
+			}),
+		};
+	}
+
+	#buildsOn(surface: SurfaceSummary): string {
+		const store = this.#host.store;
+		const sessions = store.workspace(surface.id)?.activeSessions ?? [];
+		const on = new Set(store.layerSelection(surface.id).map(({ id }) => id));
+		const bases = new Set(
+			sessions
+				.filter(({ id }) => on.has(id))
+				.flatMap(({ changes }) =>
+					changes.flatMap((change) => [...change.dependsOnChangeIds, ...(change.previewBaseChangeIds ?? [])]),
+				),
+		);
+		const missing = sessions.filter(
+			(session) =>
+				!on.has(session.id) && session.changes.some((change) => change.status === "staged" && bases.has(change.id)),
+		);
+		if (!missing.length) return "";
+		const titles = missing.map((session) => `“${session.title || session.prompt}”`);
+		return t("It builds on another change. Switch on {titles} too.", {
+			titles: new Intl.ListFormat(presentationLocale(), { type: "conjunction" }).format(titles),
+		});
 	}
 
 	#armedNote(surface: SurfaceSummary, word: PublishWord): string {

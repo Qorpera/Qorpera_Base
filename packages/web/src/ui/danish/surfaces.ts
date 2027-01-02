@@ -1492,4 +1492,9 @@ export const SURFACES: Record<string, string> = {
 	"Switched off. It runs on your API key if you turn it on":
 		"Slået fra. Den kører på din API-nøgle, hvis du slår den til",
 	"Turn on {title}? It runs on your Claude API key.": "Vil du slå {title} til? Den kører på din Claude API-nøgle.",
+	"Publish {count} changes": "Udgiv {count} ændringer",
+	"Shows {count} changes together: {titles}": "Viser {count} ændringer sammen: {titles}",
+	"{count} more": "{count} mere",
+	"Confirm: publish {count} changes": "Bekræft: udgiv {count} ændringer",
+	"It builds on another change. Switch on {titles} too.": "Den bygger på en anden ændring. Slå også {titles} til.",
 };
