@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
+import type { Agreements } from "@qorpera/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { threadExample } from "../../contracts/test/thread-example.ts";
 import { CompanyController } from "../src/app/company.ts";
 import { attachAgreements, type CompanyAgreements } from "../src/app/company-agreements.ts";
 import { attachCompanySessions, CompanySessions } from "../src/app/company-sessions.ts";
@@ -631,11 +633,43 @@ describe("the company's page", () => {
 		wide.home.update();
 		expect(order().slice(1, 5)).toEqual([
 			"company-home-head",
-			"agreements",
 			expect.stringContaining("company-still"),
 			"company-home-sessions",
+			"company-old",
 		]);
+		expect(at("agreements")).toBe(at("company-old") + 1);
 		expect(at("company-day")).toBeLessThan(at("company-ask"));
+	});
+
+	it("loses no agreement below the list on a phone: one without an agent there has a row of its own", async () => {
+		vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+		const waits = need({ kind: "agreement", title: "Look at the kitchen", sessionId: id(990), surfaceSlug: null });
+		const example = threadExample.qorpera_read_agreements.answer as unknown as Agreements;
+		const standing = [{ ...example.standing[0]!, agreementId: id(990), needsYou: true }];
+		await opened(view({ needs: [waits] }), {}, (company) =>
+			attachAgreements(company, { state: { view: { standing, past: [] } } } as unknown as CompanyAgreements),
+		);
+		expect(document.querySelector(".company-home-sessions")!.textContent).toContain("Look at the kitchen");
+	});
+
+	it("offers a new agent beside the list on a phone, to who may start one", async () => {
+		vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+		const offer = () =>
+			[...document.querySelectorAll<HTMLButtonElement>(".company-home-sessions > button")].find(
+				(item) => !item.hidden,
+			);
+		const on = (mayStart: boolean) => (company: CompanyController) =>
+			attachThreads(company, {
+				on: true,
+				state: { view: { on: true, mayStart, threads: [] } },
+			} as unknown as Threads);
+		await opened(view(), {}, on(false));
+		expect(offer()).toBeUndefined();
+		document.body.replaceChildren();
+		await opened(view(), {}, on(true));
+		offer()!.click();
+		expect([offer()!.textContent, location.hash]).toEqual(["New agent", `#/c/${profileA.profileId}/thread/new`]);
+		location.hash = "";
 	});
 
 	it("counts the letters in one place, and leads to them", async () => {

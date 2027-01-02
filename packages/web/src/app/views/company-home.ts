@@ -33,15 +33,7 @@ import { threadsOf, threadsOn } from "../threads.ts";
 import { AgreementCards, type AgreementsHost } from "./agreements.ts";
 import { OldList } from "./old-list.ts";
 import { openEverybody } from "./open-everybody.ts";
-import {
-	companyNames,
-	hasAgreementCard,
-	mailboxHref,
-	openNeeds,
-	openTarget,
-	SessionList,
-	sessionFigure,
-} from "./session-list.ts";
+import { companyNames, mailboxHref, openNeeds, openTarget, SessionList, sessionFigure } from "./session-list.ts";
 import { threadRows } from "./thread-list.ts";
 
 const SHOWN_AT_FIRST = 12;
@@ -119,6 +111,11 @@ export class CompanyHome {
 	readonly #lifetime = new AbortController();
 	readonly #title = h("h1", { class: "company-aim" });
 	readonly #line = h("p", { class: "company-aim-line" });
+	readonly #newAgent = button(
+		t("New agent"),
+		() => navigate({ name: "company", profileId: this.#company.profile.profileId, section: "thread", id: "new" }),
+		{ primary: true },
+	);
 	readonly #writeAim = button(
 		t("Write what you want to achieve"),
 		() => this.ask(`${t("This is what we want to achieve:")} `),
@@ -157,7 +154,6 @@ export class CompanyHome {
 		this.#company = company;
 		this.#host = host;
 		this.#sessions = new SessionList(company, () => this.openOld());
-		this.#sessions.beside = (need) => hasAgreementCard(company, need);
 		this.#old = new OldList(company, this.#lifetime.signal);
 		this.#agreements = new AgreementCards({
 			answer: (agreement, answer, says) => host.answerAgreement(agreement, answer, says),
@@ -203,7 +199,7 @@ export class CompanyHome {
 				this.#problem,
 				this.#chips,
 			),
-			sessions: h("div", { class: "company-home-sessions" }, this.#sessions.el),
+			sessions: h("div", { class: "company-home-sessions" }, this.#sessions.el, this.#newAgent),
 			made: h(
 				"section",
 				{ class: "company-made" },
@@ -231,10 +227,10 @@ export class CompanyHome {
 			? [
 					this.#stale,
 					head,
-					this.#agreements.el,
 					this.#still,
 					sessions,
 					this.#old.el,
+					this.#agreements.el,
 					this.#keys,
 					...day,
 					this.#knows,
@@ -338,6 +334,7 @@ export class CompanyHome {
 		this.#arrange(isPhoneLayout());
 		if (this.#phone) {
 			const threads = threadsOf(this.#company)?.state.view;
+			this.#newAgent.hidden = !(threads?.on && threads.mayStart);
 			this.#sessions.update(
 				view,
 				now,
