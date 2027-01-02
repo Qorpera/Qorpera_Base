@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, open, rename } from "node:fs/promises";
+import { chmod, mkdir, open, readdir, rename, rm } from "node:fs/promises";
 import { posix } from "node:path";
 import { isUuid } from "@qorpera/contracts";
 import { withTimeoutScope } from "./abort-scope.ts";
@@ -9,6 +9,7 @@ import { code, readRecord, syncDirectory } from "./lxd-office-journal-files.ts";
 // folder control's client writes it down here, and the session hears it with its next command, or when it hands its work in.
 const SCHEMA = "qorpera.coding-unsaved-files/v1";
 const FILE = "unsaved.json";
+const WRITING = ".write-";
 const STORE_MS = 5000;
 const STORE_BYTES = 4 * 1024 * 1024;
 const MAX_SESSIONS = 1000;
@@ -222,6 +223,8 @@ export class CodingUnsavedFiles {
 		try {
 			await withTimeoutScope(signal, STORE_MS, async (checked) => {
 				await this.#assert(checked);
+				for (const name of await readdir(this.#root))
+					if (name.startsWith(WRITING)) await rm(posix.join(this.#root, name), { force: true });
 				const { value } = await readRecord(posix.join(this.#root, FILE), STORE_BYTES);
 				const kept = value as { schema?: unknown; sessions?: unknown };
 				if (kept?.schema !== SCHEMA || !Array.isArray(kept.sessions))
@@ -369,16 +372,21 @@ export class CodingUnsavedFiles {
 			if (!code(error, "EEXIST")) throw error;
 		});
 		await chmod(this.#root, 0o700);
-		const temporary = posix.join(this.#root, `.write-${randomUUID()}`);
-		const file = await open(temporary, "wx", 0o600);
+		const temporary = posix.join(this.#root, `${WRITING}${randomUUID()}`);
 		try {
-			await file.writeFile(bytes);
-			await file.sync();
-		} finally {
-			await file.close();
+			const file = await open(temporary, "wx", 0o600);
+			try {
+				await file.writeFile(bytes);
+				await file.sync();
+			} finally {
+				await file.close();
+			}
+			checked.throwIfAborted();
+			await rename(temporary, posix.join(this.#root, FILE));
+		} catch (error) {
+			await rm(temporary, { force: true }).catch(() => undefined);
+			throw error;
 		}
-		checked.throwIfAborted();
-		await rename(temporary, posix.join(this.#root, FILE));
 		await syncDirectory(this.#root);
 	}
 

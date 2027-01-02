@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -234,6 +234,25 @@ describe("files the company folder did not take from a session", () => {
 			expect(await failures(theirs)).toBeGreaterThan(0);
 		},
 	);
+
+	it("leaves nothing of a write that failed, and sweeps what a stopped one left", async () => {
+		const first = await book();
+		note(first.files, [A]);
+		await first.files.written();
+		await writeFile(join(first.root, `.write-${randomUUID()}`), "half");
+		const second = await book({ root: first.root });
+		await second.files.load(signal());
+		expect(await readdir(first.root)).toEqual(["unsaved.json"]);
+		expect(second.files.of(WORKER)).toHaveLength(1);
+		await rm(join(first.root, "unsaved.json"));
+		await mkdir(join(first.root, "unsaved.json", "in the way"), { recursive: true });
+		note(second.files, [B]);
+		await second.files.written();
+		expect(second.reports).toEqual([
+			{ event: "coding-unsaved-files", step: "store", state: "failed", code: "UNAVAILABLE" },
+		]);
+		expect(await readdir(first.root)).toEqual(["unsaved.json"]);
+	});
 
 	it("goes on in memory when it cannot be kept or read, and says so without a path", async () => {
 		const fresh = await book();
