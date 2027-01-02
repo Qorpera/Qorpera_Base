@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1056,
-	lastMigration: "20261001544000_a_letter_goes_to_one_of_them.sql",
-	migrationsSha256: "2a4313e5bedb7995ac827403a195a66643b3a72ca8075c55a7bb2bc43efa2dcb",
-	rpcCount: 3760,
+	migrationCount: 1057,
+	lastMigration: "20261001545000_no_worker_beside_the_threads.sql",
+	migrationsSha256: "82b0ea12323d2ea17231551e75a33d13039a2b9bc5adcd7de36a23e70ffe424c",
+	rpcCount: 3761,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3646,6 +3646,7 @@ export const RPC_CATALOG = {
 	qorpera_threads_open: { overloads: [{ r: ["p_owner"], o: [] }], roles: [] },
 	qorpera_threads_pass: { overloads: [{ r: ["p_at"], o: [] }], roles: [] },
 	qorpera_threads_payer: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
+	qorpera_threads_repository: { overloads: [{ r: ["p_profile_id","p_repository"], o: [] }], roles: [] },
 	qorpera_threads_wait_for_somebody: { overloads: [{ r: ["p_profile_id"], o: [] }], roles: [] },
 	qorpera_to_prove_add: { overloads: [{ r: ["p_profile_id","p_place","p_says"], o: ["p_shown_when","p_if_false","p_rank"] }], roles: [] },
 	qorpera_to_prove_asks: { overloads: [{ r: [], o: [] }], roles: [] },
