@@ -365,6 +365,8 @@ export const THREADS: Readonly<Record<string, string>> = {
 		"En anden agent har prøvet det, undtagen {parts}. Det, den prøvede, virker.",
 	"Not tried: {part}. It needs {needs}, and the agent that tries gets no keys.":
 		"Ikke prøvet: {part}. Det kræver {needs}, og den agent, der prøver, får ingen nøgler.",
+	"Not tried: {part}. It is behind {needs}, which agents cannot open from their machines.":
+		"Ikke prøvet: {part}. Det ligger bag {needs}, som agenter ikke kan åbne fra deres maskiner.",
 	"When it is live, it gets no keys any more.": "Når det er live, får det ingen nøgler mere.",
 	"Live it gets the same keys as before: {keys}": "Live får det de samme nøgler som før: {keys}",
 	"When it is live, it gets these keys:": "Når det er live, får det disse nøgler:",

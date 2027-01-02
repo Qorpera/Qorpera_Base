@@ -28,12 +28,27 @@ const listed = (live: readonly LiveAddress[]): string =>
 		)
 		.join("\n");
 
-export function liveLinksForStranger(live: readonly LiveAddress[], mayStayUntried: boolean): string {
+const UNSEEN_BEHIND = {
+	failed: "and then it is `failed`",
+	skipped:
+		"so never call it `passed`. If that alone kept you from seeing the sentence come true, and everything you could try works, then `status` is `skipped`, and a person decides. Anything you could try that does not work makes it `failed`",
+	untried:
+		"so never call it `passed`. If that alone kept a part from you, and everything else you could try works, then `status` is `skipped`, and a person decides. `untried` in `checksSummary` names each such part: `part` in a few words and in the language of the sentence above, and `needs`, the address as it stands below. Anything you could try that does not work makes it `failed`",
+} as const;
+export type BehindLive = keyof typeof UNSEEN_BEHIND;
+
+export const behindLive = (shut: readonly string[] | undefined, mayStayUntried: boolean): BehindLive =>
+	shut?.length ? "untried" : mayStayUntried ? "skipped" : "failed";
+
+export function parseShutAddresses(raw: unknown): readonly string[] {
+	return parseLiveAddresses(Array.isArray(raw) ? raw.map((address) => ({ address })) : raw).map(
+		({ address }) => address,
+	);
+}
+
+export function liveLinksForStranger(live: readonly LiveAddress[], behind: BehindLive): string {
 	if (live.length === 0) return "";
-	const unseen = mayStayUntried
-		? "so never call it `passed`. If that alone kept you from seeing the sentence come true, and everything you could try works, then `status` is `skipped`, and a person decides. Anything you could try that does not work makes it `failed`"
-		: "and then it is `failed`";
-	return `- A link to what the company already has live, at one of the addresses below. ${SHUT_FROM_HERE} That says nothing about the work, so do not try again. Read where the link leads, letter by letter: if it is one of these addresses or a page below one, it leads where it should. What is behind it you cannot see, and then you begin your summary with "Not opened from here:" and the address. But whatever "You would see it like this" describes behind such a link you have not seen, ${unseen}.
+	return `- A link to what the company already has live, at one of the addresses below. ${SHUT_FROM_HERE} That says nothing about the work, so do not try again. Read where the link leads, letter by letter: if it is one of these addresses or a page below one, it leads where it should. What is behind it you cannot see, and then you begin your summary with "Not opened from here:" and the address. But whatever "You would see it like this" describes behind such a link you have not seen, ${UNSEEN_BEHIND[behind]}.
 ${listed(live)}
   Any other address that does not open is a fault like any other, also one that looks like these.
 `;
@@ -74,14 +89,21 @@ export function doubtAboutLiveLink(
 	report: { readonly status: string; readonly summary?: string | null } | null | undefined,
 	looksAt: boolean,
 	live: readonly LiveAddress[],
-	mayStayUntried = false,
+	behind: BehindLive = "failed",
 ): string | undefined {
 	if (report?.status !== (looksAt ? "passed" : "failed")) return undefined;
 	const named = live.find(({ address }) => standsIn(report.summary ?? "", new URL(address).host));
 	if (!named) return undefined;
 	const shut = `You name ${named.address}. Your machine cannot open it, because the platform keeps agents' machines off its own servers, so a refused connection there says nothing.`;
 	const begin = `Begin your summary with "Not opened from here: ${named.address}" in any case`;
+	const unseen = {
+		failed: "If it describes what is behind the link, or something else stopped you, report `failed` once more.",
+		skipped:
+			"If it describes what is behind the link, and everything you could try works, report `skipped`. If something else stopped you, report `failed` once more.",
+		untried:
+			"If it describes what is behind the link, and everything else you could try works, report `skipped`, and name that part in `untried` with this address as `needs`. If something else stopped you, report `failed` once more.",
+	}[behind];
 	return looksAt
 		? `${shut} If that is all you saw, you have not seen the same: report \`failed\`. If you saw it in another way, report \`passed\` once more. ${begin}, and then say what you saw.`
-		: `${shut} If "You would see it like this" asks only where the link leads, and you saw the rest, report \`passed\`. ${mayStayUntried ? "If it describes what is behind the link, and everything you could try works, report `skipped`. If something else stopped you, report `failed` once more." : "If it describes what is behind the link, or something else stopped you, report `failed` once more."} ${begin}, and then name the one thing that stopped you.`;
+		: `${shut} If "You would see it like this" asks only where the link leads, and you saw the rest, report \`passed\`. ${unseen} ${begin}, and then name the one thing that stopped you.`;
 }

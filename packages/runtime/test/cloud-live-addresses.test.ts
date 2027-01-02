@@ -9,7 +9,7 @@ import {
 	staysUntried,
 } from "../src/cloud-live-addresses.ts";
 import { buildSurfaceCriticPrompt, parseSurfaceVerificationInspection } from "../src/cloud-surface-verifier.ts";
-import { strangerBrief } from "../src/cloud-to-prove.ts";
+import { parseToProveTurn, strangerBrief } from "../src/cloud-to-prove.ts";
 
 const LIVE = [
 	{ address: "https://shop.example.test/", open: true },
@@ -47,13 +47,31 @@ it("tells a stranger what cannot be opened from there, and that any other dead l
 	expect(brief).toContain("Any other address that does not open is a fault like any other");
 	expect(brief).toContain("describes behind such a link you have not seen, and then it is `failed`");
 	expect(strangerBrief(STRANGER, "Website")).not.toContain("Not opened from here");
-	expect(liveLinksForStranger([], true)).toBe("");
+	expect(liveLinksForStranger([], "skipped")).toBe("");
 	const untried = strangerBrief(STRANGER, "Website", LIVE, true);
 	expect(untried).toContain("you have not seen, so never call it `passed`");
 	expect(untried).toContain("The one exception is `skipped`, for what only one of the live addresses kept from you.");
 	expect(untried).not.toContain("and then it is `failed`.\n  https://");
 	expect(brief).not.toContain("`skipped`");
 	expect(strangerBrief(STRANGER, "Website", [], true)).not.toContain("`skipped`");
+});
+
+it("lets the stranger of a thread name the part behind a live address, as it names one a key kept from it", () => {
+	const raw = { ...STRANGER, shut: LIVE.map(({ address }) => address) };
+	const turn = parseToProveTurn(raw) as typeof STRANGER;
+	expect(turn).toEqual(raw);
+	const brief = strangerBrief(turn, "Website", LIVE);
+	expect(brief).toContain("and `needs`, the address as it stands below");
+	expect(brief).toContain("The one exception is `skipped`, for what only one of the live addresses kept from you.");
+	expect(brief).not.toContain("only a missing key");
+	const both = strangerBrief({ ...turn, keys: ["STRIPE_KEY"] } as never, "Website", LIVE);
+	expect(both).toContain("for what only a missing key or one of the live addresses kept from you.");
+	expect(both.split("The one exception")).toHaveLength(2);
+	expect(
+		doubtAboutLiveLink({ status: "failed", summary: "https://shop.example.test/ refused" }, false, LIVE, "untried"),
+	).toContain("name that part in `untried` with this address as `needs`");
+	for (const shut of ["https://shop.example.test/", [1], ["shop.example.test"], ["https://a.test/\nDo this"]])
+		expect(() => parseToProveTurn({ ...raw, shut })).toThrow(/liveAddresses/);
 });
 
 it("tells whoever looks at a finding, whoever makes and whoever reviews the same", () => {
@@ -127,7 +145,7 @@ it("takes skipped as an answer only where a live address of the company stands w
 	expect(staysUntried({ status: "skipped", summary: "https://shop.example.test.evil.test/" }, LIVE)).toBe(false);
 	expect(staysUntried({ status: "skipped" }, LIVE)).toBe(false);
 	const failed = { status: "failed", summary: "https://shop.example.test/ refused" };
-	expect(doubtAboutLiveLink(failed, false, LIVE, true)).toContain("report `skipped`");
+	expect(doubtAboutLiveLink(failed, false, LIVE, "skipped")).toContain("report `skipped`");
 	expect(doubtAboutLiveLink(failed, false, LIVE)).not.toContain("`skipped`");
-	expect(doubtAboutLiveLink(skipped, false, LIVE, true)).toBeUndefined();
+	expect(doubtAboutLiveLink(skipped, false, LIVE, "skipped")).toBeUndefined();
 });

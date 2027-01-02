@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1064,
-	lastMigration: "20261001560000_what_a_stranger_could_not_open.sql",
-	migrationsSha256: "d58f16f4c0f503c92e96cca3a5e66621a00923d5d2d628cde8d8b1dbb822dd8a",
-	rpcCount: 3812,
+	migrationCount: 1065,
+	lastMigration: "20261001564000_a_live_address_keeps_a_part_untried.sql",
+	migrationsSha256: "024f8927261a4c5af2cd9c99d37327d67e6bad55f52d208f6f3eb9c8d9f7b64d",
+	rpcCount: 3813,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3275,6 +3275,7 @@ export const RPC_CATALOG = {
 	qorpera_stranger_could_not_try: { overloads: [{ r: ["p_stranger","p_checks"], o: [] }], roles: [] },
 	qorpera_stranger_ended: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_stranger_keys: { overloads: [{ r: ["p_stranger"], o: [] }], roles: [] },
+	qorpera_stranger_shut: { overloads: [{ r: ["p_stranger"], o: [] }], roles: [] },
 	qorpera_stranger_shut_out: { overloads: [{ r: ["p_stranger"], o: [] }], roles: [] },
 	qorpera_stranger_unneeded: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_structured_folder_names: { overloads: [{ r: ["p_key"], o: [] }], roles: [] },
