@@ -609,6 +609,43 @@ describe("CodeSiteUploads with nativeEdge for static and full-stack webapps", ()
 				expect(new AppHostDeployFailed(422, body)).toMatchObject({ isTheApps: false, reason: "" });
 			},
 		);
+
+		const deploys = (thrown: Error, signal?: AbortSignal) =>
+			triggerBlueGreenAppDeploy({
+				appHostInternalUrl: "http://app-host.invalid",
+				controlToken: "control-token",
+				deploymentId: "7a000000-0000-4000-8000-000000000001",
+				siteId: "7a000000-0000-4000-8000-000000000002",
+				ociImageRef: "image",
+				healthPath: "/",
+				idleTimeoutSec: 60,
+				memoryMb: 256,
+				vcpuLimit: 1,
+				env: {},
+				fetchImpl: async () => {
+					throw thrown;
+				},
+				...(signal ? { signal } : {}),
+			}).catch((error: unknown) => error);
+
+		it.each([
+			[new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } }), "fetch failed: ECONNREFUSED"],
+			[
+				new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+				"The operation was aborted due to timeout",
+			],
+		])("is ours when the host gives no answer, and nobody knows whether the app runs: %s", async (thrown, reason) => {
+			const error = await deploys(thrown);
+			expect(error).toMatchObject({ isTheApps: false, status: 0, reason });
+			expect((error as Error).message).toMatch(/^APP_HOST_NOT_AVAILABLE\n/);
+			expect((error as Error).message).not.toContain(reason);
+			expect(isDefiniteAppHostDeployRefusal(error)).toBe(false);
+		});
+
+		it("is nobody's when the job itself was ended", async () => {
+			const ended = new Error("The lease is gone");
+			expect(await deploys(ended, AbortSignal.abort(ended))).toBe(ended);
+		});
 	});
 
 	it("allows blue-green app deploys longer than the 30s control timeout", async () => {
