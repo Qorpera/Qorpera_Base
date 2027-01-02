@@ -486,6 +486,23 @@ describe("the words of a thread", () => {
 		expect(parseThreads({ ...LIST, secretsNotReleased }).secretsNotReleased).toEqual(secretsNotReleased);
 	});
 
+	it("keeps a line whose letter it cannot read, without the letter", () => {
+		const entry = PAGE.entries.find((one) => one.letter)!;
+		const { letter, ...line } = entry;
+		for (const odd of [
+			{ ...letter, kind: "sang" },
+			{ ...letter, letterId: "21" },
+			{ ...letter, to: null },
+			{ ...letter, subject: 7 },
+			"a letter",
+			[],
+		])
+			expect(parseThreadPage({ ...PAGE, entries: [{ ...line, letter: odd }] }).entries).toEqual([
+				{ ...line, letter: null },
+			]);
+		expect(parseThreadPage({ ...PAGE, entries: [{ ...line, letter: null }] }).entries).toEqual([line]);
+	});
+
 	it("has an address of its own", () => {
 		const route = { name: "company", profileId: profileA.profileId, section: "thread", id: THREAD } as const;
 		expect(parseRoute(routeHash(route))).toEqual(route);
