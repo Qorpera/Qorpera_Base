@@ -18,11 +18,13 @@ struct Key128(u64, u64);
 struct Bucket {
     tokens: f64,
     last_refill: Instant,
+    entered: u64,
 }
 
 struct Shard {
     buckets: HashMap<Key128, Bucket>,
-    fifo: VecDeque<Key128>,
+    fifo: VecDeque<(Key128, u64)>,
+    entered: u64,
     last_sweep: Option<Instant>,
 }
 
@@ -31,8 +33,14 @@ impl Shard {
         Self {
             buckets: HashMap::new(),
             fifo: VecDeque::new(),
+            entered: 0,
             last_sweep: None,
         }
+    }
+
+    // WHY: a key swept as stale and seen again is in `fifo` twice; its old place must not evict the new bucket.
+    fn is_current(buckets: &HashMap<Key128, Bucket>, key: &Key128, entered: u64) -> bool {
+        buckets.get(key).is_some_and(|bucket| bucket.entered == entered)
     }
 }
 
@@ -123,22 +131,26 @@ impl RateLimiter {
                 shard.last_sweep = Some(now);
             }
             while shard.buckets.len() >= self.per_shard_cap {
-                if let Some(candidate) = shard.fifo.pop_front() {
-                    shard.buckets.remove(&candidate);
-                } else {
+                let Some((candidate, entered)) = shard.fifo.pop_front() else {
                     break;
+                };
+                if Shard::is_current(&shard.buckets, &candidate, entered) {
+                    shard.buckets.remove(&candidate);
                 }
             }
             if shard.fifo.len() > self.per_shard_cap * 2 {
                 let Shard { buckets, fifo, .. } = &mut *shard;
-                fifo.retain(|k| buckets.contains_key(k));
+                fifo.retain(|(key, entered)| Shard::is_current(buckets, key, *entered));
             }
         }
 
-        shard.fifo.push_back(key);
+        shard.entered += 1;
+        let entered = shard.entered;
+        shard.fifo.push_back((key, entered));
         let entry = shard.buckets.entry(key).or_insert(Bucket {
             tokens: self.burst,
             last_refill: now,
+            entered,
         });
         self.consume(entry, now)
     }
@@ -197,6 +209,20 @@ mod tests {
             limiter.check_at(&format!("198.51.100.{i}"), t0);
         }
         assert!(limiter.total_entries() <= 128);
+    }
+
+    #[test]
+    fn a_returning_client_is_not_evicted_by_its_old_place() {
+        let limiter = RateLimiter::new(1.0, 1.0, SHARD_COUNT * 2);
+        let key = |n: u64| Key128(0, n);
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(120);
+        assert!(limiter.check_in_shard(0, key(1), t0).allowed);
+        assert!(limiter.check_in_shard(0, key(2), t0).allowed);
+        assert!(limiter.check_in_shard(0, key(3), later).allowed);
+        assert!(limiter.check_in_shard(0, key(1), later).allowed);
+        assert!(limiter.check_in_shard(0, key(4), later).allowed);
+        assert!(!limiter.check_in_shard(0, key(1), later).allowed);
     }
 
     #[test]
