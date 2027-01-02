@@ -106,7 +106,8 @@ live cuts.
    with those pull requests merged in, which is never pushed:
    `node scripts/try-migration-order.mjs --first <numbers that go live now> --then <lower numbers still open>`.
    It names the migration that stops and what caused it, or lists what comes
-   out different from the order of the numbers. Not compared: rows, comments,
+   out different from the order of the numbers. After each list it also names
+   every function that calls something dropped. Not compared: rows, comments,
    default privileges, extensions and whatever stands outside the database.
 6. Merge, then cut live from the merged master commit.
 
@@ -234,7 +235,7 @@ plus the overlapping `home-path` subset or unconditional `C4c` nested-VM proof:
   ```
   When only release-derived files differ from `origin/master`, `release-check`
   runs `lint`, `typecheck`, `checks` and `scripts` with
-  `QORPERA_ENFORCE_RUNTIME_BUNDLE=1`, `hosted-db --only 001_,838_,<new-sql-tests>`
+  `QORPERA_ENFORCE_RUNTIME_BUNDLE=1`, `hosted-db --only 001_,838_,1562_,<new-sql-tests>`
   (replaying all migrations including the new activation), and the two provers
   not covered by `changed` (with `QORPERA_CODEX_FENCE_BINARY` wired to the test
   machine's pinned binary). If any non-derived file differs from

@@ -1211,7 +1211,7 @@ test("planReleaseCheck runs the fast enforced release subset when only derived f
 	);
 	assert.match(fast.steps.find((step) => step.name === "scripts").commands[0], /^QORPERA_ENFORCE_RUNTIME_BUNDLE=1 /);
 	assert.deepEqual(fast.steps.find((step) => step.name === "hosted-db-release").commands, [
-		"node scripts/test-hosted-db.mjs --only 001_,838_,1311_",
+		"node scripts/test-hosted-db.mjs --only 001_,838_,1562_,1311_",
 	]);
 	assert.deepEqual(fast.steps.find((step) => step.name === "release-provers").commands, [
 		'QORPERA_CODEX_FENCE_BINARY="${QORPERA_CODEX_FENCE_BINARY:-/opt/qorpera-codex-fence/codex}" node scripts/prove-home-channel.mjs',
@@ -1223,7 +1223,7 @@ test("planReleaseCheck runs the fast enforced release subset when only derived f
 		["supabase/migrations/20260930822000_thread_run_wakes.sql"],
 	);
 	assert.deepEqual(withActivationScript.steps.find((step) => step.name === "hosted-db-release").commands, [
-		"node scripts/test-hosted-db.mjs --only 001_,838_",
+		"node scripts/test-hosted-db.mjs --only 001_,838_,1562_",
 		"node scripts/test-runtime-bundle-activation.mjs",
 	]);
 

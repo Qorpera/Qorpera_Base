@@ -408,7 +408,7 @@ export function planReleaseCheck(changedFromMaster, releaseDiffFiles = null, opt
 	const byName = (name) => STEPS.find((step) => step.name === name);
 	const enforcedChecks = enforceRuntimeBundleOnStep({ ...planned(byName("checks")), files: unique });
 	const enforcedScripts = enforceRuntimeBundleOnStep({ ...planned(byName("scripts")), files: unique });
-	const dbTestPrefixes = [...new Set(["001", "838", ...(classification?.sqlTests ?? [])])].map((num) => `${num}_`);
+	const dbTestPrefixes = [...new Set(["001", "838", "1562", ...(classification?.sqlTests ?? [])])].map((num) => `${num}_`);
 	const dbCommands = [`node scripts/test-hosted-db.mjs --only ${dbTestPrefixes.join(",")}`];
 	if (unique.includes("scripts/test-runtime-bundle-activation.mjs")) {
 		dbCommands.push("node scripts/test-runtime-bundle-activation.mjs");
