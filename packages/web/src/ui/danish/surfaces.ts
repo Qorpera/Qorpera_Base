@@ -1504,4 +1504,12 @@ export const SURFACES: Record<string, string> = {
 	"{count} wait": "{count} venter",
 	"{titles} must pass checks first, and holds back what is switched on beside it.":
 		"{titles} skal først igennem sine tjek og holder det tilbage, der er slået til ved siden af.",
+	"It does not hold: another agent saw the same": "Det holder ikke: en anden agent så det samme",
+	"Its agent writes that it does not hold": "Agenten skriver selv, at det ikke holder",
+	"It set out to show: “{words}”": "Den ville vise: »{words}«",
+	"What does not hold: {words}": "Det, der ikke holder: {words}",
+	"What its agent saw: {words}": "Det så agenten: {words}",
+	"Another agent looked and did not see the same: {words}": "En anden agent så efter og så ikke det samme: {words}",
+	"What another agent saw: {words}": "Det så en anden agent: {words}",
+	"Another agent looked and did not see the same.": "En anden agent så efter og så ikke det samme.",
 };

@@ -1258,6 +1258,45 @@ describe("reviewing website proposals", () => {
 			done();
 		});
 
+		it("warns before the press of work its own agent does not stand by, in words that say what is known", async () => {
+			const gaveUp = {
+				at: "2027-01-01T10:00:00.000Z",
+				says: "People know their wheel size.",
+				part: "They know it.",
+				saw: "Two of 41 wrote it.",
+				same: null,
+				strangerSaw: null,
+			};
+			const doubted = (more: Partial<typeof gaveUp> | { same: boolean; strangerSaw: string } = {}) => ({
+				...layer(SUMMIT, "Summit plan", SUMMIT_CHANGE),
+				gaveUp: { ...gaveUp, ...more },
+			});
+			const rows = (panel: () => HTMLElement) => panel().querySelector(`[data-key="open:${SUMMIT}"]`)!.textContent;
+			const first = await sitePanel({ sessions: [layer(HERO, "New hero", HERO_CHANGE), doubted()], off: true });
+			expect(rows(first.panel)).toContain("Its agent writes that it does not hold");
+			expect(first.panel().querySelector(".surface-site-doubt")).toBeNull();
+			await first.press(`layer:${SUMMIT}`);
+			expect(first.text(".surface-site-doubt")).toBe("“Summit plan”: Its agent writes that it does not hold");
+			await first.press(`open:${SUMMIT}`);
+			expect(first.text(".surface-site-gave-up")).toBe(
+				"It set out to show: “People know their wheel size.”What does not hold: They know it.What its agent saw: Two of 41 wrote it.",
+			);
+			first.done();
+			const sure = await sitePanel({ sessions: [doubted({ same: true, strangerSaw: "One of 30." })], off: true });
+			expect(rows(sure.panel)).toContain("It does not hold: another agent saw the same");
+			sure.done();
+			const other = await sitePanel({
+				sessions: [doubted({ same: false, strangerSaw: "All knew it." })],
+				off: true,
+			});
+			expect(rows(other.panel)).toContain("Its agent writes that it does not hold");
+			await other.press(`open:${SUMMIT}`);
+			expect(other.text(".surface-site-gave-up")).toContain(
+				"Another agent looked and did not see the same: All knew it.",
+			);
+			other.done();
+		});
+
 		it("switches on the version somebody chooses", async () => {
 			const { sessions, exploration } = directions("home", "Homepage");
 			const { store, client, press, done } = await sitePanel({ sessions, explorations: [exploration], off: true });

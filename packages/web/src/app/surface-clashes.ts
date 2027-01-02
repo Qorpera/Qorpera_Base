@@ -26,3 +26,10 @@ export function leftOutLine(leftOut: readonly SurfaceWorkLeftOut[] | undefined):
 		count: leftOut.length - 1,
 	});
 }
+
+export function gaveUpLine({ gaveUp }: Pick<SurfaceSession, "gaveUp">): string | undefined {
+	if (!gaveUp) return undefined;
+	return gaveUp.same === true
+		? t("It does not hold: another agent saw the same")
+		: t("Its agent writes that it does not hold");
+}

@@ -5,6 +5,7 @@ import {
 	normalizeSurfaceRepositorySubpath,
 	type SurfaceExternalHostProvider,
 	type SurfacePublishTarget,
+	type SurfaceSession,
 	type SurfaceSummary,
 } from "@qorpera/contracts";
 import {
@@ -26,7 +27,7 @@ import {
 import { conversationTimestampLabel } from "../../ui/conversation-timestamps.ts";
 import { h, icon } from "../../ui/dom.ts";
 import { phrase, presentationLocale, t } from "../../ui/preferences.ts";
-import { clashLine, leftOutLine } from "../surface-clashes.ts";
+import { clashLine, gaveUpLine, leftOutLine } from "../surface-clashes.ts";
 import { claudeCannotStart } from "../surface-claude.ts";
 import { isExternallyHostedWebsite } from "../surface-kinds.ts";
 import { waitLine, waitsToRun } from "../surface-usage.ts";
@@ -902,7 +903,8 @@ export class SurfaceSitePanel {
 		if (this.#conversationId) {
 			const index = layers.findIndex((layer) => layer.session.id === this.#conversationId);
 			if (index < 0) return h("div");
-			this.#current.replaceChildren(rows[index]!);
+			const gaveUp = this.#gaveUpView(layers[index]!.session);
+			this.#current.replaceChildren(rows[index]!, ...(gaveUp ? [gaveUp] : []));
 			this.#following.replaceChildren(...rows.slice(index + 1), ...proposalRows);
 			return h("div", { class: "surface-site-layer-list" }, ...rows.slice(0, index));
 		}
@@ -918,6 +920,36 @@ export class SurfaceSitePanel {
 					? null
 					: h("p", { class: "surface-site-empty" }, t("Ask for a change to preview it here.")),
 		);
+	}
+
+	#gaveUpView({ gaveUp }: SurfaceSession): HTMLElement | null {
+		if (!gaveUp) return null;
+		const { says, part, saw, same, strangerSaw } = gaveUp;
+		return h(
+			"div",
+			{ class: "surface-site-gave-up" },
+			h("p", null, t("It set out to show: “{words}”", { words: says })),
+			h("p", null, t("What does not hold: {words}", { words: part })),
+			h("p", null, t("What its agent saw: {words}", { words: saw })),
+			strangerSaw
+				? h(
+						"p",
+						null,
+						same === false
+							? t("Another agent looked and did not see the same: {words}", { words: strangerSaw })
+							: t("What another agent saw: {words}", { words: strangerSaw }),
+					)
+				: same === false
+					? h("p", null, t("Another agent looked and did not see the same."))
+					: null,
+		);
+	}
+
+	#doubts(surface: SurfaceSummary): readonly string[] {
+		return this.#host.store.layers(surface.id).flatMap(({ on, session }) => {
+			const line = on ? gaveUpLine(session) : undefined;
+			return line ? [`“${session.title || session.prompt}”: ${line}`] : [];
+		});
 	}
 
 	#waitsLine(surface: SurfaceSummary): HTMLElement | null {
@@ -944,6 +976,7 @@ export class SurfaceSitePanel {
 		const session = layer.session;
 		const mark = sessionMark(session);
 		const working = mark.mark === "is-running";
+		const doubt = gaveUpLine(session);
 		const meta = hasConflictedChange(session)
 			? t("Needs a fix")
 			: working
@@ -952,7 +985,8 @@ export class SurfaceSitePanel {
 						mark.mark === "is-asking" ||
 						(isRunningSession(session) && waitsToRun(session))
 					? mark.label
-					: (clashLine(session) ?? conversationTimestampLabel(new Date(layerTime(layer))));
+					: [doubt, clashLine(session)].filter(Boolean).join(" · ") ||
+						conversationTimestampLabel(new Date(layerTime(layer)));
 		const title = session.title || session.prompt;
 		const reading = this.#conversationId === session.id;
 		const row = h(
@@ -973,7 +1007,12 @@ export class SurfaceSitePanel {
 					{ class: `surface-site-layer-n${layer.on ? " is-on" : ""}`, "aria-hidden": "true" },
 					n > 0 ? String(n) : "",
 				),
-				h("span", { class: "surface-site-layer-copy" }, h("b", null, title), h("span", { class: mark.mark }, meta)),
+				h(
+					"span",
+					{ class: "surface-site-layer-copy" },
+					h("b", null, title),
+					h("span", { class: doubt && meta.startsWith(doubt) ? "is-doubted" : mark.mark }, meta),
+				),
 				icon("chevron-down"),
 			),
 		);
@@ -1249,6 +1288,7 @@ export class SurfaceSitePanel {
 			{ class: "surface-site-publish-idle" },
 			review,
 			shown.says ? h("span", { class: "surface-site-together", role: "status" }, shown.says) : null,
+			...this.#doubts(surface).map((line) => h("span", { class: "surface-site-doubt", role: "status" }, line)),
 			surface.autoPublish && on > 0
 				? h("span", { class: "surface-site-note" }, t("Publishing turns off auto-publish on approval."))
 				: null,

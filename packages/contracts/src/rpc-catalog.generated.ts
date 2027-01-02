@@ -9,10 +9,10 @@ export interface RpcCatalogEntry {
 }
 
 export const RPC_CATALOG_META = {
-	migrationCount: 1041,
-	lastMigration: "20261001523500_company_as_sessions.sql",
-	migrationsSha256: "f4d0f91ce196cbeaaf3b8a09b54e2e9b8fd674a40164f56657788ccdd9c94e66",
-	rpcCount: 3538,
+	migrationCount: 1042,
+	lastMigration: "20261001546000_work_its_agent_gave_up_on.sql",
+	migrationsSha256: "717eb7a12d2d38a22dd7147f1d17d8d810d2ac437f045026075b2c33aeb7f554",
+	rpcCount: 3539,
 } as const;
 
 // biome-ignore format: generated RPC catalog
@@ -3356,6 +3356,7 @@ export const RPC_CATALOG = {
 	qorpera_surface_session_claude_payer_guard: { overloads: [{ r: [], o: [] }], roles: [] },
 	qorpera_surface_session_continue: { overloads: [{ r: ["p_session_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_surface_session_decide_yes: { overloads: [{ r: [], o: [] }], roles: [] },
+	qorpera_surface_session_gave_up: { overloads: [{ r: ["p_session"], o: [] }], roles: [] },
 	qorpera_surface_session_images: { overloads: [{ r: ["p_session_id"], o: [] }], roles: ["authenticated"] },
 	qorpera_surface_session_json: { overloads: [{ r: ["p_session"], o: [] }], roles: [] },
 	qorpera_surface_session_model_now: { overloads: [{ r: [], o: [] }], roles: [] },
