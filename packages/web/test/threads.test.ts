@@ -1539,6 +1539,57 @@ describe("what needs a person", () => {
 			expect(surfaces.answerShownWork).toHaveBeenCalledOnce();
 		});
 
+		describe("and by version where the database asks for it", () => {
+			const given = (sign: object, more: object) => ({
+				state: "live",
+				prepare: (fake: Fake) =>
+					reads(fake, (space) => ({
+						activeSessions: space.activeSessions.map((one) => ({
+							...one,
+							...sign,
+							changes: one.changes.map((change) => ({ ...change, ...more })),
+						})),
+					})),
+			});
+
+			it.each([
+				["a document", { shownBy: "version" }, { headSha: null, version: "d1" }, "d1"],
+				["an action", { shownBy: "version" }, { kind: "ops_action", headSha: "c1", version: "a1" }, "a1"],
+				["work with commits", { shownBy: "version" }, { headSha: "c1", version: "c1" }, "c1"],
+				["an older database", {}, { headSha: "c1", version: "d1" }, "c1"],
+				["a sign this page does not know", { shownBy: "something" }, { headSha: null, version: "d1" }, null],
+				["a change without a version", { shownBy: "version" }, { headSha: "c1" }, "c1"],
+			])("%s", async (_what, sign, more, named) => {
+				const { surfaces } = await opened(page({ handIns: [SITE] }), given(sign, more));
+				await press("Yes, put it live");
+				expect(surfaces.answerShownWork.mock.calls.map(([, shown]) => shown)).toEqual([
+					{ [SITE.changeId!]: named },
+				]);
+			});
+
+			it("takes no yes to a document that was written anew under the same commit", async () => {
+				const now = { headSha: "c1", version: "d1" };
+				const { surfaces } = await opened(page({ handIns: [SITE] }), given({ shownBy: "version" }, now));
+				now.version = "d2";
+				const real = surfaces.getSurfaceWorkspace.getMockImplementation()!;
+				surfaces.getSurfaceWorkspace.mockImplementation(async (surfaceId: string) => {
+					const space = await real(surfaceId);
+					return {
+						...space,
+						activeSessions: space.activeSessions.map((one) => ({
+							...one,
+							changes: one.changes.map((change) => ({ ...change, ...now })),
+						})),
+					} as SurfaceWorkspace;
+				});
+				await press("Yes, put it live");
+				expect(surfaces.answerShownWork).not.toHaveBeenCalled();
+				expect(text(".thread-yes-problem")).toBe(
+					"It has changed since you looked. Look at it again before you answer.",
+				);
+			});
+		});
+
 		it("and looks at the page's own copy where the company hosts it elsewhere, and takes a no all the same", async () => {
 			const website = { commitSha: "1".repeat(40) };
 			const { surfaces } = await opened(page({ handIns: [SITE] }), {

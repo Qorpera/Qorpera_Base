@@ -7,7 +7,7 @@ import { t } from "../ui/preferences.ts";
 import { answerRefused, changedWords } from "./answer-refused.ts";
 import { Store } from "./state.ts";
 import { SteadyRead } from "./steady-read.ts";
-import { isOpenChange } from "./surfaces-store.ts";
+import { answeredTo, isOpenChange, stampOf } from "./surfaces-store.ts";
 import { takeBackRefused } from "./take-back.ts";
 import { type Looked, mainOf } from "./thread-preview.ts";
 
@@ -381,21 +381,21 @@ export class ThreadRoom {
 		if (!sessionId || !changeId) return t("This can not be answered yet.");
 		try {
 			const workspace = await this.#surfaces.getSurfaceWorkspace(handIn.thing.surfaceId, this.#signal);
-			const open =
-				workspace.activeSessions.find((session) => session.id === sessionId)?.changes.filter(isOpenChange) ?? [];
+			const session = workspace.activeSessions.find((item) => item.id === sessionId);
+			const open = session?.changes.filter(isOpenChange) ?? [];
 			const [change] = open;
 			const changed = await this.#asShown(handIn);
 			if (changed) return changed;
 			if (
 				open.length !== 1 ||
 				change?.id !== changeId ||
-				(looked?.head !== undefined && change.headSha !== looked.head) ||
+				(looked?.head !== undefined && stampOf(change) !== looked.head) ||
 				(yes && looked?.main && mainOf(workspace) !== looked.main)
 			) {
 				await this.refresh();
 				return changedWords();
 			}
-			const shown = { [changeId]: change.headSha };
+			const shown = answeredTo(session, [change]);
 			if (!yes && no?.mayReturn.length) await this.#client.refuse(handIn.handInId, shown, no.mayReturn, no.why);
 			else await this.#surfaces.answerShownWork(sessionId, shown, yes, no?.why);
 			await this.refresh();

@@ -1,5 +1,6 @@
 import type { SurfacePreviewFrameState, SurfaceWorkspace, ThreadHandIn } from "@qorpera/contracts";
 import { buildsOnWords, waitingBases } from "./builds-on.ts";
+import { stampOf } from "./surfaces-store.ts";
 import type { ThreadSurfaces } from "./threads.ts";
 import { SurfaceDoorStage } from "./views/surface-door.ts";
 
@@ -238,9 +239,10 @@ export class ThreadPreview {
 	#read({ surface, activeSessions, recentHistory }: SurfaceWorkspace): void {
 		const { sessionId, changeId } = this.#handIn;
 		this.#main = surface.liveHeadSha;
-		this.#head = activeSessions
+		const shown = activeSessions
 			.find((session) => session.id === sessionId)
-			?.changes.find((change) => change.id === changeId)?.headSha;
+			?.changes.find((change) => change.id === changeId);
+		this.#head = shown && stampOf(shown);
 		this.along = [
 			...new Map(
 				[...activeSessions, ...recentHistory].flatMap((session) =>
