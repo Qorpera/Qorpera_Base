@@ -602,6 +602,16 @@ export interface ThreadLetterSign {
 	readonly to: readonly string[];
 	readonly subject: string | null;
 	readonly word: string | null;
+	readonly others?: readonly ThreadLetterOfAnother[];
+}
+
+export interface ThreadLetterOfAnother {
+	readonly by: string;
+	readonly byUserId: string | null;
+	readonly to: string;
+	readonly at: string;
+	readonly subject: string;
+	readonly state: "on_its_way" | "sent" | "maybe_sent";
 }
 
 export interface ThreadEntry {
