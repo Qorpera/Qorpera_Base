@@ -526,6 +526,59 @@ describe("agent event tools", () => {
 		}
 	});
 
+	it("passes on what its writer knows of another letter, the same each time, and refuses more than it holds", async () => {
+		const f = await fixture((_method, _args, runId) => ({
+			schema: "qorpera.agent-mail/v1",
+			runId,
+			mailId: "73300000-0000-4000-8000-0000000000a1",
+			status: "queued",
+		}));
+		const email = { from: "support@mail.example.test", to: ["bob@acme.test"], subject: "Hi", text: "Hello" };
+		try {
+			const sent = await f.boundary.invoke("k1", "qorpera", "send_mail", {
+				...email,
+				knowsOf: "  Ida asked him\n for the day. ",
+			});
+			expect(sent.success, JSON.stringify(sent)).toBe(true);
+			const { p_request: request } = f.call.mock.calls[0][1] as { p_request: { knowsOf: string } };
+			expect(request.knowsOf).toBe("Ida asked him for the day.");
+			await f.boundary.invoke("k2", "qorpera", "send_mail", request);
+			expect((f.call.mock.calls[1][1] as { p_request: unknown }).p_request).toEqual(request);
+			for (const [callId, knowsOf] of [
+				["k3", " \n"],
+				["k4", "k".repeat(301)],
+				["k5", 7],
+			] as const)
+				expect((await f.boundary.invoke(callId, "qorpera", "send_mail", { ...email, knowsOf })).success).toBe(
+					false,
+				);
+			expect(f.call).toHaveBeenCalledTimes(2);
+		} finally {
+			f.run.close();
+		}
+	});
+
+	it("says in the database's words why a letter was held, and not that it was sent", async () => {
+		const says = `Being found… wrote to bob@acme.test: "自行车 \u{1F6B2}". Nothing of yours was sent. ${"Read that first. ".repeat(80)}`;
+		const f = await fixture((_method, _args, runId) => ({
+			schema: "qorpera.agent-mail-held/v1",
+			runId,
+			says,
+			others: [],
+		}));
+		try {
+			const held = await f.boundary.invoke("h1", "qorpera", "send_mail", {
+				from: "support@mail.example.test",
+				to: ["bob@acme.test"],
+				subject: "Hi",
+				text: "Hello",
+			});
+			expect(JSON.parse(held.contentItems[0].text).content.text).toBe(says);
+		} finally {
+			f.run.close();
+		}
+	});
+
 	it("refuses a mail receipt for another run", async () => {
 		const f = await fixture(() => ({
 			schema: "qorpera.agent-mail/v1",

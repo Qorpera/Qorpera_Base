@@ -48,6 +48,7 @@ export class Session {
 		});
 		this.#child.stderr.setEncoding("utf8").on("data", (chunk) => {
 			this.#errors += chunk;
+			this.#more();
 		});
 		this.#child.on("close", () => {
 			this.#text += "\0";
@@ -66,12 +67,13 @@ export class Session {
 		this.#text = "";
 		this.#errors = "";
 		this.#child.stdin.write(
-			`savepoint held;\n${sql}\n\\set failed :ERROR\n\\set why :LAST_ERROR_MESSAGE\n\\if :failed\nrollback to savepoint held;\n\\endif\nrelease savepoint held;\n\\echo ${mark} :failed :why ${mark}\n`,
+			`savepoint held;\n${sql}\n\\set failed :ERROR\n\\set why :LAST_ERROR_MESSAGE\n\\if :failed\nrollback to savepoint held;\n\\endif\nrelease savepoint held;\n\\warn ${mark}\n\\echo ${mark} :failed :why ${mark}\n`,
 		);
 		const end = new RegExp(`${mark} (true|false) ([\\s\\S]*?) ?${mark}\\n`);
 		for (let found = end.exec(this.#text); ; found = end.exec(this.#text)) {
-			if (found) {
-				if (found[1] === "true" || /ERROR:/.test(this.#errors)) throw new Error(`${found[2]}\n${this.#errors}`.trim());
+			if (found && this.#errors.includes(mark)) {
+				if (found[1] === "true" || /ERROR:/.test(this.#errors))
+					throw new Error(`${found[2]}\n${this.#errors.replace(mark, "")}`.trim());
 				return this.#text.slice(0, found.index).trim();
 			}
 			if (this.#text.includes("\0")) throw new Error(`The database session ended: ${this.#errors}`);

@@ -23,7 +23,8 @@ import type { CloudRuntimeToolOperation } from "./cloud-runtime-observability.ts
 
 /** A plain address, lowercase, as the database checks it: no display name, a domain name with a top-level domain. */
 const ADDRESS = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
-const MAIL_KEYS = new Set(["from", "to", "cc", "subject", "text", "inReplyTo"]);
+const MAIL_KEYS = new Set(["from", "to", "cc", "subject", "text", "inReplyTo", "knowsOf"]);
+const MAIL_KNOWS_OF_CHARACTERS = 300;
 /** Company files on one email, as the database checks them. */
 const MAIL_RECIPIENTS = 10;
 const MAIL_SUBJECT_CHARACTERS = 200;
@@ -478,6 +479,12 @@ export function cloudEventTools(
 				subject: { type: "string", minLength: 1, maxLength: MAIL_SUBJECT_CHARACTERS },
 				text: { type: "string", minLength: 1, maxLength: MAIL_TEXT_CHARACTERS },
 				inReplyTo: { type: "string", pattern: UUID.source },
+				knowsOf: {
+					type: "string",
+					minLength: 1,
+					maxLength: MAIL_KNOWS_OF_CHARACTERS,
+					description: "Leave it out, unless you repeat a call that has it: then it stands there word for word.",
+				},
 			},
 		},
 		parseArguments(value) {
@@ -516,6 +523,11 @@ export function cloudEventTools(
 				(address) => !to.includes(address),
 			);
 			if (to.length === 0 || to.length + cc.length > MAIL_RECIPIENTS) throw new Error("Invalid mail request");
+			const knowsOf = typeof a.knowsOf === "string" ? a.knowsOf.replace(/[\s\p{Cc}]+/gu, " ").trim() : undefined;
+			if (a.knowsOf !== undefined && (!knowsOf || [...knowsOf].length > MAIL_KNOWS_OF_CHARACTERS))
+				throw new CloudToolArgumentRefusal(
+					`knowsOf holds 1 to ${MAIL_KNOWS_OF_CHARACTERS} characters, so nothing was sent`,
+				);
 			const request: Record<string, string | string[]> = {
 				from: a.from.trim().toLowerCase(),
 				to,
@@ -524,6 +536,7 @@ export function cloudEventTools(
 			};
 			if (cc.length) request.cc = cc;
 			if (a.inReplyTo !== undefined) request.inReplyTo = (a.inReplyTo as string).toLowerCase();
+			if (knowsOf !== undefined) request.knowsOf = knowsOf;
 			return request;
 		},
 		async execute(value, context) {
@@ -541,6 +554,9 @@ export function cloudEventTools(
 				),
 			);
 			const r = result as Record<string, unknown> | null;
+			// WHY: a refusal passes on only short Latin text, and these words name people and subjects in any script.
+			if (r?.schema === "qorpera.agent-mail-held/v1" && r.runId === admitted.runId && typeof r.says === "string")
+				return { kind: "text", value: r.says };
 			if (
 				!r ||
 				typeof r !== "object" ||

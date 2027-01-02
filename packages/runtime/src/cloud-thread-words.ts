@@ -180,15 +180,32 @@ const newWords = (turn: ThreadTurnRead): string[] =>
 
 function letters(turn: ThreadTurnRead): string[] {
 	if (turn.letters.length === 0) return [];
-	const lines = turn.letters.map(
-		(letter) =>
-			`- A letter came to ${oneLine(letter.mailbox)}, ${threadTime(letter.at)}, from ${inQuotes(letter.from)}: ${inQuotes(letter.subject)}${turn.agreements !== null && letter.letterId ? ` (letter ${oneLine(letter.letterId)})` : ""}`,
-	);
-	return [...lines, LETTERS_NOTE];
+	const lines = turn.letters.map((letter) => {
+		const words =
+			turn.mails && letter.from !== null ? `, from ${inQuotes(letter.from)}: ${inQuotes(letter.subject ?? "")}` : "";
+		const number = turn.agreements !== null && letter.letterId ? ` (letter ${oneLine(letter.letterId)})` : "";
+		const has = letter.hasIt
+			? `. ${oneLine(letter.hasIt.agent)} has it, in the routine ${inQuotes(letter.hasIt.routine)}`
+			: "";
+		return `- A letter came to ${oneLine(letter.mailbox)}, ${threadTime(letter.at)}${words}${number}${has}`;
+	});
+	const areAllTaken = turn.letters.every((letter) => Boolean(letter.hasIt));
+	if (!turn.mails) return [...lines, areAllTaken ? LETTERS_OFF_TAKEN_NOTE : LETTERS_OFF_NOTE];
+	return [...lines, areAllTaken && turn.agreements === null ? LETTERS_TAKEN_NOTE : LETTERS_NOTE];
 }
+
+const LETTERS_TAKEN_NOTE =
+	"Of letters you see only who wrote and the subject. Each one goes to the routine named beside it, whose agent reads it. There is nothing for you to answer. If what one says matters for your goal, ask for it with `ask_member`.";
 
 const LETTERS_NOTE =
 	"Of letters you see only who wrote and the subject. If one matters here, use `ask_member` to hear what it says and who answers it.";
+
+const ONLY_THAT_ONE_CAME =
+	"While letters are off you see only that a letter came, when, to which mailbox and who has it, never who wrote it or what it is about.";
+
+const LETTERS_OFF_TAKEN_NOTE = `${ONLY_THAT_ONE_CAME} Each one goes to the routine named beside it, whose agent reads it. There is nothing for you to answer. If one may matter for your goal, ask about it with \`ask_member\`.`;
+
+const LETTERS_OFF_NOTE = `${ONLY_THAT_ONE_CAME} If one may matter here, use \`ask_member\` to hear what it says and who answers it.`;
 
 const READABLE = [
 	"new",

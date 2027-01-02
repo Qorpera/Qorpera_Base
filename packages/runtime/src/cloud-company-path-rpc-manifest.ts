@@ -165,6 +165,7 @@ export const CLOUD_COMPANY_PATH_RPC_MANIFEST = {
 	qorpera_thread_tells: STANDARD,
 	qorpera_thread_hands_in: STANDARD,
 	qorpera_thread_agrees: STANDARD,
+	qorpera_thread_letter_asks: STANDARD,
 	qorpera_thread_found_false: STANDARD,
 	qorpera_thread_leaves: STANDARD,
 	qorpera_company_threads: STANDARD,

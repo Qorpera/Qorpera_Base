@@ -2,6 +2,7 @@ import {
 	AGREEMENT_EVENTS,
 	AGREEMENT_STATES,
 	isRecord,
+	type JsonValue,
 	parseBoundedText,
 	parseInteger,
 	parseRecord,
@@ -25,6 +26,7 @@ import {
 	type ThreadHandInAsk,
 	type ThreadLeaves,
 	type ThreadLetter,
+	type ThreadLetterHeld,
 	type ThreadLine,
 	type ThreadRefused,
 	type ThreadTurn,
@@ -114,8 +116,20 @@ function parseLeaves(value: unknown): ThreadLeaves {
 
 export type ThreadTurnRead = Omit<ThreadTurn, "memoryKey" | "agreements" | "letters"> & {
 	readonly agreements: readonly ThreadAgreement[] | null;
-	readonly letters: readonly (Omit<ThreadLetter, "letterId"> & { readonly letterId: string | null })[];
+	readonly letters: readonly (Omit<ThreadLetter, "letterId" | "from" | "subject"> & {
+		readonly letterId: string | null;
+		readonly from: string | null;
+		readonly subject: string | null;
+		readonly hasIt?: { readonly agent: string; readonly routine: string } | null;
+	})[];
 };
+
+const OTHERS_LETTER_STATES = ["waits", "allowed", "on_its_way", "sent", "maybe_sent"] as const;
+
+function whoHasIt(value: unknown, label: string): { readonly agent: string; readonly routine: string } {
+	const who = parseRecord(value, label);
+	return { agent: text(who.agent, `${label}.agent`, 400), routine: text(who.routine, `${label}.routine`, 400) };
+}
 
 function parseAgreement(value: unknown, label: string): ThreadAgreement {
 	const agreement = parseRecord(value, label);
@@ -269,8 +283,11 @@ export function parseThreadTurn(
 				letterId: letter.letterId === undefined ? null : parseUuid(letter.letterId, `${label}.letterId`),
 				at: text(letter.at, `${label}.at`, 40),
 				mailbox: text(letter.mailbox, `${label}.mailbox`, 320),
-				from: text(letter.from, `${label}.from`, 400),
-				subject: typeof letter.subject === "string" ? letter.subject.slice(0, 300) : "",
+				from: maybe(letter.from, `${label}.from`, 400),
+				subject: typeof letter.subject === "string" ? letter.subject.slice(0, 300) : null,
+				...(letter.hasIt === undefined
+					? {}
+					: { hasIt: letter.hasIt === null ? null : whoHasIt(letter.hasIt, `${label}.hasIt`) }),
 			};
 		}),
 		mailboxes: list(turn.mailboxes, "turn.mailboxes", 50).map((box, at) => text(box, `turn.mailboxes[${at}]`, 320)),
@@ -359,6 +376,7 @@ export interface CloudThreadCalls {
 	handsIn(handIn: ThreadHandInAsk, signal: AbortSignal): AnswerOf<"qorpera_thread_hands_in">;
 	foundFalse(found: ThreadFoundFalse, signal: AbortSignal): AnswerOf<"qorpera_thread_found_false">;
 	agrees(agreement: ThreadAgreementAsk, signal: AbortSignal): Promise<ThreadAgreementAnswer | ThreadRefused>;
+	asksOfLetter(request: JsonValue, signal: AbortSignal): Promise<ThreadLetterHeld>;
 	leaves(heardTo: number, leaves: ThreadLeaves, signal: AbortSignal): Promise<void>;
 }
 
@@ -434,6 +452,36 @@ export function cloudThreadCalls(
 					says: text(answer.says, "agrees.says", 2_000),
 				};
 			}),
+		// WHY: not masked like the other calls, because the database compares these arguments with those of the letter that is sent.
+		asksOfLetter: async (request, signal) => {
+			const asked = parseRecord(
+				await cloudToolRequest(
+					(checked) =>
+						control.call("qorpera_thread_letter_asks", { p_binding: binding, p_request: request }, checked),
+					signal,
+				),
+				"letter",
+			);
+			if (asked.schema !== "qorpera.thread-letter/v1" || typeof asked.held !== "boolean")
+				throw new WireValueError("letter.schema");
+			return {
+				schema: asked.schema,
+				held: asked.held,
+				says: asked.held ? text(asked.says, "letter.says", 4_000) : null,
+				others: list(asked.others, "letter.others", 50).map((item, at) => {
+					const label = `letter.others[${at}]`;
+					const other = parseRecord(item, label);
+					return {
+						by: text(other.by, `${label}.by`, 200),
+						at: text(other.at, `${label}.at`, 64),
+						to: text(other.to, `${label}.to`, 320),
+						subject: text(other.subject, `${label}.subject`, 1_000),
+						says: parseBoundedText(other.says, `${label}.says`, 20_000, 0),
+						state: oneOf(other.state, OTHERS_LETTER_STATES, `${label}.state`),
+					};
+				}),
+			};
+		},
 		leaves: async (heardTo, leaves, signal) => {
 			recorded(await call("qorpera_thread_leaves", { p_heard_to: heardTo, p_leaves: leaves }, signal), "leaves");
 		},
